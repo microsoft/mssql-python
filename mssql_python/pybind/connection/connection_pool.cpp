@@ -6,6 +6,7 @@
 #include <chrono>
 #include <exception>
 #include <memory>
+#include <limits>
 #include <vector>
 
 // Logging uses LOG() macro for all diagnostic output
@@ -104,6 +105,22 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                                                     const py::dict& attrs_before,
                                                     const py::object& token_factory) {
     PERF_TIMER("ConnectionPool::acquire");
+    // A login timeout does not cover SQLSetConnectAttr on an existing socket.
+    // Use it for bounded candidate reset as well; zero/unspecified
+    // retains a finite validation default rather than an OS TCP retry budget.
+    unsigned int validation_timeout = 15;
+    const py::int_ login_timeout_attr(SQL_ATTR_LOGIN_TIMEOUT);
+    if (attrs_before.contains(login_timeout_attr)) {
+        const auto requested = attrs_before[login_timeout_attr].cast<long long>();
+        if (requested > 0) {
+            validation_timeout = static_cast<unsigned int>(std::min<long long>(
+                requested, std::numeric_limits<unsigned int>::max()));
+        }
+    }
+    const py::int_ autocommit_attr(SQL_ATTR_AUTOCOMMIT);
+    const bool autocommit = attrs_before.contains(autocommit_attr)
+                                ? attrs_before[autocommit_attr].cast<int>() != SQL_AUTOCOMMIT_OFF
+                                : true;
     std::vector<std::shared_ptr<Connection>> to_disconnect;
     struct DisconnectGuard {
         ConnectionPool& pool;
@@ -193,6 +210,7 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
 
             // Validate the candidate outside the mutex.
             bool reuse_candidate = false;
+            bool validation_attempted = false;
             try {
                 if (token_factory && !token_factory.is_none() &&
                     candidate->isTokenNearExpiry(TOKEN_EXPIRY_THRESHOLD_SECS)) {
@@ -216,7 +234,10 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                             fresh_token == candidate->currentAccessToken() &&
                             tokenExpirySafelyBeyond(fresh_expiry, TOKEN_EXPIRY_THRESHOLD_SECS)) {
                             candidate->setTokenExpiry(fresh_expiry);
-                            reuse_candidate = candidate->isAlive() && candidate->reset();
+                            if (candidate->isAlive()) {
+                                validation_attempted = true;
+                                reuse_candidate = candidate->reset(validation_timeout, autocommit);
+                            }
                             if (!reuse_candidate) {
                                 pending_attrs = fresh_attrs;
                                 pending_expiry = fresh_expiry;
@@ -247,7 +268,10 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                         }
                     }
                 } else {
-                    reuse_candidate = candidate->isAlive() && candidate->reset();
+                    if (candidate->isAlive()) {
+                        validation_attempted = true;
+                        reuse_candidate = candidate->reset(validation_timeout, autocommit);
+                    }
                 }
             } catch (const std::exception& ex) {
                 LOG("Candidate connection validation failed: %s", ex.what());
@@ -310,7 +334,7 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
             // If a rotated token was captured, reserve a slot and reopen with it
             // immediately instead of churning through the remaining candidates
             // (which hold the same stale token and would all be discarded anyway).
-            if (have_pending_token) {
+            if (have_pending_token || validation_attempted) {
                 // Drain any siblings placed into to_disconnect before reserving a new slot
                 drainDisconnectList(to_disconnect);
                 std::lock_guard<std::mutex> lock(_mutex);
@@ -324,6 +348,10 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                     reservation_generation = _generation;
                     needs_connect = true;
                     break;
+                }
+                if (validation_attempted) {
+                    throw std::runtime_error(
+                        "ConnectionPool::acquire: pool size limit reached");
                 }
                 // Pool momentarily full; fall through and retry the loop. On the
                 // retry another near-expiry candidate may re-invoke the factory and
@@ -483,6 +511,37 @@ void ConnectionPool::release(std::shared_ptr<Connection> conn) {
     }
 }
 
+void ConnectionPool::discard(std::shared_ptr<Connection> conn) {
+    if (!conn) {
+        return;
+    }
+    bool accounted = false;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (conn->originPoolId() == _pool_id && _checked_out > 0) {
+            --_checked_out;
+            ++_in_flight;
+            accounted = true;
+            conn->setPoolOrigin(0, 0);
+        }
+    }
+    std::exception_ptr hook_error;
+    try {
+        invokeDisconnectHook();
+    } catch (...) {
+        hook_error = std::current_exception();
+    }
+    conn->disconnectNoThrow();
+    if (accounted) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        --_in_flight;
+        --_current_size;
+    }
+    if (hook_error) {
+        std::rethrow_exception(hook_error);
+    }
+}
+
 bool ConnectionPool::canEvict() {
     std::lock_guard<std::mutex> lock(_mutex);
     // Never evict while any connection is checked out or in-flight. Reserved
@@ -550,11 +609,12 @@ ConnectionPoolManager& ConnectionPoolManager::getInstance() {
     return manager;
 }
 
-std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(
-    const std::u16string& connStr,
-    const py::dict& attrs_before,
-    const std::u16string& pool_key,
-    const py::object& token_factory) {
+std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(const std::u16string& connStr,
+                                                                     const py::dict& attrs_before,
+                                                                     const std::u16string& pool_key,
+                                                                     const py::object& token_factory,
+                                                                     std::weak_ptr<ConnectionPool>*
+                                                                         originating_pool) {
     PERF_TIMER("ConnectionPoolManager::acquireConnection");
     // Key the pool by pool_key when provided (identity-aware),
     // else fall back to the connection string (legacy behavior).
@@ -714,6 +774,9 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(
             }
         }
     }
+    if (originating_pool) {
+        *originating_pool = pool;
+    }
     // Log after releasing _manager_mutex (#671): LOG() acquires the GIL, and
     // holding a native mutex across a GIL acquisition deadlocks a thread that
     // holds the GIL and is waiting on the same mutex.
@@ -727,18 +790,18 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(
     return pool->acquire(connStr, attrs_before, token_factory);
 }
 
-void ConnectionPoolManager::returnConnection(const std::u16string& pool_key,
-                                             const std::shared_ptr<Connection> conn) {
-    std::shared_ptr<ConnectionPool> pool;
+void ConnectionPoolManager::returnConnection(
+    const std::u16string& pool_key, const std::weak_ptr<ConnectionPool>& originating_pool,
+    const std::shared_ptr<Connection> conn) {
+    std::shared_ptr<ConnectionPool> pool = originating_pool.lock();
+    bool registered = false;
     {
         std::lock_guard<std::mutex> lock(_manager_mutex);
         auto it = _pools.find(pool_key);
-        if (it != _pools.end()) {
-            pool = it->second;
-        }
+        registered = pool && it != _pools.end() && it->second == pool;
     }
     // Call release() outside _manager_mutex to avoid deadlock.
-    if (pool) {
+    if (registered) {
         pool->release(conn);
     } else {
         // No pool is registered under this key (e.g. the pool was lazily
@@ -756,6 +819,20 @@ void ConnectionPoolManager::returnConnection(const std::u16string& pool_key,
                     ex.what());
             }
         }
+    }
+}
+
+void ConnectionPoolManager::discardConnection(
+    const std::weak_ptr<ConnectionPool>& originating_pool,
+    const std::shared_ptr<Connection> conn) {
+    if (!conn) {
+        return;
+    }
+    std::shared_ptr<ConnectionPool> pool = originating_pool.lock();
+    if (pool) {
+        pool->discard(conn);
+    } else {
+        conn->disconnectNoThrow();
     }
 }
 

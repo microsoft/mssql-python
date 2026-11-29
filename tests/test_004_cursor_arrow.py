@@ -7,6 +7,13 @@ These tests require pyarrow to be installed; they are skipped otherwise.
 import pytest
 import decimal
 import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import textwrap
+from typing import Generator
+from unittest.mock import Mock
 from datetime import datetime, date, time, timezone
 
 import mssql_python
@@ -20,6 +27,777 @@ except ImportError:
 
 # Skip the entire module if pyarrow is not available
 pytestmark = pytest.mark.skipif(pa is None, reason="pyarrow is not installed")
+
+
+_ARROW_BUDGET_SCRIPT = """
+import gc
+import os
+import sys
+from datetime import date
+from decimal import Decimal
+from uuid import UUID
+import mssql_python
+import pyarrow.compute as pc
+
+def wide_query(sql_type, columns, count=8192, identifiers=False, extra=""):
+    payload = ", ".join(
+        f"CAST(REPLICATE(N'A', 4000) AS {sql_type}) AS c{i}" for i in range(columns)
+    )
+    return f'''
+        WITH digits(d) AS (
+            SELECT d FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) v(d)
+        ), numbers AS (
+            SELECT TOP ({count})
+                ROW_NUMBER() OVER (ORDER BY a.d,b.d,c.d,d.d) AS id
+            FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d
+        )
+        SELECT {"id," if identifiers else ""} {payload} {extra}
+        FROM numbers ORDER BY id
+    '''
+
+def check_payload(value, columns, offset=0):
+    for column in range(offset, offset + columns):
+        assert pc.all(pc.equal(value.column(column), "A" * 4000)).as_py()
+
+"""
+
+
+def _run_arrow_budget_script(conn_str, script, *args):
+    env = os.environ.copy()
+    env["DB_CONNECTION_STRING"] = str(conn_str)
+    result = subprocess.run(
+        [sys.executable, "-c", _ARROW_BUDGET_SCRIPT + textwrap.dedent(script), *args],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_wide_lob_probe_respects_native_budget(conn_str):
+    from mssql_python import ddbc_bindings as ddbc
+
+    if not hasattr(ddbc.module, "_arrow_test_pointer_addresses"):
+        if os.environ.get("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Arrow test interposition was requested but is not compiled")
+        pytest.skip("Requires an Arrow test-interposition build")
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        import ctypes
+        from mssql_python import ddbc_bindings as ddbc
+
+        callback = ctypes.WINFUNCTYPE if os.name == "nt" else ctypes.CFUNCTYPE
+        get_data_type = callback(
+            ctypes.c_short, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_short,
+            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(ctypes.c_ssize_t),
+        )
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            pointer = ctypes.c_void_p.from_address(
+                ddbc.module._arrow_test_pointer_addresses["SQLGetData_ptr"]
+            )
+            original = pointer.value
+            calls = 0
+
+            @get_data_type
+            def get_data(stmt, column, ctype, buffer, length, indicator):
+                global calls
+                calls += 1
+                if calls == 1 and ctype == -2 and length == 0:
+                    indicator[0] = 128 * 1024 * 1024
+                    return 0
+                return -1
+
+            with conn.cursor() as cur:
+                cur.execute("SELECT CAST('x' AS VARCHAR(MAX)) AS value")
+                try:
+                    pointer.value = ctypes.cast(get_data, ctypes.c_void_p).value
+                    try:
+                        cur.fetchone()
+                    except RuntimeError as exc:
+                        assert "256 MiB allocation limit" in str(exc), str(exc)
+                    else:
+                        raise AssertionError("Oversized UTF-16 LOB probe was accepted")
+                    assert calls == 1, calls
+                finally:
+                    pointer.value = original
+        """,
+    )
+
+
+@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
+@pytest.mark.parametrize("method", ["arrow", "arrow_batch"])
+@pytest.mark.parametrize("columns", [7, 9])
+def test_arrow_native_budget_lossless_batches(conn_str, sql_type, method, columns):
+    """Fitting results stay whole; oversized batches return every row without loss."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        sql_type, method, columns = sys.argv[1], sys.argv[2], int(sys.argv[3])
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(wide_query(sql_type, columns))
+                if method == "arrow":
+                    value = cur.arrow()
+                    assert value.num_rows == 8192
+                    check_payload(value, columns)
+                    if columns == 7:
+                        assert value.nbytes == 229841920
+                    else:
+                        assert value.nbytes > 256 * 1024 * 1024
+                        assert len(value.column(0).chunks) > 1
+                    del value
+                else:
+                    total = 0
+                    total_bytes = 0
+                    first = True
+                    while True:
+                        value = cur.arrow_batch(8192)
+                        count = value.num_rows
+                        if first:
+                            assert count == 8192 if columns == 7 else 0 < count < 8192
+                            first = False
+                        if not count:
+                            break
+                        check_payload(value, columns)
+                        total += count
+                        total_bytes += value.nbytes
+                        assert value.nbytes <= 256 * 1024 * 1024
+                        assert cur.rownumber == total - 1
+                        del value
+                    assert total == 8192
+                    if columns == 7:
+                        assert total_bytes == 229841920
+                    else:
+                        assert total_bytes > 256 * 1024 * 1024
+                assert cur.fetchone() is None
+        """,
+        sql_type,
+        method,
+        str(columns),
+    )
+
+
+@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
+@pytest.mark.parametrize("remaining", ["mixed", "fetchall", "arrow_reader"])
+def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining):
+    """A quota boundary preserves the overflow row and the rest of its native rowset."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        sql_type = sys.argv[1]
+        remaining = sys.argv[2]
+        row_count = 8192
+        extra = '''
+            , CAST('123.45' AS DECIMAL(10,2)) amount
+            , CAST('2025-01-02' AS DATE) day
+            , CAST('58185E0D-3A91-44D8-BC46-7107217E0A6D' AS UNIQUEIDENTIFIER) guid
+            , CAST(0x010203 AS VARBINARY(3)) binary_value
+            , CAST(NULL AS INT) null_value
+            , CAST(1 AS BIT) flag
+        '''
+        def check_row(row, expected):
+            assert row[0] == expected
+            assert all(value == "A" * 4000 for value in row[1:10])
+            assert row[10] == Decimal("123.45")
+            assert row[11] == date(2025, 1, 2)
+            assert row[12] == UUID("58185E0D-3A91-44D8-BC46-7107217E0A6D")
+            assert row[13] == b"\\x01\\x02\\x03"
+            assert row[14] is None
+            assert row[15] is True
+
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    wide_query(sql_type, 9, count=row_count, identifiers=True, extra=extra)
+                )
+                first = cur.arrow_batch(8192)
+                n = first.num_rows
+                assert 0 < n < row_count
+                assert first.column(0).to_pylist() == list(range(1, n + 1))
+                del first
+                assert cur.arrow_batch(0).num_rows == 0
+                from mssql_python import ddbc_bindings
+                from mssql_python.constants import ConstantsDDBC
+                # Updating the timeout invalidates metadata, not pending result rows.
+                assert ddbc_bindings.DDBCSQLSetStmtAttr(
+                    cur.hstmt, ConstantsDDBC.SQL_ATTR_QUERY_TIMEOUT.value, 0
+                ) in (0, 1)
+                assert ddbc_bindings.DDBCSQLSetStmtAttr(
+                    cur.hstmt, ConstantsDDBC.SQL_ATTR_ROW_ARRAY_SIZE.value, 1
+                ) in (0, 1)
+                if remaining == "mixed":
+                    check_row(cur.fetchone(), n + 1)
+                    n += 1
+                    rows = cur.fetchmany(5)
+                    assert len(rows) == 5
+                    for i, row in enumerate(rows, n + 1):
+                        check_row(row, i)
+                    n += 5
+                    small = cur.arrow_batch(1)
+                    assert small.column(0).to_pylist() == [n + 1]
+                    n += 1
+                    del small, rows
+                    rows = cur.fetchmany(100)
+                    assert 0 < len(rows) <= 100
+                    for i, row in enumerate(rows, n + 1):
+                        check_row(row, i)
+                    n += len(rows)
+                    del rows
+                    rest = cur.arrow()
+                    assert rest.column(0).to_pylist() == list(range(n + 1, row_count + 1))
+                    del rest
+                elif remaining == "fetchall":
+                    rows = cur.fetchall()
+                    assert len(rows) == row_count - n
+                    for i, row in enumerate(rows, n + 1):
+                        check_row(row, i)
+                    del rows
+                else:
+                    with cur.arrow_reader() as reader:
+                        for batch in reader:
+                            count = batch.num_rows
+                            assert batch.column(0).to_pylist() == list(
+                                range(n + 1, n + count + 1)
+                            )
+                            n += count
+                            del batch
+                    assert n == row_count
+                if remaining != "arrow_reader":
+                    assert cur.rownumber == row_count - 1
+                    assert cur.fetchone() is None
+            gc.collect()
+        """,
+        sql_type,
+        remaining,
+    )
+
+
+@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
+def test_arrow_native_budget_pending_scroll_skip(conn_str, sql_type):
+    """Forward skips consume logical pending rows before advancing the driver."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        sql_type = sys.argv[1]
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(wide_query(sql_type, 9, identifiers=True))
+                first = cur.arrow_batch(8192)
+                position = first.num_rows
+                assert 0 < position < 8192
+                del first
+                cur.scroll(0)
+                cur.skip(0)
+                assert cur.rownumber == position - 1
+                for value, mode in ((-1, "relative"), (0, "absolute"), (1, "absolute")):
+                    try:
+                        cur.scroll(value, mode)
+                    except mssql_python.NotSupportedError:
+                        pass
+                    else:
+                        raise AssertionError("Unsupported Python scroll was accepted")
+                assert cur.rownumber == position - 1
+                cur.scroll(1)
+                position += 1
+                assert cur.fetchone()[0] == position + 1
+                position += 1
+                cur.skip(3)
+                position += 3
+                batch = cur.arrow_batch(1)
+                assert batch.column(0).to_pylist() == [position + 1]
+                position += 1
+                del batch
+                # Cross the retained 64-row bound rowset (or the one-row LOB state).
+                offset = 67 if sql_type == "nvarchar(4000)" else 3
+                cur.scroll(offset)
+                position += offset
+                rows = cur.fetchmany(2)
+                assert [row[0] for row in rows] == [position + 1, position + 2]
+                position += 2
+                del rows
+                assert cur.rownumber == position - 1
+                cur.skip(8192 - position)
+                assert cur.rownumber == 8191
+                assert cur.fetchone() is None
+                try:
+                    cur.scroll(1)
+                except IndexError:
+                    pass
+                else:
+                    raise AssertionError("Skipping beyond EOF did not raise")
+                assert cur.fetchone() is None
+                assert cur.execute("SELECT 42").fetchone()[0] == 42
+        """,
+        sql_type,
+    )
+
+
+@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
+def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
+    """Raw Fetch/FetchScroll select rows; GetData reads the selected cached row."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        from mssql_python import ddbc_bindings as ddbc
+        from mssql_python.constants import ConstantsDDBC as C
+        sql_type = sys.argv[1]
+        row_count = 8192
+        unsupported = (
+            (C.SQL_FETCH_RELATIVE.value, 0), (C.SQL_FETCH_RELATIVE.value, 1),
+            (C.SQL_FETCH_RELATIVE.value, 67), (C.SQL_FETCH_RELATIVE.value, -1),
+            (C.SQL_FETCH_ABSOLUTE.value, 0), (C.SQL_FETCH_ABSOLUTE.value, 1),
+            (C.SQL_FETCH_ABSOLUTE.value, -1), (C.SQL_FETCH_FIRST.value, 0),
+            (C.SQL_FETCH_LAST.value, 0), (C.SQL_FETCH_PRIOR.value, 0),
+        )
+        def get_data(cur, count):
+            row = []
+            assert ddbc.DDBCSQLGetData(
+                cur.hstmt, count, row, "utf-16le", "utf-16le", C.SQL_WCHAR.value
+            ) in (0, 1)
+            return row
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(wide_query(sql_type, 9, count=row_count, identifiers=True))
+                first = cur.arrow_batch(8192)
+                position = first.num_rows
+                assert 0 < position < row_count
+                del first
+                try:
+                    get_data(cur, 1)
+                except RuntimeError as exc:
+                    assert "requires a successful DDBCSQLFetch" in str(exc)
+                else:
+                    raise AssertionError("GetData consumed an unselected pending row")
+                for orientation, offset in unsupported:
+                    try:
+                        ddbc.DDBCSQLFetchScroll(cur.hstmt, orientation, offset, [])
+                    except RuntimeError as exc:
+                        assert "Only SQL_FETCH_NEXT" in str(exc)
+                    else:
+                        raise AssertionError("Unsupported scroll advanced pending data")
+                assert ddbc.DDBCSQLFetch(cur.hstmt) in (0, 1)
+                position += 1
+                cur.scroll(0)
+                cur.skip(0)
+                assert get_data(cur, 0) == []
+                assert get_data(cur, 1) == [position]
+                for orientation, offset in unsupported:
+                    try:
+                        ddbc.DDBCSQLFetchScroll(cur.hstmt, orientation, offset, [])
+                    except RuntimeError as exc:
+                        assert "Only SQL_FETCH_NEXT" in str(exc)
+                    else:
+                        raise AssertionError("Unsupported scroll discarded the selected row")
+                assert get_data(cur, 1) == [position]
+                assert cur.arrow_batch(0).num_rows == 0
+                assert ddbc.DDBCSQLSetStmtAttr(
+                    cur.hstmt, C.SQL_ATTR_QUERY_TIMEOUT.value, 0
+                ) in (0, 1)
+                assert get_data(cur, 3) == [position, "A" * 4000, "A" * 4000]
+                try:
+                    get_data(cur, 11)
+                except RuntimeError as exc:
+                    assert "Column count exceeds" in str(exc)
+                else:
+                    raise AssertionError("Invalid prefix count was accepted")
+                row = get_data(cur, 10)
+                assert row[0] == position
+                assert row[1:] == ["A" * 4000] * 9
+                del row
+                row = []
+                assert ddbc.DDBCSQLFetchScroll(
+                    cur.hstmt, C.SQL_FETCH_NEXT.value, 0, row
+                ) in (0, 1)
+                position += 1
+                assert row[0] == position
+                assert row[1:] == ["A" * 4000] * 9
+                del row
+                assert cur.fetchone()[0] == position + 1
+                position += 1
+                assert ddbc.DDBCSQLFetch(cur.hstmt) in (0, 1)
+                position += 1
+                assert get_data(cur, 1) == [position]
+                rows = cur.fetchmany(2)
+                assert [row[0] for row in rows] == [position + 1, position + 2]
+                position += 2
+                del rows
+                # A raw fetch without GetData still consumes exactly one logical row.
+                assert ddbc.DDBCSQLFetch(cur.hstmt) in (0, 1)
+                position += 1
+                batch = cur.arrow_batch(1)
+                assert batch.column(0).to_pylist() == [position + 1]
+                position += 1
+                del batch
+                row = []
+                assert ddbc.DDBCSQLFetchScroll(
+                    cur.hstmt, C.SQL_FETCH_NEXT.value, 0, row
+                ) in (0, 1)
+                position += 1
+                assert row[0] == position
+                assert row[1:] == ["A" * 4000] * 9
+                del row
+                # NEXT ignores its offset, and a nonempty output suppresses materialization.
+                for offset in (0, 1, 67, -1, 123):
+                    row = ["unchanged"]
+                    assert ddbc.DDBCSQLFetchScroll(
+                        cur.hstmt, C.SQL_FETCH_NEXT.value, offset, row
+                    ) in (0, 1)
+                    position += 1
+                    assert row == ["unchanged"]
+                    assert get_data(cur, 1) == [position]
+                while True:
+                    if position % 2 == 0:
+                        ret = ddbc.DDBCSQLFetchScroll(
+                            cur.hstmt, C.SQL_FETCH_NEXT.value, 0, ["no materialization"]
+                        )
+                    else:
+                        ret = ddbc.DDBCSQLFetch(cur.hstmt)
+                    if ret == C.SQL_NO_DATA.value:
+                        break
+                    assert ret in (0, 1)
+                    position += 1
+                    assert get_data(cur, 1) == [position]
+                assert position == row_count
+                row = []
+                assert ddbc.DDBCSQLFetchScroll(
+                    cur.hstmt, C.SQL_FETCH_NEXT.value, 0, row
+                ) == C.SQL_NO_DATA.value
+                assert row == []
+                assert cur.fetchone() is None
+        """,
+        sql_type,
+    )
+
+
+@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
+def test_arrow_native_budget_pending_fetchall_after_raw_fetch(conn_str, sql_type):
+    """Fetchall resumes after a raw fetch selects a pending row."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        from mssql_python import ddbc_bindings as ddbc
+        from mssql_python.constants import ConstantsDDBC as C
+        sql_type = sys.argv[1]
+        row_count = 8192
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(wide_query(sql_type, 9, count=row_count, identifiers=True))
+                first = cur.arrow_batch(8192)
+                position = first.num_rows
+                assert 0 < position < row_count
+                del first
+                assert ddbc.DDBCSQLFetch(cur.hstmt) in (0, 1)
+                position += 1
+                row = []
+                assert ddbc.DDBCSQLGetData(
+                    cur.hstmt, 1, row, "utf-16le", "utf-16le", C.SQL_WCHAR.value
+                ) in (0, 1)
+                assert row == [position]
+                rows = cur.fetchall()
+                assert [row[0] for row in rows] == list(range(position + 1, row_count + 1))
+                assert all(all(value == "A" * 4000 for value in row[1:]) for row in rows)
+                del rows
+                assert cur.fetchone() is None
+        """,
+        sql_type,
+    )
+
+
+def test_arrow_native_budget_native_scroll_orientations(conn_str):
+    """Driver-rejected forward-only orientations raise and leave the result untouched."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        from mssql_python import ddbc_bindings as ddbc
+        from mssql_python.constants import ConstantsDDBC as C
+        unsupported = (
+            (C.SQL_FETCH_RELATIVE.value, 0), (C.SQL_FETCH_RELATIVE.value, 1),
+            (C.SQL_FETCH_RELATIVE.value, 67), (C.SQL_FETCH_RELATIVE.value, -1),
+            (C.SQL_FETCH_ABSOLUTE.value, 0), (C.SQL_FETCH_ABSOLUTE.value, 1),
+            (C.SQL_FETCH_ABSOLUTE.value, -1), (C.SQL_FETCH_FIRST.value, 0),
+            (C.SQL_FETCH_LAST.value, 0), (C.SQL_FETCH_PRIOR.value, 0),
+        )
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            for orientation, offset in unsupported:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id FROM (VALUES (1),(2),(3)) v(id) ORDER BY id")
+                    row = []
+                    try:
+                        ddbc.DDBCSQLFetchScroll(cur.hstmt, orientation, offset, row)
+                    except mssql_python.Error:
+                        pass
+                    else:
+                        raise AssertionError("Unsupported native scroll did not raise")
+                    assert row == []
+                    assert cur.fetchone()[0] == 1
+            for offset in (0, 1, 67, -1):
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id FROM (VALUES (1),(2),(3)) v(id) ORDER BY id")
+                    row = []
+                    assert ddbc.DDBCSQLFetchScroll(
+                        cur.hstmt, C.SQL_FETCH_NEXT.value, offset, row
+                    ) in (0, 1)
+                    assert row == [1]
+                    assert cur.fetchone()[0] == 2
+        """,
+    )
+
+
+@pytest.mark.parametrize("recovery", ["arrow_batch", "fetchone", "raw_fetch"])
+def test_arrow_native_budget_resumes_partial_lob(conn_str, recovery):
+    """Resume SQLGetData when source growth, rather than Arrow growth, hits the budget."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        recovery = sys.argv[1]
+        query = wide_query("nvarchar(max)", 7, count=6002, identifiers=True)
+        query = query.replace(
+            "CAST(REPLICATE(N'A', 4000) AS nvarchar(max)) AS c0",
+            "CASE WHEN id = 6001 THEN REPLICATE(CAST(N'A' AS nvarchar(max)), "
+            "40 * 1024 * 1024) ELSE CAST(REPLICATE(N'A', 4000) AS nvarchar(max)) END AS c0"
+        )
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(query)
+                first = cur.arrow_batch(8192)
+                assert first.num_rows == 6000
+                del first
+                if recovery != "arrow_batch":
+                    if recovery == "raw_fetch":
+                        from mssql_python import ddbc_bindings as ddbc
+                        from mssql_python.constants import ConstantsDDBC as C
+                        assert ddbc.DDBCSQLFetch(cur.hstmt) in (0, 1)
+                        prefix = []
+                        assert ddbc.DDBCSQLGetData(
+                            cur.hstmt, 1, prefix, "utf-16le", "utf-16le", C.SQL_WCHAR.value
+                        ) in (0, 1)
+                        assert prefix == [6001]
+                        row = []
+                        assert ddbc.DDBCSQLGetData(
+                            cur.hstmt, 8, row, "utf-16le", "utf-16le", C.SQL_WCHAR.value
+                        ) in (0, 1)
+                    else:
+                        row = cur.fetchone()
+                    assert row[0] == 6001
+                    assert len(row[1]) == 40 * 1024 * 1024
+                    assert row[1].count("A") == len(row[1])
+                    assert all(value == "A" * 4000 for value in row[2:])
+                    del row
+                    assert cur.fetchone()[0] == 6002
+                else:
+                    batch = cur.arrow_batch(8192)
+                    assert batch.column(0).to_pylist() == [6001, 6002]
+                    value = batch.column(1)[0].as_py()
+                    assert len(value) == 40 * 1024 * 1024
+                    assert value.count("A") == len(value)
+                    del value, batch
+                assert cur.fetchone() is None
+        """,
+        recovery,
+    )
+
+
+def test_arrow_native_budget_single_row_recovery(conn_str):
+    """A row that cannot coexist with its Arrow output stays available to row-wise fetches."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute('''
+                    SELECT CASE WHEN id = 1
+                        THEN REPLICATE(CAST(NCHAR(20013) AS NVARCHAR(MAX)), 56 * 1024 * 1024)
+                        ELSE N'end' END AS value
+                    FROM (VALUES (1),(2)) v(id) ORDER BY id
+                ''')
+                initial_position = cur.rownumber
+                for _ in range(2):
+                    try:
+                        cur.arrow_batch(8192)
+                    except RuntimeError as exc:
+                        assert "row remains pending" in str(exc)
+                    else:
+                        raise AssertionError("Oversized Arrow row did not raise")
+                assert cur.rownumber == initial_position
+                assert cur.arrow_batch(0).num_rows == 0
+                row = cur.fetchone()
+                assert len(row[0]) == 56 * 1024 * 1024
+                assert row[0].count(chr(20013)) == len(row[0])
+                del row
+                assert cur.fetchmany(2)[0][0] == "end"
+                assert cur.fetchone() is None
+                cur.execute('''
+                    SELECT CASE WHEN id = 1
+                        THEN REPLICATE(CAST(N'Z' AS NVARCHAR(MAX)), 140 * 1024 * 1024)
+                        ELSE N'end' END AS value
+                    FROM (VALUES (1),(2)) v(id) ORDER BY id
+                ''')
+                for method in ("arrow_batch", "fetchone", "arrow_batch"):
+                    try:
+                        getattr(cur, method)()
+                    except RuntimeError as exc:
+                        assert "256 MiB" in str(exc)
+                    else:
+                        raise AssertionError("A row exceeding the source budget was dropped")
+                cur.skip(1)
+                assert cur.fetchone()[0] == "end"
+                assert cur.fetchone() is None
+                assert cur.execute("SELECT 42").fetchone()[0] == 42
+        """,
+    )
+
+
+@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
+@pytest.mark.parametrize(
+    "operation", ["execute", "nextset", "close", "reader_close", "connection_close"]
+)
+def test_arrow_native_budget_pending_reset_cleanup(conn_str, sql_type, operation):
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        sql_type = sys.argv[1]
+        operation = sys.argv[2]
+        row_count = 8192
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(wide_query(sql_type, 9, count=row_count) + "; SELECT 42 AS answer")
+                first = cur.arrow_batch(8192)
+                assert 0 < first.num_rows < row_count
+                del first
+                from mssql_python import ddbc_bindings
+                assert ddbc_bindings.DDBCSQLFetch(cur.hstmt) in (0, 1)
+                if operation == "nextset":
+                    assert cur.nextset()
+                    assert cur.fetchone()[0] == 42
+                    assert cur.fetchone() is None
+                elif operation == "execute":
+                    assert cur.execute("SELECT 42").fetchone()[0] == 42
+                elif operation == "reader_close":
+                    reader = cur.arrow_reader()
+                    reader.close()
+                    assert cur.execute("SELECT 42").fetchone()[0] == 42
+                elif operation == "close":
+                    cur.close()
+                    with conn.cursor() as fresh:
+                        assert fresh.execute("SELECT 42").fetchone()[0] == 42
+                else:
+                    conn.close()
+        gc.collect()
+        """,
+        sql_type,
+        operation,
+    )
+
+
+@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
+@pytest.mark.parametrize("autocommit", [0, 1])
+def test_arrow_native_budget_pending_set_attr_autocommit(conn_str, sql_type, autocommit):
+    """Generic autocommit assignments match the dedicated setter."""
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        from mssql_python.constants import ConstantsDDBC
+
+        sql_type, autocommit = sys.argv[1], int(sys.argv[2])
+        def fetch_after_change(generic):
+            with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(wide_query(sql_type, 9, identifiers=True))
+                    first = cur.arrow_batch(8192)
+                    assert 0 < first.num_rows < 8192
+                    del first
+                    if generic:
+                        conn._conn.set_attr(
+                            ConstantsDDBC.SQL_ATTR_AUTOCOMMIT.value, autocommit
+                        )
+                    else:
+                        conn.autocommit = bool(autocommit)
+                    try:
+                        row = cur.fetchone()
+                    except mssql_python.ProgrammingError as exc:
+                        result = ("error", str(exc))
+                    else:
+                        result = ("row", None if row is None else row[0])
+                    assert cur.execute("SELECT 42").fetchone()[0] == 42
+                    return result
+
+        expected = fetch_after_change(False)
+        assert fetch_after_change(True) == expected
+        """,
+        sql_type,
+        str(autocommit),
+    )
+
+
+@pytest.mark.parametrize("autocommit", [0, 1])
+def test_arrow_native_budget_idempotent_autocommit_preserves_rows(conn_str, autocommit):
+    _run_arrow_budget_script(
+        conn_str,
+        """
+        from mssql_python.constants import ConstantsDDBC
+
+        autocommit = int(sys.argv[1])
+        with mssql_python.connect(
+            os.environ["DB_CONNECTION_STRING"], autocommit=not bool(autocommit)
+        ) as conn:
+            conn._conn.set_attr(ConstantsDDBC.SQL_ATTR_AUTOCOMMIT.value, autocommit)
+            assert conn.autocommit == bool(autocommit)
+            with conn.cursor() as cur:
+                cur.execute(wide_query("nvarchar(4000)", 9, identifiers=True))
+                first = cur.arrow_batch(8192)
+                count = first.num_rows
+                assert 0 < count < 8192
+                assert first.column(0).to_pylist() == list(range(1, count + 1))
+                del first
+
+                conn.autocommit = conn.autocommit
+                assert cur.fetchone()[0] == count + 1
+                conn._conn.set_attr(
+                    ConstantsDDBC.SQL_ATTR_AUTOCOMMIT.value, int(conn.autocommit)
+                )
+                next_id = count + 2
+                while rows := cur.fetchmany(64):
+                    assert [row[0] for row in rows] == list(range(next_id, next_id + len(rows)))
+                    next_id += len(rows)
+                assert next_id == 8193
+        """,
+        str(autocommit),
+    )
+
+
+def test_arrow_reader_optional_state_after_close() -> None:
+    from mssql_python.cursor import _ArrowBatchIterator, _ArrowReader
+
+    cursor = Mock(spec=mssql_python.Cursor)
+    cursor.closed = False
+    cursor.hstmt = Mock()
+    batch = pa.record_batch({"value": [1]})
+    released = []
+
+    def batches() -> Generator[pa.RecordBatch, None, None]:
+        try:
+            yield batch
+        finally:
+            released.append(True)
+
+    state = Mock(closed=False)
+    generator = _ArrowBatchIterator(batches(), state, Mock())
+    inner = pa.RecordBatchReader.from_batches(batch.schema, generator)
+    reader = _ArrowReader(cursor, inner, generator, pa.ArrowInvalid, state)
+    assert next(reader).equals(batch)
+    reader.close()
+    reader.close()
+    assert reader.closed
+    assert released == [True]
+    assert reader._cursor is None
+    assert reader._inner is None
+    assert reader._generator is None
+    state.request_close.assert_called_once()
+    with pytest.raises(pa.ArrowInvalid, match="Reader is closed"):
+        next(reader)
 
 
 def get_arrow_test_data(include_lobs: bool, batch_length: int):
@@ -225,11 +1003,25 @@ def test_arrow_empty_fetch(cursor: mssql_python.Cursor):
         _test_arrow_test_data(cursor, [col_data], fetch_length=0)
 
 
+def test_arrow_wide_schema_only_and_single_row_fit_native_buffer_budget(
+    cursor: mssql_python.Cursor,
+):
+    columns = ", ".join(f"CAST(N'x' AS NVARCHAR(4000)) AS col_{index}" for index in range(600))
+    cursor.execute(f"SELECT {columns}")
+
+    schema_batch = cursor.arrow_batch(0)
+    assert schema_batch.num_rows == 0
+    assert schema_batch.num_columns == 600
+
+    data_batch = cursor.arrow_batch(1)
+    assert data_batch.num_rows == 1
+    assert data_batch.num_columns == 600
+
+
 def test_arrow_table_batchsize_negative(cursor: mssql_python.Cursor):
-    tbl = cursor.execute("select 1 a").arrow(batch_size=-42)
-    assert type(tbl) is pa.Table
-    assert tbl.num_rows == 0
-    assert tbl.num_columns == 1
+    cursor.execute("select 1 a")
+    with pytest.raises(ValueError, match="batch_size"):
+        cursor.arrow(batch_size=-42)
     assert cursor.fetchone()[0] == 1
 
 
@@ -402,7 +1194,7 @@ def test_arrow_reader_pycapsule_protocol(cursor: mssql_python.Cursor):
     can't carry our extra state).
     """
     if not hasattr(pa.RecordBatchReader, "from_stream"):
-        pytest.skip("pyarrow>=14 required for RecordBatchReader.from_stream")
+        pytest.skip("pyarrow>=15 required for RecordBatchReader.from_stream")
 
     reader = cursor.execute("select top 11 1 a from sys.objects").arrow_reader(batch_size=4)
     assert hasattr(reader, "__arrow_c_stream__")
@@ -496,10 +1288,21 @@ def test_arrow_reader_gc_cleanup(cursor: mssql_python.Cursor):
     assert cursor.fetchone()[0] == 5
 
 
-@pytest.mark.stress  # large cross-join + 50ms timing race — flaky under CI CPU contention
-def test_arrow_reader_cancel_from_other_thread(cursor: mssql_python.Cursor):
-    """close() called from a separate thread must unblock an in-flight fetch
-    via SQLCancel and leave the parent Cursor reusable."""
+@pytest.mark.stress  # timing fuzz supplements the deterministic cancellation-boundary tests
+def test_arrow_reader_cancel_from_other_thread():
+    _run_arrow_probe("_arrow_stress_close_probe")
+
+
+def _arrow_stress_close_probe():
+    import os
+
+    with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+        with connection.cursor() as cursor:
+            _arrow_cancel_from_other_thread(cursor)
+
+
+def _arrow_cancel_from_other_thread(cursor):
+    """Concurrent close must stop streaming and leave the parent Cursor reusable."""
     import threading
     import time
 
@@ -513,7 +1316,7 @@ def test_arrow_reader_cancel_from_other_thread(cursor: mssql_python.Cursor):
 
     def closer():
         try:
-            time.sleep(0.05)  # let the consumer get into a fetch
+            time.sleep(0.05)  # exercise varying close/fetch interleavings
             reader.close()
         except Exception as e:  # pragma: no cover - reported to main thread
             closer_exc.append(e)
@@ -533,6 +1336,13 @@ def test_arrow_reader_cancel_from_other_thread(cursor: mssql_python.Cursor):
                 pytest.fail("reader was not cancelled by the other thread")
     except pa.ArrowInvalid:
         pass  # acceptable: reader was closed mid-iteration
+    except mssql_python.OperationalError as e:
+        # Acceptable: SQLCancel landed while the driver was inside the fetch,
+        # so the fetch returned SQLSTATE HY008 (ODBC-specified behaviour).
+        # HY008 is the only SQLSTATE mapped to driver_error "Operation canceled";
+        # any other OperationalError is a real failure.
+        if getattr(e, "driver_error", None) != "Operation canceled":
+            raise
 
     closer_done.wait(timeout=5)
     t.join(timeout=5)
@@ -552,6 +1362,631 @@ def test_arrow_reader_cancel_from_other_thread(cursor: mssql_python.Cursor):
     # Parent cursor must still work after the cross-thread cancel.
     cursor.execute("select 99")
     assert cursor.fetchone()[0] == 99
+
+
+@pytest.mark.parametrize("consumer", ["iteration", "delegated", "c_stream"])
+@pytest.mark.parametrize("fetch_error", [False, True])
+def test_arrow_reader_close_waits_for_batch(consumer, fetch_error):
+    if consumer == "c_stream" and not hasattr(pa.RecordBatchReader, "from_stream"):
+        pytest.skip("RecordBatchReader.from_stream requires pyarrow>=15")
+    _run_arrow_probe("_arrow_close_waits_probe", consumer, str(int(fetch_error)))
+
+
+def _arrow_close_waits_probe(consumer, fetch_error):
+    import os
+
+    with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+        with connection.cursor() as cursor, pytest.MonkeyPatch.context() as monkeypatch:
+            _arrow_close_waits_for_batch(cursor, monkeypatch, consumer, bool(int(fetch_error)))
+
+
+def _arrow_close_waits_for_batch(cursor, monkeypatch, consumer, fetch_error):
+    """Close must fence a batch already admitted by any Arrow consumption path."""
+    import threading
+
+    reader = cursor.execute("select top 10 1 a from sys.objects").arrow_reader(batch_size=128)
+    stream = pa.RecordBatchReader.from_stream(reader) if consumer == "c_stream" else reader
+    read = next if consumer == "iteration" else lambda r: r.read_next_batch()
+    entered = threading.Event()
+    release = threading.Event()
+    requested = threading.Event()
+    close_done = threading.Event()
+    errors = []
+    close_errors = []
+    fetch = cursor._fetch_arrow_batch
+    state = reader._close_requested
+
+    class ObservedClose:
+        def request_close(self):
+            state.request_close()
+            requested.set()
+
+    reader._close_requested = ObservedClose()
+
+    def paused_fetch(*args):
+        entered.set()
+        assert release.wait(5), "batch was not released"
+        if fetch_error:
+            raise mssql_python.ProgrammingError("unrelated fetch failure", "synthetic diagnostic")
+        return fetch(*args)
+
+    monkeypatch.setattr(cursor, "_fetch_arrow_batch", paused_fetch)
+
+    def consume():
+        try:
+            read(stream)
+        except StopIteration:
+            pass
+        except Exception as error:
+            errors.append(error)
+
+    def close():
+        try:
+            reader.close()
+        except Exception as error:
+            close_errors.append(error)
+        finally:
+            close_done.set()
+
+    worker = threading.Thread(target=consume, daemon=True)
+    closer = threading.Thread(target=close, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(5), "consumer did not enter the batch"
+        closer.start()
+        assert requested.wait(5), "close request was not published"
+        assert not close_done.is_set(), "close returned before the active batch completed"
+    finally:
+        release.set()
+        worker.join(5)
+        if closer.ident is not None:
+            closer.join(5)
+        reader.close()
+        if consumer == "c_stream":
+            stream.close()
+
+    assert not worker.is_alive() and not closer.is_alive()
+    assert not close_errors
+    if fetch_error:
+        assert len(errors) == 1
+        # Arrow's C stream translates the Python exception to ArrowInvalid.
+        assert "unrelated fetch failure" in str(errors[0])
+        if consumer != "c_stream":
+            assert isinstance(errors[0], mssql_python.ProgrammingError)
+    else:
+        assert not errors
+    assert reader.closed
+    cursor.execute("select 99")
+    assert cursor.fetchone()[0] == 99
+
+
+def test_arrow_reader_idle_close_request_does_not_cancel(cursor):
+    """An idle request must not close the statement before iterator cleanup."""
+    from mssql_python import ddbc_bindings
+
+    reader = cursor.execute("select top 10 1 a from sys.objects").arrow_reader(batch_size=2)
+    try:
+        assert next(reader).num_rows == 2
+        reader._close_requested.request_close()
+        assert ddbc_bindings.DDBCSQLNumResultCols(cursor.hstmt) == 1
+        with pytest.raises(StopIteration):
+            reader.read_next_batch()
+    finally:
+        reader.close()
+    cursor.execute("select 99")
+    assert cursor.fetchone()[0] == 99
+
+
+def test_arrow_reader_close_before_first_batch_releases_cursor(cursor, monkeypatch):
+    """The generator's unstarted state must not skip server-side cleanup."""
+    reader = cursor.execute("select 1 a").arrow_reader(batch_size=2)
+    handle_type = type(cursor.hstmt)
+    close_cursor = handle_type._close_cursor
+    calls = []
+
+    def observed_close(handle):
+        calls.append(handle)
+        close_cursor(handle)
+
+    monkeypatch.setattr(handle_type, "_close_cursor", observed_close)
+    reader.close()
+    reader.close()
+    assert calls == [cursor.hstmt]
+    assert cursor.rowcount == -1
+    cursor.execute("select 99")
+    assert cursor.fetchone()[0] == 99
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_arrow_reader_close_retries_after_sibling_operation(cursor, monkeypatch, started):
+    reader = cursor.execute("select n from (values (1), (2)) v(n)").arrow_reader(batch_size=1)
+    if started:
+        assert next(reader).num_rows == 1
+    handle = cursor.hstmt
+    rowcount = cursor.rowcount
+    rownumber = cursor.rownumber
+    close_cursor = type(handle)._close_cursor
+    calls = []
+
+    def observed_close(statement):
+        calls.append(statement)
+        close_cursor(statement)
+
+    monkeypatch.setattr(type(handle), "_close_cursor", observed_close)
+    try:
+        with cursor.connection.cursor() as sibling:
+            with sibling._query_operation():
+                with pytest.raises(mssql_python.ProgrammingError, match="operation in progress"):
+                    reader.close()
+                assert reader.closed and reader._generator is not None
+                assert not calls
+                assert cursor.rowcount == rowcount and cursor.rownumber == rownumber
+        reader.close()
+        reader.close()
+        assert calls == [handle]
+        assert cursor.rowcount == -1 and cursor.rownumber == -1
+        assert not cursor._has_result_set
+        assert reader._generator is None and reader._cursor is None and reader._inner is None
+        assert cursor.execute("select 99").fetchone()[0] == 99
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("action", ["close", "gc", "read"])
+def test_arrow_reader_does_not_touch_reexecuted_result(cursor, started, action):
+    import gc
+
+    statement = "select ? as value"
+    reader = cursor.execute(statement, 1).arrow_reader(batch_size=1)
+    if started:
+        assert next(reader).column(0).to_pylist() == [1]
+    cursor.execute(statement, 2)
+    rowcount = cursor.rowcount
+    if action == "gc":
+        del reader
+        gc.collect()
+    else:
+        if action == "read":
+            with pytest.raises(StopIteration):
+                reader.read_next_batch()
+        reader.close()
+    assert cursor.rowcount == rowcount
+    assert cursor.fetchone()[0] == 2
+
+
+def test_arrow_reader_does_not_close_next_result(cursor):
+    reader = cursor.execute("select 1 as value; select 2 as value").arrow_reader(batch_size=1)
+    assert cursor.nextset()
+    reader.close()
+    assert cursor.fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("action", ["close", "read"])
+def test_arrow_reader_ignores_replacement_statement(cursor, monkeypatch, action):
+    reader = cursor.execute("select 1 as value").arrow_reader()
+    with pytest.raises(mssql_python.ProgrammingError):
+        cursor.execute("select * from #arrow_missing_table")
+    handle_type = type(cursor.hstmt)
+    calls = []
+    close_cursor = handle_type._close_cursor
+
+    def observed_close(handle):
+        calls.append(handle)
+        close_cursor(handle)
+
+    monkeypatch.setattr(handle_type, "_close_cursor", observed_close)
+    try:
+        if action == "read":
+            with pytest.raises(StopIteration):
+                next(reader)
+    finally:
+        reader.close()
+    assert calls == [], "stale reader closed the replacement statement"
+    cursor.execute("select 2 as value")
+    assert cursor.fetchone()[0] == 2
+
+
+def test_arrow_reader_preserves_reexecuted_update_rowcount(cursor):
+    reader = cursor.execute("select 1 as value").arrow_reader()
+    cursor.execute("declare @rows table (value int); update @rows set value = 2")
+    assert cursor.rowcount == 0
+    reader.close()
+    assert cursor.rowcount == 0
+
+
+def test_arrow_reader_reentrant_close():
+    _run_arrow_probe("_arrow_reentrant_close_probe", timeout=10)
+
+
+def _run_arrow_probe(name, *args, timeout=30):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = "import runpy, sys; runpy.run_path(sys.argv[1])[sys.argv[2]](*sys.argv[3:])"
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(Path(__file__).resolve()), name, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+
+
+def _arrow_reentrant_close_probe():
+    import os
+    import signal
+
+    with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+        with connection.cursor() as cursor:
+            reader = cursor.execute("select 1 as value").arrow_reader(batch_size=1)
+            fetch = cursor._fetch_arrow_batch
+            previous = signal.signal(signal.SIGINT, lambda *_: reader.close())
+
+            def interrupted_fetch(*args):
+                signal.raise_signal(signal.SIGINT)
+                return fetch(*args)
+
+            cursor._fetch_arrow_batch = interrupted_fetch
+            try:
+                with pytest.raises(StopIteration):
+                    next(reader)
+            finally:
+                signal.signal(signal.SIGINT, previous)
+                cursor._fetch_arrow_batch = fetch
+            assert reader.closed
+            assert reader._generator.gi_frame is None
+            assert reader._cursor is None
+            assert cursor.rowcount == -1
+            cursor.execute("select 2 as value")
+            reader.close()
+            assert cursor.fetchone()[0] == 2
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "partial_cancel",
+        "partial_cancel_warning_first",
+        "closing_cancel",
+        "closing_hy007",
+        "closing_hy010",
+        "closing_24000",
+        "closing_error",
+        "closing_mixed",
+        "closing_mixed_cancel_first",
+    ],
+)
+def test_arrow_reader_native_cancel_boundary(outcome):
+    """Interpose native ODBC calls in an isolated process, never shared fixtures."""
+    _require_arrow_interposition()
+    _run_arrow_probe("_arrow_native_cancel_probe", outcome)
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_arrow_interposition_requires_compiled_controls(monkeypatch, requested):
+    import ctypes
+    from mssql_python import ddbc_bindings
+
+    monkeypatch.delattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", raising=False)
+    if requested:
+        monkeypatch.setenv("MSSQL_ARROW_TEST_INTERPOSITION", "1")
+    else:
+        monkeypatch.delenv("MSSQL_ARROW_TEST_INTERPOSITION", raising=False)
+
+    def unexpected_library_lookup(*args):
+        pytest.fail("Exported ODBC globals must not bypass compiled test controls")
+
+    monkeypatch.setattr(ctypes, "CDLL", unexpected_library_lookup)
+    expected = pytest.fail.Exception if requested else pytest.skip.Exception
+    with pytest.raises(expected, match="native test controls"):
+        _require_arrow_interposition()
+
+
+def _require_arrow_interposition():
+    import os
+    from mssql_python import ddbc_bindings
+
+    if not hasattr(ddbc_bindings.module, "_arrow_test_pointer_addresses"):
+        if os.environ.get("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Arrow interposition was requested but native test controls are missing")
+        pytest.skip("Requires compiled Arrow native test controls")
+
+
+def _arrow_odbc_pointers():
+    import ctypes
+    from mssql_python import ddbc_bindings
+
+    addresses = ddbc_bindings.module._arrow_test_pointer_addresses
+    names = ("SQLFetch_ptr", "SQLCancel_ptr", "SQLGetDiagRec_ptr")
+    return {name: ctypes.c_void_p.from_address(addresses[name]) for name in names}
+
+
+@pytest.mark.parametrize("cancel_result", ["driver", "success_with_info"])
+def test_arrow_reader_cancels_blocked_driver_fetch(cancel_result):
+    _require_arrow_interposition()
+    _run_arrow_probe("_arrow_blocked_driver_fetch_probe", cancel_result, timeout=45)
+
+
+def _arrow_blocked_driver_fetch_probe(cancel_result):
+    import ctypes
+    import os
+    import threading
+    import time
+    import uuid
+
+    callback = ctypes.WINFUNCTYPE if os.name == "nt" else ctypes.CFUNCTYPE
+    odbc_call = callback(ctypes.c_short, ctypes.c_void_p)
+    pointers = _arrow_odbc_pointers()
+    active = threading.Event()
+    cancelled = threading.Event()
+    finished = threading.Event()
+    errors = []
+    cancel_results = []
+    fetch_calls = []
+
+    @odbc_call
+    def fetch(handle):
+        if threading.get_ident() != worker.ident:
+            return real_fetch(handle)
+        fetch_calls.append(handle)
+        active.set()
+        try:
+            return real_fetch(handle)
+        finally:
+            active.clear()
+
+    @odbc_call
+    def cancel(handle):
+        result = real_cancel(handle)
+        if cancel_result == "success_with_info" and result in (0, 1):
+            result = 1
+        cancel_results.append(result)
+        cancelled.set()
+        return result
+
+    connection_string = os.environ["DB_CONNECTION_STRING"]
+    with (
+        mssql_python.connect(connection_string, autocommit=True) as locker,
+        mssql_python.connect(connection_string, autocommit=True) as connection,
+    ):
+        with locker.cursor() as control, connection.cursor() as cursor:
+            original = {name: pointer.value for name, pointer in pointers.items()}
+            real_fetch = odbc_call(original["SQLFetch_ptr"])
+            real_cancel = odbc_call(original["SQLCancel_ptr"])
+            table = "##arrow_cancel_" + uuid.uuid4().hex
+            control.execute(f"create table {table} (value int primary key, payload char(4000))")
+            control.execute(
+                f"insert into {table} select top (4096) "
+                "row_number() over (order by (select null)), replicate('x', 4000) "
+                "from sys.all_objects a cross join sys.all_objects b"
+            )
+            locker_id = control.execute("select @@spid").fetchone()[0]
+            reader_id = cursor.execute("select @@spid").fetchone()[0]
+            locker.autocommit = False
+            control.execute(
+                f"update {table} with (rowlock) set payload = 'locked' where value = 4096"
+            )
+            cursor.execute("set lock_timeout 20000")
+            reader = cursor.execute(
+                f"select value, payload from {table} with (readcommittedlock, rowlock, index(1)) "
+                "order by value option (maxdop 1)"
+            ).arrow_reader(batch_size=64)
+
+            def consume():
+                try:
+                    for _ in reader:
+                        pass
+                except pa.ArrowInvalid as error:
+                    if not reader.closed:
+                        errors.append(error)
+                except Exception as error:
+                    errors.append(error)
+                finally:
+                    finished.set()
+
+            worker = threading.Thread(target=consume, daemon=True)
+            pointers["SQLFetch_ptr"].value = ctypes.cast(fetch, ctypes.c_void_p).value
+            pointers["SQLCancel_ptr"].value = ctypes.cast(cancel, ctypes.c_void_p).value
+            worker.start()
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    fetch_count = len(fetch_calls)
+                    was_fetching = active.is_set()
+                    blocked = control.execute(
+                        "select wait_type from sys.dm_exec_requests "
+                        "where session_id = ? and blocking_session_id = ? "
+                        "and wait_type like 'LCK_M_%'",
+                        reader_id,
+                        locker_id,
+                    ).fetchone()
+                    if (
+                        blocked
+                        and was_fetching
+                        and active.is_set()
+                        and len(fetch_calls) == fetch_count
+                    ):
+                        break
+                    assert not finished.is_set(), errors
+                    time.sleep(0.01)
+                else:
+                    pytest.fail(
+                        "No outstanding blocked SQLFetch observed; DMV visibility is required: "
+                        f"fetches={len(fetch_calls)}, active={active.is_set()}, "
+                        f"finished={finished.is_set()}, blocked={blocked}, errors={errors}"
+                    )
+                assert active.is_set(), "the blocked operation was not SQLFetch"
+                reader.close()
+                assert finished.wait(5), "real driver fetch did not terminate after SQLCancel"
+                assert cancelled.is_set() and len(cancel_results) == 1, cancel_results
+                assert cancel_results[0] in (0, 1), cancel_results
+                assert not errors, errors
+                # The blocking transaction is deliberately still open.
+                cursor.execute("select 99")
+                assert cursor.fetchone()[0] == 99
+            finally:
+                locker.rollback()
+                worker.join(5)
+                assert not worker.is_alive(), "driver fetch remained blocked after rollback"
+                for name, pointer in pointers.items():
+                    pointer.value = original[name]
+                reader.close()
+
+
+def _arrow_native_cancel_probe(outcome):
+    import ctypes
+    import os
+    import threading
+    from mssql_python import ddbc_bindings
+
+    callback = ctypes.WINFUNCTYPE if os.name == "nt" else ctypes.CFUNCTYPE
+    fetch_type = callback(ctypes.c_short, ctypes.c_void_p)
+    diag_type = callback(
+        ctypes.c_short,
+        ctypes.c_short,
+        ctypes.c_void_p,
+        ctypes.c_short,
+        ctypes.POINTER(ctypes.c_ushort),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ushort),
+        ctypes.c_short,
+        ctypes.POINTER(ctypes.c_short),
+    )
+    pointers = _arrow_odbc_pointers()
+    closing = not outcome.startswith("partial_cancel")
+    unrelated_error = outcome == "closing_error" or outcome.startswith("closing_mixed")
+    entered = threading.Event()
+    cancel_entered = threading.Event()
+    release_fetch = threading.Event()
+    release_cancel = threading.Event()
+    cancel_done = threading.Event()
+    finished = threading.Event()
+    errors = []
+    close_errors = []
+    violations = []
+    calls = []
+
+    @fetch_type
+    def fetch(handle):
+        calls.append(handle)
+        ret = real_fetch(handle)
+        if ret != 0:
+            violations.append(("unexpected real fetch result", ret))
+        entered.set()
+        if closing and not release_fetch.wait(10):
+            violations.append("fetch release timed out")
+        return (
+            1
+            if not closing or outcome == "closing_cancel" or outcome.startswith("closing_mixed")
+            else -1
+        )
+
+    @fetch_type
+    def cancel(_handle):
+        cancel_entered.set()
+        if not release_cancel.wait(10):
+            violations.append("cancel release timed out")
+        cancel_done.set()
+        return 0
+
+    @diag_type
+    def diag(_kind, _handle, record, state, native, message, capacity, length):
+        if closing and not cancel_done.is_set():
+            violations.append("diagnostics raced SQLCancel")
+        multiple = outcome.startswith("closing_mixed") or outcome == "partial_cancel_warning_first"
+        if record > (2 if multiple else 1):
+            return 100
+        text = {
+            "closing_error": "22003",
+            "closing_hy007": "HY007",
+            "closing_hy010": "HY010",
+            "closing_24000": "24000",
+            "closing_mixed": "22003" if record == 1 else "HY008",
+            "closing_mixed_cancel_first": "HY008" if record == 1 else "22003",
+            "partial_cancel_warning_first": "01000" if record == 1 else "HY008",
+        }.get(outcome, "HY008")
+        for index, character in enumerate(text + "\0"):
+            state[index] = ord(character)
+        native[0] = 8115 if text == "22003" else 0
+        diagnostic = "injected diagnostic " + text
+        length[0] = len(diagnostic)
+        if capacity:
+            copied = min(len(diagnostic), capacity - 1)
+            for index in range(copied):
+                message[index] = ord(diagnostic[index])
+            message[copied] = 0
+        return 1 if capacity <= len(diagnostic) else 0
+
+    with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+        with connection.cursor() as cursor:
+            reader = cursor.execute(
+                "select top 1000 1 a from sys.objects o1, sys.objects o2"
+            ).arrow_reader(batch_size=128)
+            original = {name: pointer.value for name, pointer in pointers.items()}
+            real_fetch = fetch_type(original["SQLFetch_ptr"])
+
+            def consume():
+                try:
+                    next(reader)
+                except StopIteration:
+                    pass
+                except Exception as error:
+                    errors.append(error)
+                finally:
+                    finished.set()
+
+            def close():
+                try:
+                    reader.close()
+                except Exception as error:
+                    close_errors.append(error)
+
+            worker = threading.Thread(target=consume, daemon=True)
+            closer = threading.Thread(target=close, daemon=True)
+            try:
+                pointers["SQLFetch_ptr"].value = ctypes.cast(fetch, ctypes.c_void_p).value
+                pointers["SQLCancel_ptr"].value = ctypes.cast(cancel, ctypes.c_void_p).value
+                pointers["SQLGetDiagRec_ptr"].value = ctypes.cast(diag, ctypes.c_void_p).value
+                worker.start()
+                assert entered.wait(5)
+                if closing:
+                    closer.start()
+                    assert cancel_entered.wait(5)
+                    release_fetch.set()
+                    assert not finished.wait(0.1), "fetch escaped the cancellation fence"
+                release_cancel.set()
+                worker.join(5)
+                if closer.ident is not None:
+                    closer.join(5)
+                assert not worker.is_alive() and not closer.is_alive()
+            finally:
+                release_fetch.set()
+                release_cancel.set()
+                worker.join(5)
+                if closer.ident is not None:
+                    closer.join(5)
+                for name, pointer in pointers.items():
+                    pointer.value = original[name]
+                reader.close()
+
+            assert not violations, violations
+            assert not close_errors, close_errors
+            assert len(calls) == 1, "cancelled batch issued another SQLFetch"
+            if closing and not unrelated_error:
+                assert not errors, errors
+            else:
+                expected = (
+                    mssql_python.DataError if unrelated_error else mssql_python.OperationalError
+                )
+                assert len(errors) == 1 and isinstance(errors[0], expected), errors
+                state = "22003" if unrelated_error else "HY008"
+                assert "injected diagnostic " + state in str(errors[0]), errors
+                assert errors[0].sqlstate == state
+                assert errors[0].native_error == (8115 if unrelated_error else 0)
+            cursor.execute("select 99")
+            assert cursor.fetchone()[0] == 99
 
 
 def test_arrow_reader_diagnostics_drained_on_close(cursor: mssql_python.Cursor):
@@ -612,6 +2047,13 @@ def test_arrow_reader_drains_diagnostics_when_close_cursor_succeeds(
         "post-close drain was skipped on the SQL_CLOSE success path "
         "(SQL_SUCCESS_WITH_INFO warnings would be lost)"
     )
+    assert call_count["n"] == 2
+
+    reader = cursor.execute("SELECT 1 AS a UNION ALL SELECT 2").arrow_reader(batch_size=1)
+    call_count["n"] = 0
+    assert sum(batch.num_rows for batch in reader) == 2
+    assert call_count["n"] == 1, "Natural exhaustion must only drain SQL_CLOSE diagnostics"
+    assert cursor.messages == [("01000", "synthetic warning #1")]
 
 
 def test_arrow_reader_close_retries_after_failed_attempt(cursor: mssql_python.Cursor):
@@ -832,43 +2274,46 @@ def test_arrow_reader_cleanup_survives_diag_drain_failure(conn_str, monkeypatch)
         conn.close()
 
 
-def test_arrow_reader_cleanup_survives_close_cursor_failure(conn_str, monkeypatch):
+def test_arrow_reader_cleanup_survives_close_cursor_failure(cursor, monkeypatch):
     """If ``hstmt._close_cursor()`` raises inside the cleanup generator, the
     handler swallows and continues to the bookkeeping-reset step.  A
     ``SQLFreeStmt(SQL_CLOSE)`` failure must be a WARNING, not a crash."""
+    from unittest.mock import Mock
     from mssql_python import cursor as cursor_mod
 
-    conn = mssql_python.connect(conn_str)
-    try:
-        tmp = conn.cursor()
-        reader = tmp.execute("select top 5 1 a from sys.objects").arrow_reader(batch_size=2)
-        _ = reader.read_next_batch()
+    reader = cursor.execute("select top 5 1 a from sys.objects").arrow_reader(batch_size=2)
+    assert reader.read_next_batch().num_rows == 2
+    original_handle = cursor.hstmt
+    failure = RuntimeError("simulated SQLFreeStmt failure")
+    close_attempts = []
+    warning = Mock()
+    cursor.rowcount = 5
+    assert cursor._has_result_set
 
-        real_hstmt = tmp.hstmt
+    def fail_close(handle):
+        close_attempts.append(handle)
+        raise failure
 
-        class FakeHstmt:
-            # reader.close() invokes SQLCancel via hstmt._cancel() before it
-            # closes the generator; provide a no-op so we exercise the SQL_CLOSE
-            # path specifically.
-            def _cancel(self_inner):
-                pass
+    with monkeypatch.context() as patch:
+        patch.setattr(type(original_handle), "_close_cursor", fail_close)
+        patch.setattr(cursor_mod.logger, "warning", warning)
+        reader.close()
+        reader.close()
 
-            def _close_cursor(self_inner):
-                raise RuntimeError("simulated SQLFreeStmt failure")
-
-        tmp.hstmt = FakeHstmt()
-        # Neutralize the diag drain — it would crash on our fake hstmt.
-        monkeypatch.setattr(cursor_mod.ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda _h: [])
-        try:
-            reader.close()
-            assert reader.closed is True
-        finally:
-            # Restore the real hstmt before closing tmp so ODBC teardown is clean.
-            tmp.hstmt = real_hstmt
-            monkeypatch.undo()
-            tmp.close()
-    finally:
-        conn.close()
+    assert cursor.hstmt is original_handle
+    assert close_attempts == [original_handle]
+    warning.assert_called_once()
+    message, error = warning.call_args.args
+    assert "arrow_reader cleanup: _close_cursor failed" in message
+    assert "server-side cursor may remain open" in message
+    assert error is failure
+    assert reader.closed
+    assert reader._generator is None
+    assert cursor.rowcount == -1
+    assert cursor._rownumber == -1
+    assert not cursor._has_result_set
+    cursor.execute("select 99")
+    assert cursor.fetchone()[0] == 99
 
 
 def test_arrow_reader_cleanup_survives_bookkeeping_reset_failure(conn_str, monkeypatch):

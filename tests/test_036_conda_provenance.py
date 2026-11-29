@@ -58,7 +58,7 @@ def release_sources():
     }
 
 
-def _component_files(name, version, rs=None):
+def _component_files(name, version, rs=None, python_tag="cp313"):
     prefix = f"{name.replace('-', '_')}-{version}.dist-info/"
     metadata = f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n"
     files = {}
@@ -71,14 +71,23 @@ def _component_files(name, version, rs=None):
         files.update(
             {
                 "mssql_py_core/__init__.py": b"",
-                "mssql_py_core/mssql_py_core.cp313-win_amd64.pyd": b"native fixture",
+                f"mssql_py_core/mssql_py_core.{python_tag}-win_amd64.pyd": b"native fixture",
             }
         )
     if name == "mssql-python-rs":
         files.update(
             {path: b"private native fixture" for path in contracts.rs_private_libraries("win-64")}
         )
-    tag = "py3-none-win_amd64" if name == "mssql-python-odbc" else "cp313-cp313-win_amd64"
+    tag = (
+        "py3-none-win_amd64"
+        if name == "mssql-python-odbc"
+        else f"{python_tag}-{python_tag}-win_amd64"
+    )
+    if name == "mssql-python-rs" and python_tag == "cp315":
+        tag = "cp310-abi3-win_amd64"
+        files["mssql_py_core/mssql_py_core.pyd"] = files.pop(
+            f"mssql_py_core/mssql_py_core.{python_tag}-win_amd64.pyd"
+        )
     files[prefix + "METADATA"] = metadata.encode()
     files[prefix + "WHEEL"] = f"Wheel-Version: 1.0\nTag: {tag}\n".encode()
     files[prefix + "RECORD"] = "".join(
@@ -339,6 +348,7 @@ def test_public_wheel_controls_use_actual_metadata_ownership_and_hashes(
         "missing-record",
         "missing-wheel",
         "wrong-root",
+        "other-python-root",
         "duplicate-metadata",
         "unowned-core",
         "unrecorded-core",
@@ -352,7 +362,8 @@ def test_public_wheel_controls_use_actual_metadata_ownership_and_hashes(
         "missing-core",
         "missing-private-driver",
         "missing-receipt",
-        "wrong-transport",
+        "wrong-index",
+        "stable-rs-override",
         "missing-selected-wheel",
         "wrong-selected-wheel",
         "wrong-wheel-tags",
@@ -378,27 +389,33 @@ def test_public_wheel_controls_use_actual_metadata_ownership_and_hashes(
         ),
     ],
 )
-def test_source_bound_release_components(tmp_path, monkeypatch, capsys, problem):
+@pytest.mark.parametrize("python_version", ["3.13", "3.15"])
+def test_source_bound_release_components(tmp_path, monkeypatch, capsys, problem, python_version):
+    python_tag = "cp" + python_version.replace(".", "")
+    minor = int(python_version.split(".")[1])
     with_rs = problem not in {"legacy", "new-source-legacy"} and not problem.startswith("legacy-")
     versions = {"mssql-python": "1.15.0", "mssql-python-odbc": "18.6.2.1"}
     if with_rs:
         versions["mssql-python-rs"] = "0.2.0"
     files = {}
     for name, version in versions.items():
-        files.update(_component_files(name, version, "0.2.0" if with_rs else None))
+        files.update(_component_files(name, version, "0.2.0" if with_rs else None, python_tag))
     if problem == "new-source-legacy":
         versions["mssql-python-rs"] = "0.2.0"
     rs_prefix = "mssql_python_rs-0.2.0.dist-info/"
     binding_key = "mssql_python-1.15.0.dist-info/METADATA"
-    selected = "mssql_python_rs-0.2.0-cp313-cp313-win_amd64.whl"
+    rs_tag = "cp310-abi3" if python_tag == "cp315" else "cp313-cp313"
+    selected = f"mssql_python_rs-0.2.0-{rs_tag}-win_amd64.whl"
     receipt = {
         "distribution_version": "0.2.0",
-        "transport_version": "0.2.0-dev.transport",
-        "feed_url": inputs.DEFAULT_FEED,
-        "package_id": inputs.PACKAGE_ID,
-        "package_sha256": "a" * 64,
+        "index_url": inputs.DEFAULT_INDEX,
+        "version_override": False,
         "wheel_sha256": {selected: "b" * 64},
     }
+    if problem == "wrong-index":
+        receipt["index_url"] = inputs.DEV_INDEX
+    elif problem == "stable-rs-override":
+        receipt["version_override"] = True
     if with_rs:
         files[rs_prefix + "conda-wheel-source.txt"] = (selected + "\n").encode()
     if "-alias-" in problem:
@@ -464,21 +481,27 @@ def test_source_bound_release_components(tmp_path, monkeypatch, capsys, problem)
     elif problem == "wrong-wheel-tags":
         files[rs_prefix + "WHEEL"] = b"Tag: cp310-cp310-win_amd64\n"
     elif problem == "wrong-wheel-target":
-        wrong = selected.replace("313", "312")
+        wrong = "mssql_python_rs-0.2.0-cp316-cp316-win_amd64.whl"
         receipt["wheel_sha256"] = {wrong: "b" * 64}
         files[rs_prefix + "conda-wheel-source.txt"] = (wrong + "\n").encode()
-        files[rs_prefix + "WHEEL"] = b"Tag: cp312-cp312-win_amd64\n"
+        files[rs_prefix + "WHEEL"] = b"Tag: cp316-cp316-win_amd64\n"
     root = tmp_path / "conda"
-    package = root / "win-64" / "mssql-python-1.15.0-py313_0.tar.bz2"
+    package = root / "win-64" / f"mssql-python-1.15.0-py{python_tag[2:]}_0.tar.bz2"
     package.parent.mkdir(parents=True)
     index = {
         "name": "mssql-python",
         "version": "1.15.0",
         "subdir": "win-64",
-        "build": "py313_0",
-        "depends": ["python >=3.13,<3.14.0a0", "python_abi 3.13.* *_cp313"],
+        "build": f"py{python_tag[2:]}_0",
+        "depends": [
+            f"python >={python_version},<3.{minor + 1}.0a0",
+            f"python_abi {python_version}.* *_{python_tag}",
+        ],
     }
-    prefix = "wrong/site-packages/" if problem == "wrong-root" else "Lib/site-packages/"
+    canonical_root = "lib/python/site-packages/" if python_tag == "cp315" else "Lib/site-packages/"
+    prefix = "wrong/site-packages/" if problem == "wrong-root" else canonical_root
+    if problem == "other-python-root":
+        prefix = "Lib/site-packages/" if python_tag == "cp315" else "lib/python/site-packages/"
     members = [
         ("info/index.json", json.dumps(index).encode()),
         *((prefix + key, value) for key, value in files.items()),
@@ -486,7 +509,7 @@ def test_source_bound_release_components(tmp_path, monkeypatch, capsys, problem)
     if problem == "duplicate-payload":
         members.append(members[-1])
     elif problem == "core-root-alias":
-        members.append(("LIB/SITE-PACKAGES/mssql_py_core/unrecorded.py", b""))
+        members.append((canonical_root.upper() + "mssql_py_core/unrecorded.py", b""))
     with tarfile.open(package, "w:bz2") as contents:
         for name, data in members:
             entry = tarfile.TarInfo(name)
@@ -496,14 +519,6 @@ def test_source_bound_release_components(tmp_path, monkeypatch, capsys, problem)
         (root / "rs-transport.json").write_text(json.dumps(receipt))
     monkeypatch.setenv(
         "RELEASE_VERSIONS", json.dumps(versions) if problem != "missing-version-env" else ""
-    )
-    monkeypatch.setenv(
-        "RS_TRANSPORT_VERSION",
-        (
-            "wrong"
-            if problem == "wrong-transport"
-            else "0.2.0-dev.transport" if "mssql-python-rs" in versions else ""
-        ),
     )
     result = cli.main(
         [
@@ -515,15 +530,97 @@ def test_source_bound_release_components(tmp_path, monkeypatch, capsys, problem)
             "--allowed-subdirs",
             "win-64",
             "--pythons",
-            "3.13",
+            python_version,
             "--mssql-python-version",
             "0.0.0" if problem == "mismatched-binding-override" else "1.15.0",
             "--release-versions",
         ]
     )
+    output = capsys.readouterr()
     assert result == (
         0 if problem in {"legacy", "rs", "rs-extra-owned", "rs-pyc-owned"} else 1
-    ), capsys.readouterr()
+    ), output
+    if problem == "stable-rs-override":
+        assert "RS version overrides are not eligible for Conda release." in output.err
+        assert "COMPONENT_INPUT_OK" not in output.out
+        assert "release-ready" not in output.out
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        "source",
+        "smoke",
+        "smoke-rs",
+        "smoke-unavailable",
+        "smoke-bad-dependency",
+        "smoke-wrong-target",
+    ],
+)
+def test_published_smoke_is_explicit_and_independent_of_unpublished_source(
+    tmp_path, monkeypatch, capsys, profile
+):
+    source = {"mssql-python": "1.16.0", "mssql-python-odbc": "18.6.2.2"}
+    published = {"mssql-python": "1.15.0", "mssql-python-odbc": "18.6.2.1"}
+    if profile == "smoke-rs":
+        published["mssql-python-rs"] = "0.3.0"
+    reads, requests, selected = [], [], []
+    monkeypatch.setattr(inputs, "read_release_versions", lambda read: reads.append(True) or source)
+
+    def pypi(url, *, timeout):
+        assert url == "https://pypi.org/pypi/mssql-python/json" and timeout == 60
+        requests.append(url)
+        if profile == "smoke-unavailable":
+            raise HTTPError(url, 404, "not published", {}, None)
+        requirements = [
+            f"{name}=={version}" for name, version in published.items() if name != "mssql-python"
+        ]
+        if profile == "smoke-bad-dependency":
+            requirements = ["mssql-python-odbc>=18.6.2.1"]
+        return io.BytesIO(
+            json.dumps(
+                {
+                    "info": {
+                        "name": "mssql-python",
+                        "version": published["mssql-python"],
+                        "requires_dist": requirements,
+                    }
+                }
+            ).encode()
+        )
+
+    def fetch(versions, *args):
+        selected.append(versions)
+        return versions
+
+    monkeypatch.setattr(inputs, "urlopen", pypi)
+    monkeypatch.setattr(inputs, "fetch_wheels", fetch)
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    result = cli.main(
+        [
+            "fetch-wheels",
+            "--wheel-dir",
+            str(tmp_path),
+            "--requirements-file",
+            str(tmp_path / "pins"),
+            "--python-tag",
+            "cp315" if profile == "smoke-wrong-target" else "cp311",
+            "--conda-subdir",
+            "linux-64",
+            *([] if profile == "source" else ["--published-smoke"]),
+        ]
+    )
+    assert reads == ([True] if profile == "source" else [])
+    assert len(requests) == (0 if profile in {"source", "smoke-wrong-target"} else 1)
+    failed = profile in {"smoke-unavailable", "smoke-bad-dependency", "smoke-wrong-target"}
+    assert selected == ([] if failed else [source if profile == "source" else published])
+    assert result == int(failed)
+    assert output.exists() == (not failed)
+    if failed:
+        assert "ERROR:" in capsys.readouterr().err
+    else:
+        assert output.read_text() == f"rsRequired={str(profile == 'smoke-rs').lower()}\n"
 
 
 @pytest.mark.parametrize("with_rs", [False, True])
@@ -604,11 +701,66 @@ def chain(release_sources):
     producer_run["resources"]["pipelines"] = {
         "buildPipeline": {"pipeline": {"id": 173176}, "version": "26250.2"}
     }
+    wheel["reason"] = "manual"
+    wheel_run["templateParameters"] = {
+        "oneBranchType": "Official",
+        "runSdlTasks": True,
+        "signWindowsBinaries": True,
+        "windowsConfigs": [{"pyVer": "312", "arch": "x64"}, {"pyVer": "312", "arch": "arm64"}],
+        "macosConfigs": [{"pyVer": "312"}],
+        "linuxConfigs": [{"tag": "manylinux_2_28", "arch": "aarch64"}],
+    }
+    timeline = []
+    for identifier in (
+        "Win_py312_x64.BuildWheel.__default",
+        "Win_py312_arm64.BuildWheel.__default",
+        "MacOS_py312.BuildWheel.__default",
+        "Linux_manylinux_2_28_aarch64.BuildWheels.__default",
+        "ODBC_BuildAll.BuildWheel.__default",
+    ):
+        timeline.append(
+            {
+                "id": identifier,
+                "identifier": identifier,
+                "type": "Job",
+                "state": "completed",
+                "result": "succeeded",
+                "attempt": 1,
+            }
+        )
+        label = "ODBC" if identifier.startswith("ODBC_") else "Python"
+        tasks = [
+            (f"ESRP MalwareScanning - {label} Wheels (Official)", "EsrpMalwareScanning"),
+            ("Component Governance Detection", "ComponentGovernanceComponentDetection"),
+        ]
+        if identifier.startswith("Win_"):
+            tasks.extend(
+                [
+                    ("ESRP MalwareScanning - Native extension", "EsrpMalwareScanning"),
+                    ("ESRP CodeSigning - Native extension (.pyd)", "EsrpCodeSigning"),
+                    ("Verify Authenticode signature (native extension)", "PowerShell"),
+                    ("Verify signed .pyd inside built wheel", "PowerShell"),
+                ]
+            )
+        timeline.extend(
+            {
+                "id": f"{identifier}-{index}",
+                "parentId": identifier,
+                "type": "Task",
+                "name": name,
+                "task": {"name": task},
+                "state": "completed",
+                "result": "succeeded",
+                "attempt": 1,
+            }
+            for index, (name, task) in enumerate(tasks)
+        )
     records = {
         "build/builds/174195?api-version=7.1": producer,
         "pipelines/2318/runs/174195?api-version=7.1": producer_run,
         "build/builds/173176?api-version=7.1": wheel,
         "pipelines/2199/runs/173176?api-version=7.1": wheel_run,
+        "build/builds/173176/timeline?api-version=7.1": {"records": timeline},
     }
     records.update(_source_record(path, content) for path, content in release_sources.items())
     return records
@@ -638,6 +790,201 @@ def test_exact_recorded_wheel_run_is_verified_not_packaging_mode_or_build_number
     }
     assert result["producer"]["commit"] == "a" * 40  # Recipe and wheel commits can differ.
     assert result["versions"] == {"mssql-python": "1.15.0", "mssql-python-odbc": "18.6.2.1"}
+
+
+@pytest.mark.parametrize("problem", [None, "false", "numeric", "duplicate-key", "missing-scan"])
+def test_manual_wheel_run_requires_unambiguous_matrix_and_successful_checks(chain, problem):
+    params = chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"]
+    params.update(
+        runSdlTasks="True",
+        signWindowsBinaries="True",
+        windowsConfigs="- pyVer: 312\r\n  arch: x64\r\n- pyVer: 312\r\n  arch: arm64",
+        macosConfigs="- pyVer: 312",
+        linuxConfigs="- tag: manylinux_2_28\n  arch: aarch64\n  pythonBins: cp310 cp311",
+    )
+    if problem is None:
+        assert _verify(chain)["productionEligible"]
+        return
+    if problem in ("false", "numeric"):
+        params["runSdlTasks"] = "False" if problem == "false" else 1
+        error = "runSdlTasks was not enabled"
+    elif problem == "duplicate-key":
+        params["windowsConfigs"] += "\n  arch: x64"
+        error = "invalid|Invalid"
+    else:
+        records = chain["build/builds/173176/timeline?api-version=7.1"]["records"]
+        records.remove(
+            next(r for r in records if r["id"] == "Win_py312_arm64.BuildWheel.__default-0")
+        )
+        error = "lacks completed/succeeded"
+    with pytest.raises(ValueError, match=error):
+        _verify(chain)
+
+
+@pytest.mark.parametrize("selection", ["all", "x64"])
+@pytest.mark.parametrize("problem", [None, "missing-job", "missing-scan"])
+def test_sharded_linux_matrix_requires_each_selected_jobs_security(chain, selection, problem):
+    yaml = pytest.importorskip("yaml")
+    pipeline = yaml.safe_load(
+        (_PATH.parents[2] / "OneBranchPipelines/build-release-package-pipeline.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    configs = next(p["default"] for p in pipeline["parameters"] if p["name"] == "linuxConfigs")
+    if selection == "x64":
+        configs = [c for c in configs if c["arch"] == "x86_64"]
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "linuxConfigs"
+    ] = configs
+    timeline = chain["build/builds/173176/timeline?api-version=7.1"]["records"]
+    legacy = "Linux_manylinux_2_28_aarch64.BuildWheels.__default"
+    linux_records = [r for r in timeline if r.get("id") == legacy or r.get("parentId") == legacy]
+    timeline[:] = [r for r in timeline if r not in linux_records]
+    for config in configs:
+        identifier = (
+            f"Linux_{config['tag']}_{config['arch']}_{config['shard']}.BuildWheels.__default"
+        )
+        timeline.extend(
+            {
+                key: (
+                    value.replace(legacy, identifier)
+                    if key in {"id", "identifier", "parentId"}
+                    else value
+                )
+                for key, value in record.items()
+            }
+            for record in linux_records
+        )
+    if problem:
+        timeline.remove(
+            next(
+                r
+                for r in timeline
+                if (
+                    r.get("id") == identifier
+                    if problem == "missing-job"
+                    else r.get("parentId") == identifier
+                )
+            )
+        )
+        with pytest.raises(ValueError, match="missing or did not succeed|lacks completed"):
+            _verify(chain)
+    else:
+        assert _verify(chain)["productionEligible"] is True
+
+
+@pytest.mark.parametrize("shard", [None, "", "invalid-shard", 1])
+def test_invalid_linux_shard_is_not_treated_as_legacy(chain, shard):
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"]["linuxConfigs"][0][
+        "shard"
+    ] = shard
+    with pytest.raises(ValueError, match="linuxConfigs evidence is invalid"):
+        _verify(chain)
+
+
+def test_duplicate_linux_shards_are_rejected(chain):
+    configs = chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "linuxConfigs"
+    ]
+    configs[0]["shard"] = "py310_312"
+    configs.append(dict(configs[0]))
+    with pytest.raises(ValueError, match="linuxConfigs contains duplicate jobs"):
+        _verify(chain)
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "nonofficial",
+        "missing-parameters",
+        "sdl-disabled",
+        "signing-disabled",
+        "empty-matrix",
+        "missing-timeline",
+        "missing-job",
+        "missing-wheel-scan",
+        "missing-odbc-scan",
+        "missing-signing",
+        "missing-signature-verification",
+        "failed-task",
+        "skipped-task",
+        "wrong-task-kind",
+        "wrong-job",
+        "previous-attempt",
+    ],
+)
+def test_wheel_security_evidence_required_for_production(chain, problem):
+    run = chain["pipelines/2199/runs/173176?api-version=7.1"]
+    timeline = chain["build/builds/173176/timeline?api-version=7.1"]["records"]
+    params = run["templateParameters"]
+    scan = next(
+        record
+        for record in timeline
+        if record.get("name") == "ESRP MalwareScanning - Python Wheels (Official)"
+        and record["parentId"].startswith("Win_py312_arm64.")
+    )
+    if problem == "nonofficial":
+        params["oneBranchType"] = "NonOfficial"
+    elif problem == "missing-parameters":
+        del run["templateParameters"]
+    elif problem == "sdl-disabled":
+        params["runSdlTasks"] = False
+    elif problem == "signing-disabled":
+        params["signWindowsBinaries"] = False
+    elif problem == "empty-matrix":
+        params["windowsConfigs"] = []
+    elif problem == "missing-timeline":
+        timeline.clear()
+    elif problem == "missing-job":
+        timeline[:] = [record for record in timeline if record.get("id") != scan["parentId"]]
+    elif problem == "missing-wheel-scan":
+        timeline.remove(scan)
+    elif problem in {"missing-odbc-scan", "missing-signing", "missing-signature-verification"}:
+        label = {
+            "missing-odbc-scan": "ESRP MalwareScanning - ODBC Wheels (Official)",
+            "missing-signing": "ESRP CodeSigning - Native extension (.pyd)",
+            "missing-signature-verification": "Verify signed .pyd inside built wheel",
+        }[problem]
+        timeline.remove(next(record for record in timeline if record.get("name") == label))
+    elif problem in {"failed-task", "skipped-task"}:
+        scan["result"] = problem.removesuffix("-task")
+    elif problem == "wrong-task-kind":
+        scan["task"]["name"] = "CmdLine"
+    elif problem == "wrong-job":
+        scan["parentId"] = "unrelated-job"
+    elif problem == "previous-attempt":
+        next(record for record in timeline if record["id"] == scan["parentId"])["attempt"] = 2
+    with pytest.raises(ValueError, match="Production publication is ineligible"):
+        _verify(chain)
+    result = _verify(chain, publish=False)
+    assert result["productionEligible"] is False
+    assert result["productionIneligibilityReasons"]
+
+
+@pytest.mark.parametrize("reason", ["schedule", "individualCI", "batchedCI"])
+def test_forced_official_wheel_run_still_requires_completed_security_checks(chain, reason):
+    chain["build/builds/173176?api-version=7.1"]["reason"] = reason
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "oneBranchType"
+    ] = "NonOfficial"
+    assert _verify(chain)["productionEligible"] is True
+    chain["build/builds/173176/timeline?api-version=7.1"]["records"].clear()
+    with pytest.raises(ValueError, match="Production publication is ineligible"):
+        _verify(chain)
+
+
+@pytest.mark.parametrize("reason", ["individualCI", "batchedCI"])
+def test_feature_branch_ci_cannot_claim_forced_official_mode(chain, reason):
+    chain["build/builds/173176?api-version=7.1"]["reason"] = reason
+    chain["build/builds/173176?api-version=7.1"]["sourceBranch"] = "refs/heads/feature"
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "oneBranchType"
+    ] = "NonOfficial"
+    assert provenance._wheel_security_reasons(
+        chain.__getitem__,
+        chain["build/builds/173176?api-version=7.1"],
+        chain["pipelines/2199/runs/173176?api-version=7.1"],
+    ) == ["wheel producer did not use Official mode"]
 
 
 @pytest.mark.parametrize(
@@ -893,7 +1240,7 @@ def test_provenance_cli_executes_same_chain_in_both_modes(monkeypatch, chain, ca
     output = capsys.readouterr().out
     result = json.loads(output.splitlines()[0].split(": ", 1)[1])
     assert result["wheel"]["run"] == 173176
-    assert ("Validate-only:" in output) == (publish == "false")
+    assert ("Non-publishing run:" in output) == (publish == "false")
     directive = "##vso[task.setvariable variable=releaseVersions;isOutput=true]"
     assert (
         json.loads(
@@ -903,6 +1250,31 @@ def test_provenance_cli_executes_same_chain_in_both_modes(monkeypatch, chain, ca
         )
         == result["versions"]
     )
+
+
+@pytest.mark.parametrize("publish", ["true", "false"])
+def test_provenance_cli_cannot_promote_unsigned_wheels(
+    monkeypatch, provenance_cli_env, chain, capsys, publish
+):
+    monkeypatch.setenv("PUBLISH_TO_CONDA", publish)
+    monkeypatch.setattr(provenance, "ado_get_json", chain.__getitem__)
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "signWindowsBinaries"
+    ] = False
+    status = provenance.cli()
+    output = capsys.readouterr()
+    if publish == "true":
+        assert status == 1
+        assert "Production publication is ineligible" in output.err
+        assert "##vso[task.setvariable" not in output.out
+    else:
+        assert status == 0
+        result = json.loads(output.out.splitlines()[0].split(": ", 1)[1])
+        assert result["productionEligible"] is False
+        assert (
+            "wheel producer signWindowsBinaries was not enabled"
+            in result["productionIneligibilityReasons"]
+        )
 
 
 def test_invalid_publish_flag_is_not_treated_as_dry_run(monkeypatch):
@@ -1065,7 +1437,24 @@ def test_rs_source_contract_reads_distribution_pin_not_transport(release_sources
     ]
 
 
-@pytest.mark.parametrize("version", ["", "0.2.0\n0.3.0", "$(version)", "../0.2.0", "0.2.0;bad"])
+def test_helper_based_setup_source_uses_release_pin_not_consumer_override(
+    release_sources, monkeypatch
+):
+    _source_dependencies(release_sources, '[f"mssql-python-rs=={_read_mssql_python_rs_version()}"]')
+    release_sources["setup.py"] = (
+        "from eng.scripts.mssql_python_rs import resolve_runtime\n"
+        "def _read_mssql_python_rs_version():\n"
+        "    return resolve_runtime(version_file).version\n" + release_sources["setup.py"]
+    )
+    release_sources["eng/versions/mssql-python-rs.version"] = "0.2.0\n"
+    monkeypatch.setenv("MSSQL_PYTHON_RS_VERSION", "0.3.0.dev123")
+    assert inputs.read_release_versions(release_sources.__getitem__)["mssql-python-rs"] == "0.2.0"
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["", "0.2.0\n0.3.0", "$(version)", "../0.2.0", "0.2.0;bad", "0.2.0.dev123", "0.2.0+local"],
+)
 def test_rs_distribution_pin_must_be_present_and_unambiguous(release_sources, version):
     _source_dependencies(release_sources, '[f"mssql-python-rs=={_read_mssql_python_rs_version()}"]')
     release_sources["eng/versions/mssql-python-rs.version"] = version
@@ -1120,10 +1509,6 @@ def test_recorded_rs_source_is_read_only_at_verified_wheel_commit(release_source
         record.pop("content")
     if problem != "missing":
         chain[key] = record
-    transport_key, transport = _source_record(
-        "eng/versions/mssql-python-rs-nuget.version", "0.2.0-dev.transport"
-    )
-    chain[transport_key] = transport
     reads = []
 
     def get_json(path):
@@ -1135,39 +1520,14 @@ def test_recorded_rs_source_is_read_only_at_verified_wheel_commit(release_source
     if problem == "valid":
         result = _verify(chain, get_json=get_json)
         assert result["versions"]["mssql-python-rs"] == "0.2.0"
-        assert result["rsTransportVersion"] == "0.2.0-dev.transport"
-        assert reads[-2:] == [key, transport_key]
+        assert "rsTransportVersion" not in result
+        assert reads[-1] == key
     else:
         with pytest.raises((ValueError, KeyError, HTTPError)):
             _verify(chain, get_json=get_json)
         assert reads[-1] == key
-    assert len(reads) == (9 if problem == "valid" else 8)
-
-
-@pytest.mark.parametrize("problem", ["missing", "wrong-commit", "invalid", "forbidden"])
-def test_rs_transport_source_cannot_fall_back_to_distribution_version(
-    release_sources, chain, problem
-):
-    _source_dependencies(release_sources, '[f"mssql-python-rs=={_read_mssql_python_rs_version()}"]')
-    chain.update([_source_record("setup.py", release_sources["setup.py"])])
-    chain.update([_source_record("eng/versions/mssql-python-rs.version", "0.2.0")])
-    key, record = _source_record(
-        "eng/versions/mssql-python-rs-nuget.version", "0.2.0-dev.transport"
-    )
-    if problem == "wrong-commit":
-        record["commitId"] = "c" * 40
-    elif problem == "invalid":
-        record["content"] = "0.2.0\n0.3.0"
-    if problem != "missing":
-        chain[key] = record
-
-    def get_json(path):
-        if path == key and problem == "forbidden":
-            raise HTTPError("https://dev.azure.com", 403, "Forbidden", {}, None)
-        return chain[path]
-
-    with pytest.raises((ValueError, KeyError, HTTPError)):
-        _verify(chain, get_json=get_json)
+    assert reads[4] == "build/builds/173176/timeline?api-version=7.1"
+    assert len(reads) == 9
 
 
 @pytest.mark.parametrize(
@@ -1176,10 +1536,10 @@ def test_rs_transport_source_cannot_fall_back_to_distribution_version(
         "valid",
         "absent",
         "distribution",
-        "transport",
-        "feed",
-        "package",
-        "package-hash",
+        "index",
+        "override-absent",
+        "override-nonbool",
+        "legacy-transport",
         "empty-wheels",
         "wheel-hash",
         "wheel-version",
@@ -1189,25 +1549,29 @@ def test_rs_transport_source_cannot_fall_back_to_distribution_version(
 def test_rs_transport_receipt_is_source_bound_without_inferred_producer_id(problem):
     receipt = {
         "distribution_version": "0.2.0",
-        "transport_version": "0.2.0-dev.transport",
-        "feed_url": (
-            "https://pkgs.dev.azure.com/sqlclientdrivers/public/"
-            "_packaging/mssql-rs_Public/nuget/v3/index.json"
-        ),
-        "package_id": "mssql-python-rs-wheels",
-        "package_sha256": "a" * 64,
+        "index_url": inputs.DEFAULT_INDEX,
+        "version_override": False,
         "wheel_sha256": {"mssql_python_rs-0.2.0-cp313-cp313-win_amd64.whl": "b" * 64},
-        "nuspec_description": "InternalBuild; no independently verified numeric producer ID",
     }
     fields = {
         "distribution": "distribution_version",
-        "transport": "transport_version",
-        "feed": "feed_url",
-        "package": "package_id",
-        "package-hash": "package_sha256",
+        "index": "index_url",
     }
     if problem in fields:
         receipt[fields[problem]] = "wrong"
+    elif problem == "override-absent":
+        receipt.pop("version_override")
+    elif problem == "override-nonbool":
+        receipt["version_override"] = "false"
+    elif problem == "legacy-transport":
+        receipt.pop("index_url")
+        receipt.pop("version_override")
+        receipt.update(
+            transport_version="0.2.0-dev.transport",
+            feed_url="https://example.test/nuget/v3/index.json",
+            package_id="mssql-python-rs-wheels",
+            package_sha256="a" * 64,
+        )
     elif problem == "absent":
         receipt = None
     elif problem == "empty-wheels":
@@ -1221,7 +1585,7 @@ def test_rs_transport_receipt_is_source_bound_without_inferred_producer_id(probl
         else:
             name = "../" + name
         receipt["wheel_sha256"] = {name: digest}
-    arguments = (receipt, {"mssql-python-rs": "0.2.0"}, "0.2.0-dev.transport")
+    arguments = (receipt, {"mssql-python-rs": "0.2.0"})
     if problem == "valid":
         inputs.validate_rs_transport(*arguments)
     else:
@@ -1230,11 +1594,38 @@ def test_rs_transport_receipt_is_source_bound_without_inferred_producer_id(probl
 
 
 def test_verified_legacy_transport_absence_is_not_a_new_producer_fallback():
-    inputs.validate_rs_transport(None, {"mssql-python": "1.15.0"}, "")
+    inputs.validate_rs_transport(None, {"mssql-python": "1.15.0"})
     with pytest.raises(ValueError, match="embedded-core"):
-        inputs.validate_rs_transport({}, {"mssql-python": "1.15.0"}, "")
+        inputs.validate_rs_transport({}, {"mssql-python": "1.15.0"})
     with pytest.raises(ValueError, match="recorded"):
-        inputs.validate_rs_transport(None, {"mssql-python-rs": "0.2.0"}, "")
+        inputs.validate_rs_transport(None, {"mssql-python-rs": "0.2.0"})
+
+
+@pytest.mark.parametrize(
+    ("version", "index", "override", "valid"),
+    [
+        ("0.2.0", inputs.DEFAULT_INDEX, False, True),
+        ("0.2.0", inputs.DEFAULT_INDEX, True, True),
+        ("0.2.0", inputs.DEV_INDEX, False, False),
+        ("0.2.0.dev123", inputs.DEV_INDEX, True, True),
+        ("0.2.0.dev123", inputs.DEFAULT_INDEX, True, False),
+        ("0.2.0.dev123", inputs.DEV_INDEX, False, False),
+    ],
+)
+def test_rs_index_receipt_cannot_switch_release_and_development_sources(
+    version, index, override, valid
+):
+    receipt = {
+        "distribution_version": version,
+        "index_url": index,
+        "version_override": override,
+        "wheel_sha256": {f"mssql_python_rs-{version}-cp310-abi3-win_amd64.whl": "a" * 64},
+    }
+    if valid:
+        inputs.validate_rs_transport(receipt, {"mssql-python-rs": version})
+    else:
+        with pytest.raises(ValueError, match="distribution pin/index"):
+            inputs.validate_rs_transport(receipt, {"mssql-python-rs": version})
 
 
 @pytest.mark.parametrize(

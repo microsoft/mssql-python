@@ -35,23 +35,21 @@ PyBind11 provides:
 - Memory-safe bindings
 - Clean and Pythonic API, while performance-critical logic remains in robust, maintainable C++.
  
-## What's new in v1.15.0
+## What's new in v1.19.0
 
 ### Enhancements
 
-- **Faster parameterized queries with `setinputsizes()`** - Queries that declare parameter types up front now execute measurably faster (up to ~50%), especially repeated `execute()` workloads. No code changes needed (#736).
-- **`memoryview` Support in `Binary()`** - `Binary()` now accepts `memoryview` objects in addition to existing bytes-like inputs (#741).
-- **Module-Level SQL Server Type Constants** - SQL Server-specific type constants are now available directly from the `mssql_python` module for simpler API access (#764).
+- **Connection Retry Policy** - Add optional `RetryPolicy` configuration for retrying transient failures during `connect()` and `Connection()` initialization; existing behavior is unchanged without a policy (#751).
+- **Table-Valued Parameters** - Add `TableValuedParameter` definitions and synchronous execution through the default ODBC provider, including streamed rows, empty inputs, and nullable cells (#789).
+- **Structured Error Diagnostics** - Expose optional `sqlstate` and `native_error` attributes on DB-API exceptions for synchronous ODBC errors while preserving existing exception messages and arguments (#909, #913).
+- **Synchronous Query Cancellation** - Add best-effort `Cursor.cancel()` for supported synchronous execute and fetch operations, with operation-scoped requests and checked recovery. Cancellation does not implicitly roll back transactions; wait for the active operation to finish before reuse (#911, #915).
+- **POSIX Native Binary Hardening** - Enable stack protection and supported fortification for the native extension, with additional Linux linker hardening (#810).
 
 ### Bug Fixes
 
-- **Concurrent Logging No Longer Deadlocks** - Logging now avoids GIL and mutex lock-order inversions during concurrent multithreaded use (#678).
-- **Correct Rust Core in Windows ARM64 Wheels** - Windows ARM64 wheels now vendor the matching `mssql_py_core` binary, restoring installation and bulk-copy compatibility (#737).
-- **Reliable Package-Local DLL Loading on Windows** - Bundled driver and authentication DLLs are resolved from package-local directories for more reliable deployment (#735).
-- **Consistent Decimal Parameter Binding** - `Decimal` values are now bound as `SQL_NUMERIC` regardless of their value, preventing inconsistent parameter typing (#742).
-- **ODBC 3.x Parameter Types** - Parameter binding now uses ODBC 3.x types instead of obsolete ODBC 2.x types for improved standards compatibility (#758).
-- **Database Name Metadata Is Decoded** - `Connection.getinfo(SQL_DATABASE_NAME)` now returns correctly decoded text (#771).
-- **Mixed Cursor Cleanup No Longer Crashes at Shutdown** - Cleanup for connections with mixed cursor states no longer causes a process-shutdown crash (#772).
+- **Lossless Batch Parameter Inference** - Preserve Unicode, Decimal, and mixed-type values in `executemany` batches, including embedded and trailing NULs, while retaining explicit input-size overrides (#907).
+- **Numeric Binding for Money-Range Decimals** - Bind auto-detected `executemany` Decimal columns as `SQL_NUMERIC` with batch-wide precision and scale, avoiding the money-range VARCHAR shortcut that can cause numeric overflow (#752).
+- **Korean VARCHAR Encoding** - Include and verify CP949 conversion modules in manylinux builds to restore Korean VARCHAR conversion fidelity (#910).
 
 For more information, please visit the project link on Github: https://github.com/microsoft/mssql-python
  

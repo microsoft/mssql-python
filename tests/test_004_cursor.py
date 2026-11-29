@@ -21,7 +21,10 @@ import threading
 import mssql_python
 import uuid
 import re
-from unittest.mock import patch
+import subprocess
+import sys
+import textwrap
+from unittest.mock import call, patch
 from conftest import is_azure_sql_connection
 
 # Setup test table
@@ -109,6 +112,40 @@ PARAM_TEST_DATA = [
         1.23456789,
     ),
 ]
+
+
+@pytest.mark.parametrize("nonfinite", ["NaN", "sNaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "other_values",
+    [[], [None], [decimal.Decimal("1.25")], [decimal.Decimal("0")], [0], [5], [True], [5, None]],
+)
+def test_compute_column_type_rejects_nonfinite_precision(
+    nonfinite: str, reverse: bool, other_values: list[object]
+) -> None:
+    cur = mssql_python.Cursor.__new__(mssql_python.Cursor)
+    cur.closed = True
+    values = [*other_values, decimal.Decimal(nonfinite)]
+    if reverse:
+        values.reverse()
+    with pytest.raises(ValueError, match="non-finite Decimal"):
+        cur._compute_column_type(values)
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([], (None, None, None, 0)),
+        ([None], (None, None, None, 0)),
+        ([-2, None, 5], (5, -2, 5, 0)),
+        ([None, decimal.Decimal("1.25")], (decimal.Decimal("1.25"), None, None, 4)),
+        ([5, decimal.Decimal("1.25")], (5, 5, 5, 0)),
+    ],
+)
+def test_compute_column_type_finite_values(values, expected):
+    cur = mssql_python.Cursor.__new__(mssql_python.Cursor)
+    cur.closed = True
+    assert cur._compute_column_type(values) == expected
 
 
 def test_package_sources_compile_with_warnings_as_errors():
@@ -1360,43 +1397,6 @@ def test_parametrized_insert(cursor, db_connection, data):
         pytest.fail(f"Parameterized data insertion/fetch failed: {e}")
 
 
-def test_rowcount(cursor, db_connection):
-    """Test rowcount after insert operations"""
-    try:
-        cursor.execute(
-            "CREATE TABLE #pytest_test_rowcount (id INT IDENTITY(1,1) PRIMARY KEY, name NVARCHAR(100))"
-        )
-        db_connection.commit()
-
-        cursor.execute("INSERT INTO #pytest_test_rowcount (name) VALUES ('JohnDoe1');")
-        assert cursor.rowcount == 1, "Rowcount should be 1 after first insert"
-
-        cursor.execute("INSERT INTO #pytest_test_rowcount (name) VALUES ('JohnDoe2');")
-        assert cursor.rowcount == 1, "Rowcount should be 1 after second insert"
-
-        cursor.execute("INSERT INTO #pytest_test_rowcount (name) VALUES ('JohnDoe3');")
-        assert cursor.rowcount == 1, "Rowcount should be 1 after third insert"
-
-        cursor.execute("""
-            INSERT INTO #pytest_test_rowcount (name) 
-            VALUES 
-            ('JohnDoe4'), 
-            ('JohnDoe5'), 
-            ('JohnDoe6');
-        """)
-        assert cursor.rowcount == 3, "Rowcount should be 3 after inserting multiple rows"
-
-        cursor.execute("SELECT * FROM #pytest_test_rowcount;")
-        assert cursor.rowcount == -1, "Rowcount should be -1 after a SELECT statement"
-
-        db_connection.commit()
-    except Exception as e:
-        pytest.fail(f"Rowcount test failed: {e}")
-    finally:
-        cursor.execute("DROP TABLE #pytest_test_rowcount")
-        db_connection.commit()
-
-
 def test_rowcount_executemany(cursor, db_connection):
     """Test rowcount after executemany operations"""
     try:
@@ -1730,6 +1730,105 @@ def test_arraysize(cursor):
     assert cursor.arraysize == 5, "Arraysize mismatch after change"
 
 
+@pytest.mark.parametrize("value", [0, -1, 1_000_001])
+def test_arraysize_rejects_out_of_range_values(value):
+    cursor = mssql_python.Cursor.__new__(mssql_python.Cursor)
+    with pytest.raises(ValueError, match="arraysize"):
+        cursor.arraysize = value
+
+
+@pytest.mark.parametrize("value", [True, False, 1.5, "10"])
+def test_arraysize_rejects_non_integer_values(value):
+    cursor = mssql_python.Cursor.__new__(mssql_python.Cursor)
+    with pytest.raises(TypeError, match="arraysize"):
+        cursor.arraysize = value
+
+
+@pytest.mark.parametrize(
+    "size_info",
+    [
+        (True,),
+        (mssql_python.SQL_WVARCHAR, True, 0),
+        (mssql_python.SQL_DECIMAL, 18, True),
+    ],
+)
+def test_setinputsizes_rejects_boolean_sizes(size_info):
+    cursor = mssql_python.Cursor.__new__(mssql_python.Cursor)
+    with pytest.raises(ValueError):
+        cursor.setinputsizes([size_info])
+
+
+def test_setinputsizes_rejects_excessive_column_size():
+    cursor = mssql_python.Cursor.__new__(mssql_python.Cursor)
+    with pytest.raises(ValueError, match="column size"):
+        cursor.setinputsizes([(mssql_python.SQL_VARCHAR, 1 << 40, 0)])
+
+
+def test_executemany_rejects_excessive_cumulative_parameter_buffers(db_connection):
+    with db_connection.cursor() as cursor:
+        cursor.setinputsizes([(mssql_python.SQL_WVARCHAR, 50_000_000, 0)] * 3)
+        with pytest.raises(
+            RuntimeError, match="Parameter buffers exceed the 256 MiB allocation limit"
+        ):
+            cursor.executemany("SELECT ?, ?, ?", [(None, None, None)])
+
+
+def test_executemany_rejects_text_for_binary_parameter(db_connection):
+    with db_connection.cursor() as cursor:
+        cursor.setinputsizes([(mssql_python.SQL_VARBINARY, 10, 0)])
+        with pytest.raises(RuntimeError, match="object type does not match"):
+            cursor.executemany("SELECT CAST(? AS VARBINARY(10))", [("text",)])
+
+
+def test_fetchmany_rejects_excessive_native_buffer(cursor):
+    cursor.execute("SELECT CAST('x' AS VARCHAR(8000))")
+    with pytest.raises(RuntimeError, match="256 MiB allocation limit"):
+        cursor.fetchmany(100_000)
+    assert cursor.fetchone()[0] == "x"
+
+
+def test_fetchall_clamps_wide_result_batch_to_native_buffer_budget(cursor):
+    cursor.execute("SELECT " + ", ".join("CAST(N'x' AS NVARCHAR(4000))" for _ in range(34)))
+    assert [tuple(row) for row in cursor.fetchall()] == [("x",) * 34]
+
+
+@pytest.mark.parametrize("sql_type", ["NVARCHAR(4000)", "NVARCHAR(MAX)"])
+def test_connection_attribute_preserves_pending_arrow_rows(conn_str, sql_type):
+    pytest.importorskip("pyarrow")
+    script = textwrap.dedent("""
+        import os
+        import sys
+        import mssql_python
+
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+            with connection.cursor() as cursor:
+                columns = ", ".join(
+                    f"CAST(REPLICATE(N'x', 4000) AS {sys.argv[1]}) AS value{i}"
+                    for i in range(9)
+                )
+                cursor.execute(
+                    "SELECT TOP (8192) "
+                    "ROW_NUMBER() OVER (ORDER BY a.object_id, b.object_id) AS id, "
+                    + columns
+                    + " FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b ORDER BY id"
+                )
+                batch = cursor.arrow_batch(8192)
+                assert 0 < batch.num_rows < 8192
+                next_id = batch.column(0)[-1].as_py() + 1
+                del batch
+                connection.set_attr(mssql_python.SQL_ATTR_CONNECTION_TIMEOUT, 30)
+                assert cursor.fetchone()[0] == next_id
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, sql_type],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_description(cursor):
     """Test description"""
     cursor.execute("SELECT * FROM #pytest_all_data_types WHERE id = 1")
@@ -1903,6 +2002,690 @@ def test_executemany_unicode_and_empty_strings(cursor, db_connection):
     finally:
         cursor.execute("DROP TABLE IF EXISTS #pytest_unicode_test")
         db_connection.commit()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("named", [False, True], ids=["qmark", "pyformat"])
+@pytest.mark.parametrize(
+    "values, sql_type, column_size",
+    [
+        (
+            [
+                "plain ASCII text, the longest value in the column",
+                "a \u2212 b",
+                "\u0158\u00edm",
+                "\u0e23\u0e49\u0e32\u0e19",
+                None,
+                "",
+            ],
+            mssql_python.SQL_WVARCHAR,
+            49,
+        ),
+        (["AB", "\u0158x"], mssql_python.SQL_WVARCHAR, 2),
+        (["A" * 10, "\U0001f600" * 6], mssql_python.SQL_WVARCHAR, 12),
+        (["\u0158" * 10, "\U0001f600" * 6], mssql_python.SQL_WVARCHAR, 12),
+        (["A" * 3999, "\U0001f600" * 2000], mssql_python.SQL_WVARCHAR, 4000),
+        (["A" * 3999, "\U0001f600" * 2001], mssql_python.SQL_WVARCHAR, 4002),
+        (["A" * 4001, "\u0158"], mssql_python.SQL_WVARCHAR, 4001),
+        (["ascii text", "short", None, ""], mssql_python.SQL_VARCHAR, 10),
+        (["", None, ""], mssql_python.SQL_VARCHAR, 0),
+        (["A\x00B", "\u0158\x00\U0001f600", None], mssql_python.SQL_WVARCHAR, 4),
+        (["A\x00B", "\x00", None, ""], mssql_python.SQL_VARCHAR, 3),
+        (["\u0158" * 4000, None, ""], mssql_python.SQL_WVARCHAR, 4000),
+        (["\u0158" * 4001, None, ""], mssql_python.SQL_WVARCHAR, 4001),
+        (["\U0001f600" * 1999 + "\x00A", ""], mssql_python.SQL_WVARCHAR, 4000),
+        (["\U0001f600" * 2000 + "\x00", ""], mssql_python.SQL_WVARCHAR, 4001),
+        (["\u2212" * 3999, "\U0001f600" * 1999 + "A"], mssql_python.SQL_WVARCHAR, 3999),
+        (
+            ["A" * 10, "\u007f", "\u0080", "\u00ff", "\uffff", "\U00010000", "\U0010ffff"],
+            mssql_python.SQL_WVARCHAR,
+            10,
+        ),
+    ],
+    ids=[
+        "mixed",
+        "tie",
+        "utf16-size",
+        "unicode-utf16-size",
+        "inline-limit",
+        "utf16-streaming",
+        "ascii-streaming",
+        "ascii-only",
+        "empty",
+        "embedded-nul",
+        "ascii-embedded-nul",
+        "bmp-inline-limit",
+        "bmp-streaming",
+        "nul-inline-limit",
+        "nul-streaming",
+        "equal-utf16-size",
+        "unicode-storage-kinds",
+    ],
+)
+def test_executemany_string_column_inference(
+    db_connection, reverse, named, values, sql_type, column_size
+):
+    """GH-906: infer text type and UTF-16 capacity from the entire column."""
+    from mssql_python import ddbc_bindings
+
+    values = list(reversed(values)) if reverse else values
+    with db_connection.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE #gh906 (id INT, txt NVARCHAR(MAX) COLLATE SQL_Latin1_General_CP1_CI_AS)"
+        )
+        try:
+            rows = list(enumerate(values))
+            operation = "INSERT INTO #gh906 VALUES (?, ?)"
+            if named:
+                operation = "INSERT INTO #gh906 VALUES (%(id)s, %(txt)s)"
+                rows = [{"id": i, "txt": value} for i, value in rows]
+
+            with (
+                patch.object(
+                    ddbc_bindings, "SQLExecuteMany", wraps=ddbc_bindings.SQLExecuteMany
+                ) as batch,
+                patch.object(cur, "_execute", wraps=cur._execute) as single,
+            ):
+                cur.executemany(operation, rows)
+
+            assert cur.rowcount == len(values)
+            if column_size > 4000:
+                batch.assert_not_called()
+                assert single.call_count == len(values)
+            else:
+                batch.assert_called_once()
+                single.assert_not_called()
+                info = batch.call_args.args[3][1]
+                assert info.paramSQLType == sql_type
+                assert info.paramCType == mssql_python.SQL_WCHAR
+                assert info.columnSize == column_size
+
+            cur.execute("SELECT id, txt FROM #gh906 ORDER BY id")
+            assert [tuple(row) for row in cur.fetchall()] == list(enumerate(values))
+        finally:
+            cur.execute("DROP TABLE #gh906")
+
+
+@pytest.mark.parametrize("sql_type", [mssql_python.SQL_VARCHAR, mssql_python.SQL_WVARCHAR])
+def test_executemany_string_column_preserves_explicit_type(db_connection, sql_type):
+    """GH-906: caller-specified SQL types take precedence over batch inference."""
+    from mssql_python import ddbc_bindings
+
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #gh906_explicit (txt NVARCHAR(100))")
+        try:
+            cur.setinputsizes([(sql_type, 100, 0)])
+            with patch.object(
+                ddbc_bindings, "SQLExecuteMany", wraps=ddbc_bindings.SQLExecuteMany
+            ) as batch:
+                cur.executemany(
+                    "INSERT INTO #gh906_explicit VALUES (?)",
+                    [("longer ASCII sample",), ("\u0158\u00edm",)],
+                )
+            batch.assert_called_once()
+            info = batch.call_args.args[3][0]
+            assert info.paramSQLType == sql_type
+            assert info.columnSize == 100
+            if sql_type == mssql_python.SQL_WVARCHAR:
+                cur.execute("SELECT txt FROM #gh906_explicit ORDER BY LEN(txt) DESC")
+                assert [row[0] for row in cur.fetchall()] == [
+                    "longer ASCII sample",
+                    "\u0158\u00edm",
+                ]
+        finally:
+            cur.execute("DROP TABLE #gh906_explicit")
+
+
+def test_executemany_string_column_inference_is_per_column(db_connection):
+    """GH-906: one column's Unicode requirement must not affect other columns."""
+    from mssql_python import ddbc_bindings
+
+    rows = [
+        (0, "longer ASCII sample", "ASCII only", "\u0158"),
+        (1, "\u0e23\u0e49\u0e32\u0e19", "short", "A" * 60),
+    ]
+    with db_connection.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE #gh906_columns "
+            "(id INT, a NVARCHAR(100), b VARCHAR(100), c NVARCHAR(100))"
+        )
+        try:
+            with patch.object(
+                ddbc_bindings, "SQLExecuteMany", wraps=ddbc_bindings.SQLExecuteMany
+            ) as batch:
+                cur.executemany("INSERT INTO #gh906_columns VALUES (?, ?, ?, ?)", rows)
+            batch.assert_called_once()
+            assert [info.paramSQLType for info in batch.call_args.args[3][1:]] == [
+                mssql_python.SQL_WVARCHAR,
+                mssql_python.SQL_VARCHAR,
+                mssql_python.SQL_WVARCHAR,
+            ]
+            cur.execute("SELECT id, a, b, c FROM #gh906_columns ORDER BY id")
+            assert [tuple(row) for row in cur.fetchall()] == rows
+        finally:
+            cur.execute("DROP TABLE #gh906_columns")
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["subclasses", "mixed-text"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_executemany_unicode_subclass_uses_native_payload(db_connection, mixed, reverse):
+    from mssql_python import ddbc_bindings
+
+    class Text(str):
+        def encode(self, *args, **kwargs):
+            raise AssertionError("Native binding does not call subclass encode()")
+
+        def isascii(self):
+            return True
+
+        def __len__(self):
+            return 0
+
+    values = [Text("\u0158"), Text("\U0001f600" * 6)]
+    if mixed:
+        values.insert(0, "longer ASCII sample")
+    if reverse:
+        values.reverse()
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #unicode_subclass (id INT, value NVARCHAR(20))")
+        try:
+            with patch.object(
+                ddbc_bindings, "SQLExecuteMany", wraps=ddbc_bindings.SQLExecuteMany
+            ) as batch:
+                cur.executemany(
+                    "INSERT INTO #unicode_subclass VALUES (?, ?)", list(enumerate(values))
+                )
+            batch.assert_called_once()
+            cur.execute("SELECT value FROM #unicode_subclass ORDER BY id")
+            assert [row[0] for row in cur.fetchall()] == values
+        finally:
+            cur.execute("DROP TABLE #unicode_subclass")
+
+
+@pytest.mark.parametrize("payload", ["\ud800", "\udfff"], ids=["high-surrogate", "low-surrogate"])
+def test_executemany_invalid_unicode_recovers(db_connection, payload):
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #invalid_unicode (value NVARCHAR(20))")
+        try:
+            with pytest.raises(RuntimeError, match="Unable to cast Python instance"):
+                cur.executemany("INSERT INTO #invalid_unicode VALUES (?)", [("ASCII",), (payload,)])
+            cur.execute("SELECT COUNT(*) FROM #invalid_unicode")
+            assert cur.fetchone()[0] == 0
+            cur.executemany("INSERT INTO #invalid_unicode VALUES (?)", [("\u0158",), ("ASCII",)])
+            cur.execute("SELECT value FROM #invalid_unicode ORDER BY LEN(value)")
+            assert [row[0] for row in cur.fetchall()] == ["\u0158", "ASCII"]
+        finally:
+            cur.execute("DROP TABLE #invalid_unicode")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "values, sql_type, precision, scale",
+    [
+        (
+            [decimal.Decimal("1234567890123456.7"), decimal.Decimal("0.001")],
+            "DECIMAL(38,10)",
+            19,
+            3,
+        ),
+        ([decimal.Decimal("123456.78"), decimal.Decimal("0.0000001234")], "DECIMAL(38,10)", 16, 10),
+        ([decimal.Decimal("-" + "9" * 38), decimal.Decimal("1")], "DECIMAL(38,0)", 38, 0),
+        ([decimal.Decimal("-0." + "0" * 37 + "1"), decimal.Decimal("0")], "DECIMAL(38,38)", 38, 38),
+        ([decimal.Decimal("1E+37"), decimal.Decimal("2")], "DECIMAL(38,0)", 38, 0),
+        ([decimal.Decimal("1E+37"), decimal.Decimal("1E-38")], "NVARCHAR(100)", 76, 38),
+    ],
+    ids=[
+        "mixed-scale",
+        "money-range",
+        "signed-38",
+        "fractional-38",
+        "positive-exponent",
+        "incompatible-shapes",
+    ],
+)
+def test_executemany_decimal_column_inference(
+    db_connection, reverse, values, sql_type, precision, scale
+):
+    """A Decimal batch needs independent maxima for integer digits and scale."""
+    from mssql_python import ddbc_bindings
+
+    values = list(reversed(values)) if reverse else values
+    with db_connection.cursor() as cur:
+        cur.execute(f"CREATE TABLE #decimal_shapes (id INT, value {sql_type})")
+        try:
+            for i, value in enumerate(values):
+                cur.execute("INSERT INTO #decimal_shapes VALUES (?, ?)", (i, value))
+            cur.execute("SELECT value FROM #decimal_shapes ORDER BY id")
+            expected = [row[0] for row in cur.fetchall()]
+            cur.execute("DELETE FROM #decimal_shapes")
+            with patch.object(
+                ddbc_bindings, "SQLExecuteMany", wraps=ddbc_bindings.SQLExecuteMany
+            ) as batch:
+                cur.executemany(
+                    "INSERT INTO #decimal_shapes VALUES (?, ?)", list(enumerate(values))
+                )
+            if precision > 38:
+                batch.assert_not_called()
+            else:
+                batch.assert_called_once()
+                info = batch.call_args.args[3][1]
+                assert info.paramSQLType == mssql_python.SQL_NUMERIC
+                assert info.columnSize == precision
+                assert info.decimalDigits == scale
+            cur.execute("SELECT value FROM #decimal_shapes ORDER BY id")
+            assert [row[0] for row in cur.fetchall()] == expected
+        finally:
+            cur.execute("DROP TABLE #decimal_shapes")
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["qmark", "pyformat"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "values, sql_type",
+    [
+        ([True, -1, None], "DECIMAL(38,10)"),
+        ([True, 0.5, None], "DECIMAL(38,10)"),
+        ([1, decimal.Decimal("0.001"), None], "DECIMAL(38,10)"),
+        ([1, 0.5, None], "DECIMAL(38,10)"),
+        ([date(2026, 1, 1), datetime(2026, 1, 2, 12, 34, 56), None], "DATETIME2(6)"),
+        (
+            [
+                datetime(2026, 1, 1),
+                datetime(2026, 1, 2, 12, 34, 56, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+                None,
+            ],
+            "DATETIMEOFFSET(6)",
+        ),
+    ],
+    ids=["bool-negative", "bool-float", "int-decimal", "int-float", "date-datetime", "naive-aware"],
+)
+def test_executemany_mixed_column_preserves_single_execute(
+    db_connection, reverse, named, values, sql_type
+):
+    """Incompatible types must not be coerced through one representative value."""
+    values = list(reversed(values)) if reverse else values
+    with db_connection.cursor() as cur:
+        cur.execute(f"CREATE TABLE #mixed_shapes (id INT, value {sql_type})")
+        try:
+            for i, value in enumerate(values):
+                cur.execute("INSERT INTO #mixed_shapes VALUES (?, ?)", (i, value))
+            cur.execute("SELECT value FROM #mixed_shapes ORDER BY id")
+            expected = [row[0] for row in cur.fetchall()]
+            cur.execute("DELETE FROM #mixed_shapes")
+            if named:
+                cur.executemany(
+                    "INSERT INTO #mixed_shapes VALUES (%(id)s, %(value)s)",
+                    [{"id": i, "value": value} for i, value in enumerate(values)],
+                )
+            else:
+                cur.executemany("INSERT INTO #mixed_shapes VALUES (?, ?)", list(enumerate(values)))
+            assert cur.rowcount == len(values)
+            cur.execute("SELECT value FROM #mixed_shapes ORDER BY id")
+            assert [row[0] for row in cur.fetchall()] == expected
+        finally:
+            cur.execute("DROP TABLE #mixed_shapes")
+
+
+@pytest.mark.parametrize("sql_type", [mssql_python.SQL_DECIMAL, mssql_python.SQL_NUMERIC])
+def test_executemany_decimal_precision_is_not_buffer_capacity(db_connection, sql_type):
+    from mssql_python import ddbc_bindings
+
+    values = [decimal.Decimal("-0.01"), decimal.Decimal("12.34"), None]
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #decimal_capacity (id INT, value DECIMAL(4,2))")
+        try:
+            cur.setinputsizes([(mssql_python.SQL_INTEGER, 0, 0), (sql_type, 4, 2)])
+            with patch.object(
+                ddbc_bindings, "SQLExecuteMany", wraps=ddbc_bindings.SQLExecuteMany
+            ) as batch:
+                cur.executemany(
+                    "INSERT INTO #decimal_capacity VALUES (?, ?)", list(enumerate(values))
+                )
+            info = batch.call_args.args[3][1]
+            assert info.paramSQLType == sql_type
+            assert info.columnSize == 4
+            assert info.decimalDigits == 2
+            cur.execute("SELECT value FROM #decimal_capacity ORDER BY id")
+            assert [row[0] for row in cur.fetchall()] == values
+        finally:
+            cur.execute("DROP TABLE #decimal_capacity")
+
+
+def test_executemany_money_range_numeric_comparison(db_connection):
+    """GH-745: a numeric parameter must not be coerced through VARCHAR."""
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #numeric_comparison (value NUMERIC(5,2), touched BIT)")
+        try:
+            cur.execute("INSERT INTO #numeric_comparison VALUES (1.25, 0)")
+            cur.executemany(
+                "UPDATE #numeric_comparison SET touched = 1 WHERE value = ?",
+                [(decimal.Decimal("12345.6789"),), (decimal.Decimal("0.001"),)],
+            )
+            cur.execute("SELECT touched FROM #numeric_comparison")
+            assert cur.fetchone()[0] is False
+        finally:
+            cur.execute("DROP TABLE #numeric_comparison")
+
+
+def test_executemany_mixed_fallback_reapplies_partial_overrides(db_connection):
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #mixed_overrides (kind NVARCHAR(20), value DECIMAL(38,10))")
+        try:
+            cur.setinputsizes([(mssql_python.SQL_WVARCHAR, 20, 0)])
+            with pytest.warns(Warning, match="Number of input sizes"):
+                cur.executemany(
+                    "INSERT INTO #mixed_overrides SELECT "
+                    "CAST(SQL_VARIANT_PROPERTY(?, 'BaseType') AS NVARCHAR(20)), ?",
+                    [("ASCII", 1), ("ASCII", decimal.Decimal("0.001"))],
+                )
+            assert cur.rowcount == 2
+            assert cur._inputsizes is None
+            cur.execute("SELECT kind, value FROM #mixed_overrides ORDER BY value DESC")
+            assert [tuple(row) for row in cur.fetchall()] == [
+                ("nvarchar", decimal.Decimal("1")),
+                ("nvarchar", decimal.Decimal("0.001")),
+            ]
+        finally:
+            cur.execute("DROP TABLE #mixed_overrides")
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["mixed-types", "streaming"])
+def test_executemany_fallback_accepts_generic_row_sequences(db_connection, streamed):
+    from collections import UserList
+    from mssql_python import ddbc_bindings
+
+    values = ["A" * 4001, "\u0158"] if streamed else [1, 0.5]
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #generic_batch_rows (id INT, value NVARCHAR(MAX))")
+        try:
+            for index, value in enumerate(values):
+                cur.execute("INSERT INTO #generic_batch_rows VALUES (?, ?)", (index, value))
+            cur.execute("SELECT value FROM #generic_batch_rows ORDER BY id")
+            expected = [row[0] for row in cur.fetchall()]
+            cur.execute("DELETE FROM #generic_batch_rows")
+            with patch.object(
+                ddbc_bindings, "SQLExecuteMany", wraps=ddbc_bindings.SQLExecuteMany
+            ) as batch:
+                cur.executemany(
+                    "INSERT INTO #generic_batch_rows VALUES (?, ?)",
+                    [UserList([index, value]) for index, value in enumerate(values)],
+                )
+            batch.assert_not_called()
+            assert cur.rowcount == len(values)
+            cur.execute("SELECT value FROM #generic_batch_rows ORDER BY id")
+            assert [row[0] for row in cur.fetchall()] == expected
+        finally:
+            cur.execute("DROP TABLE #generic_batch_rows")
+
+
+@pytest.mark.parametrize("sql_type", [mssql_python.SQL_DECIMAL, mssql_python.SQL_NUMERIC])
+@pytest.mark.parametrize("streamed", [False, True], ids=["mixed-types", "streaming"])
+def test_executemany_fallback_normalizes_numeric_overrides(db_connection, sql_type, streamed):
+    from mssql_python import ddbc_bindings
+
+    values = [(42, 1), (19.99, 0.5), (None, None)]
+    if streamed:
+        values = [(42, "A" * 4001), (19.99, "\u0158"), (None, None)]
+    second_type = "NVARCHAR(MAX)" if streamed else "DECIMAL(18,2)"
+    with db_connection.cursor() as cur:
+        cur.execute(f"CREATE TABLE #fallback_numeric (amount DECIMAL(18,2), value {second_type})")
+        try:
+            cur.setinputsizes([(sql_type, 18, 2)])
+            with (
+                pytest.warns(Warning, match="Number of input sizes"),
+                patch.object(
+                    ddbc_bindings, "SQLExecuteMany", wraps=ddbc_bindings.SQLExecuteMany
+                ) as batch,
+            ):
+                cur.executemany("INSERT INTO #fallback_numeric VALUES (?, ?)", values)
+            batch.assert_not_called()
+            assert cur.rowcount == 3
+            assert cur._inputsizes is None
+            cur.execute("SELECT amount, value FROM #fallback_numeric ORDER BY amount DESC")
+            assert [tuple(row) for row in cur.fetchall()] == [
+                (decimal.Decimal("42.00"), "A" * 4001 if streamed else decimal.Decimal("1")),
+                (decimal.Decimal("19.99"), "\u0158" if streamed else decimal.Decimal("0.5")),
+                (None, None),
+            ]
+        finally:
+            cur.execute("DROP TABLE #fallback_numeric")
+
+
+@pytest.mark.parametrize("exploding", [False, True], ids=["invalid-text", "str-error"])
+def test_executemany_fallback_numeric_error_no_leak(db_connection, exploding):
+    secret = "sensitive-invalid-numeric-value"
+
+    class ExplodingStr:
+        def __str__(self):
+            raise ValueError(secret)
+
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #fallback_numeric_error (amount DECIMAL(18,2), value FLOAT)")
+        try:
+            cur.setinputsizes([(mssql_python.SQL_DECIMAL, 18, 2)])
+            with (
+                pytest.warns(Warning, match="Number of input sizes"),
+                pytest.raises(ValueError) as exc_info,
+            ):
+                cur.executemany(
+                    "INSERT INTO #fallback_numeric_error VALUES (?, ?)",
+                    [(ExplodingStr() if exploding else secret, 1), ("19.99", 0.5)],
+                )
+            assert "row 0, column 0" in str(exc_info.value)
+            assert secret not in str(exc_info.value)
+            assert exc_info.value.__cause__ is None
+            assert exc_info.value.__context__ is None
+            assert secret not in "".join(traceback.format_exception(exc_info.value))
+            assert cur._inputsizes is None
+            cur.executemany("INSERT INTO #fallback_numeric_error VALUES (?, ?)", [(1, 1), (2, 2)])
+            assert cur.rowcount == 2
+        finally:
+            cur.execute("DROP TABLE #fallback_numeric_error")
+
+
+@pytest.mark.parametrize("nocount", [False, True])
+def test_executemany_mixed_fallback_aggregates_rowcounts(db_connection, nocount):
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #mixed_counts (value DECIMAL(38,10), touched BIT)")
+        try:
+            cur.execute("INSERT INTO #mixed_counts VALUES (1, 0), (1, 0), (1, 0), (2, 0)")
+            if nocount:
+                cur.execute("SET NOCOUNT ON")
+            cur.executemany(
+                "UPDATE #mixed_counts SET touched = 1 WHERE value = ?",
+                [(True,), (decimal.Decimal("999"),)],
+            )
+            assert cur.rowcount == (-1 if nocount else 3)
+            cur.execute("SELECT COUNT(*) FROM #mixed_counts WHERE touched = 1")
+            assert cur.fetchone()[0] == 3
+        finally:
+            cur.execute("SET NOCOUNT OFF")
+            cur.execute("DROP TABLE #mixed_counts")
+
+
+@pytest.mark.parametrize(
+    "values, error",
+    [
+        ([decimal.Decimal("12345"), decimal.Decimal("1E+38")], ValueError),
+        ([decimal.Decimal("1.25"), decimal.Decimal("NaN")], ValueError),
+        ([True, decimal.Decimal("Infinity")], ValueError),
+        (["valid", object()], TypeError),
+    ],
+    ids=["hidden-precision-overflow", "nonfinite", "mixed-nonfinite", "unsupported"],
+)
+def test_executemany_inference_error_recovery(db_connection, values, error):
+    with db_connection.cursor() as cur:
+        cur.execute("CREATE TABLE #inference_recovery (value NVARCHAR(100))")
+        try:
+            with pytest.raises(error):
+                cur.executemany(
+                    "INSERT INTO #inference_recovery VALUES (?)", [(value,) for value in values]
+                )
+            cur.execute("DELETE FROM #inference_recovery")
+            cur.executemany(
+                "INSERT INTO #inference_recovery VALUES (?)",
+                [("longer ASCII sample",), ("\u0158\u00edm",)],
+            )
+            cur.execute("SELECT value FROM #inference_recovery ORDER BY LEN(value) DESC")
+            assert [row[0] for row in cur.fetchall()] == ["longer ASCII sample", "\u0158\u00edm"]
+        finally:
+            cur.execute("DROP TABLE #inference_recovery")
+
+
+@pytest.mark.parametrize(
+    "kind", ["text", "decimal", "integer", "binary", "mixed-numeric", "temporal"]
+)
+def test_executemany_generated_batches_match_execute(db_connection, kind):
+    """Exercise deterministic combinations, boundaries, and order permutations."""
+    scenarios = {
+        "text": (
+            "NVARCHAR(MAX)",
+            [
+                None,
+                "",
+                "plain ASCII text",
+                "\u0158\u00edm",
+                "\u0e23\u0e49\u0e32\u0e19",
+                "\U0001f600" * 6,
+                "A\x00B",
+                "A" * 3999,
+                "\U0001f600" * 2000,
+                "\U0001f600" * 2001,
+            ],
+        ),
+        "decimal": (
+            "DECIMAL(38,10)",
+            [
+                None,
+                decimal.Decimal("0"),
+                decimal.Decimal("-0.0001"),
+                decimal.Decimal("1E+20"),
+                decimal.Decimal("1E-10"),
+                decimal.Decimal("-99999999999999999999.1234567890"),
+            ],
+        ),
+        "integer": (
+            "BIGINT",
+            [None, True, False, -1, 0, 1, 255, 256, -(2**31), 2**31, -(2**63), 2**63 - 1],
+        ),
+        "binary": (
+            "VARBINARY(MAX)",
+            [None, b"", b"\x00", bytearray(b"\xff\x00\x01"), b"A" * 8000, b"B" * 8001],
+        ),
+        "mixed-numeric": (
+            "DECIMAL(38,10)",
+            [None, True, False, -1, 1, 0.5, decimal.Decimal("0.001")],
+        ),
+        "temporal": (
+            "DATETIMEOFFSET(6)",
+            [
+                None,
+                date(2026, 1, 1),
+                datetime(2026, 1, 2, 12, 34, 56, 123456),
+                datetime(2026, 1, 3, 12, 34, 56, 654321, tzinfo=timezone.utc),
+                datetime(
+                    2026, 1, 4, 12, 34, 56, 123456, tzinfo=timezone(timedelta(hours=5, minutes=30))
+                ),
+            ],
+        ),
+    }
+    sql_type, pool = scenarios[kind]
+    operation = "INSERT INTO #generated_batches VALUES (?, ?)"
+    if kind == "binary":
+        # Give the single-row reference typed NULL context for its temporary table.
+        operation = "INSERT INTO #generated_batches VALUES (?, CAST(? AS VARBINARY(MAX)))"
+    with db_connection.cursor() as cur:
+        cur.execute(f"CREATE TABLE #generated_batches (id INT, value {sql_type})")
+        try:
+            for case in range(20):
+                values = [pool[(case * (i + 1) + i * i) % len(pool)] for i in range(6)]
+                for i, value in enumerate(values):
+                    cur.execute(operation, (i, value))
+                cur.execute("SELECT value FROM #generated_batches ORDER BY id")
+                expected = [row[0] for row in cur.fetchall()]
+                cur.execute("DELETE FROM #generated_batches")
+                cur.executemany(operation, list(enumerate(values)))
+                assert cur.rowcount == len(values), f"{kind} rowcount case {case}"
+                cur.execute("SELECT value FROM #generated_batches ORDER BY id")
+                actual = [row[0] for row in cur.fetchall()]
+                assert actual == expected, f"{kind} case {case}"
+                if kind == "temporal":
+                    assert [
+                        value.utcoffset() if value is not None else None for value in actual
+                    ] == [
+                        value.utcoffset() if value is not None else None for value in expected
+                    ], f"{kind} offsets case {case}"
+                cur.execute("DELETE FROM #generated_batches")
+        finally:
+            cur.execute("DROP TABLE #generated_batches")
+
+
+@pytest.mark.parametrize("kind", ["text", "bool-int", "decimal"])
+def test_executemany_small_domain_combinations(db_connection, kind):
+    """Exhaust small domains so every ordering, tie and NULL position is covered."""
+    from itertools import product
+
+    pools = {
+        "text": ("NVARCHAR(20)", [None, "", "ASCII", "\u0158", "\U0001f600", "A\x00"]),
+        "bool-int": ("BIGINT", [None, False, True, -1, 0, 1]),
+        "decimal": (
+            "DECIMAL(38,10)",
+            [None, decimal.Decimal("0"), decimal.Decimal("-0.001"), decimal.Decimal("9999.9")],
+        ),
+    }
+    sql_type, pool = pools[kind]
+    with db_connection.cursor() as cur:
+        cur.execute(f"CREATE TABLE #domain_batches (id INT PRIMARY KEY, value {sql_type})")
+        try:
+            for values in product(pool, repeat=3):
+                cur.executemany(
+                    "INSERT INTO #domain_batches VALUES (?, ?)", list(enumerate(values))
+                )
+                assert cur.rowcount == 3
+                cur.execute("SELECT value FROM #domain_batches ORDER BY id")
+                actual = [row[0] for row in cur.fetchall()]
+                assert actual == list(values), f"{kind}: {values!r}"
+                cur.execute("DELETE FROM #domain_batches")
+        finally:
+            cur.execute("DROP TABLE #domain_batches")
+
+
+def test_executemany_typed_nulls_through_procedure(db_connection):
+    procedure = f"pytest_batch_nulls_{uuid.uuid4().hex}"
+    identifier = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    values = [
+        (2, b"\x00\xff", identifier, "<r>\u0158</r>", decimal.Decimal("1234567890123456.7")),
+        (3, None, None, None, None),
+        (4, bytearray(b"\xff"), identifier, "<r>x</r>", decimal.Decimal("0.001")),
+    ]
+    with db_connection.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE #typed_nulls "
+            "(id INT, payload VARBINARY(8), identifier UNIQUEIDENTIFIER, "
+            "document XML, amount DECIMAL(38,10))"
+        )
+        try:
+            cur.execute(
+                f"CREATE PROCEDURE {procedure} @id INT, @payload VARBINARY(8), "
+                "@identifier UNIQUEIDENTIFIER, @document XML, @amount DECIMAL(38,10) AS "
+                "INSERT INTO #typed_nulls VALUES (@id, @payload, @identifier, @document, @amount)"
+            )
+            operation = f"{{CALL {procedure} (?, ?, ?, ?, ?)}}"
+            cur.executemany(operation, [(0, None, None, None, None), (1, None, None, None, None)])
+            cur.executemany(operation, values)
+            cur.execute(
+                "SELECT id, payload, identifier, document, amount FROM #typed_nulls ORDER BY id"
+            )
+            assert [tuple(row) for row in cur.fetchall()] == [
+                (0, None, None, None, None),
+                (1, None, None, None, None),
+                values[0],
+                values[1],
+                (4, b"\xff", identifier, "<r>x</r>", decimal.Decimal("0.001")),
+            ]
+        finally:
+            cur.execute(f"DROP PROCEDURE IF EXISTS {procedure}")
+            cur.execute("DROP TABLE #typed_nulls")
 
 
 def test_executemany_large_batch_with_empty_strings(cursor, db_connection):
@@ -2961,13 +3744,26 @@ def test_executemany_DecimalMix_List(cursor, db_connection):
 
 
 def test_nextset(cursor):
-    """Test nextset"""
-    cursor.execute("SELECT * FROM #pytest_all_data_types WHERE id = 1;")
-    assert cursor.nextset() is False, "Nextset should return False"
+    """Test metadata invalidation when re-executing and skipping unread results."""
     cursor.execute(
-        "SELECT * FROM #pytest_all_data_types WHERE id = 2; SELECT * FROM #pytest_all_data_types WHERE id = 3;"
+        "SELECT id AS first_id FROM #pytest_all_data_types WHERE id IN (1, 2) ORDER BY id;"
     )
+    first_row = cursor.fetchmany(1)[0]
+    assert first_row.first_id == 1
+    # Equal column counts must not hide changed types or names.
+    cursor.execute(
+        "SELECT CAST(id AS NVARCHAR(10)) AS second_id FROM #pytest_all_data_types "
+        "WHERE id IN (2, 3) ORDER BY id; "
+        "SELECT id AS third_id FROM #pytest_all_data_types WHERE id = 3;"
+    )
+    second_row = cursor.fetchmany(1)[0]
+    assert second_row.second_id == "2"
     assert cursor.nextset() is True, "Nextset should return True"
+    assert cursor.fetchmany(1)[0].third_id == 3
+    assert cursor.description[0][0] == "third_id"
+    assert first_row.first_id == 1
+    assert second_row.second_id == "2"
+    assert cursor.nextset() is False, "Nextset should return False"
 
 
 def test_delete_table(cursor, db_connection):
@@ -3443,6 +4239,535 @@ def test_row_string_key_indexing(cursor, db_connection):
             db_connection.commit()
         except Exception:
             pass
+
+
+def test_row_mapping_to_dict(cursor, db_connection):
+    """Test dict(row._mapping) returns a plain dict from a real cursor row."""
+    try:
+        cursor.execute(
+            "CREATE TABLE #pytest_row_todict (id INT PRIMARY KEY, name VARCHAR(50), price FLOAT)"
+        )
+        db_connection.commit()
+
+        cursor.execute("INSERT INTO #pytest_row_todict VALUES (1, 'Widget', 9.99)")
+        db_connection.commit()
+
+        cursor.execute("SELECT * FROM #pytest_row_todict")
+        row = cursor.fetchone()
+
+        d = dict(row._mapping)
+        assert isinstance(d, dict)
+        assert d["id"] == 1
+        assert d["name"] == "Widget"
+        assert d["price"] == 9.99
+        assert len(d) == len(row)
+
+    except Exception as e:
+        pytest.fail(f"Row _mapping to-dict test failed: {e}")
+    finally:
+        try:
+            cursor.execute("DROP TABLE IF EXISTS #pytest_row_todict")
+            db_connection.commit()
+        except Exception:
+            pass
+
+
+def test_row_mapping_keys_values_items(cursor, db_connection):
+    """Test row._mapping keys/values/items from a real cursor row."""
+    try:
+        cursor.execute("CREATE TABLE #pytest_row_kvi (id INT PRIMARY KEY, name VARCHAR(50))")
+        db_connection.commit()
+
+        cursor.execute("INSERT INTO #pytest_row_kvi VALUES (42, 'Alice')")
+        db_connection.commit()
+
+        cursor.execute("SELECT * FROM #pytest_row_kvi")
+        row = cursor.fetchone()
+
+        mapping = row._mapping
+
+        # keys() returns column names matching description
+        keys = list(mapping.keys())
+        assert len(keys) == 2
+        assert keys == [desc[0] for desc in cursor.description]
+
+        # values() matches positional access
+        vals = list(mapping.values())
+        assert vals == [row[0], row[1]]
+
+        # items() returns (name, value) pairs
+        items = list(mapping.items())
+        assert len(items) == 2
+        assert items[0] == (keys[0], row[0])
+        assert items[1] == (keys[1], row[1])
+
+        # The mapping is a repeatable view, not a one-shot iterator
+        assert list(mapping.items()) == list(mapping.items())
+
+        # len consistency
+        assert len(keys) == len(row)
+        assert len(vals) == len(row)
+        assert len(items) == len(row)
+        assert len(mapping) == len(row)
+
+    except Exception as e:
+        pytest.fail(f"Row _mapping keys/values/items test failed: {e}")
+    finally:
+        try:
+            cursor.execute("DROP TABLE IF EXISTS #pytest_row_kvi")
+            db_connection.commit()
+        except Exception:
+            pass
+
+
+def test_row_mapping_no_duplicate_keys(cursor, db_connection):
+    """Test that row._mapping doesn't produce duplicate keys from cursor rows.
+
+    The cursor may inject lowercase aliases into _column_map, but the mapping
+    must expose exactly N entries with original casing.
+    """
+    try:
+        cursor.execute("CREATE TABLE #pytest_row_nodup (ProductID INT, MixedCase VARCHAR(20))")
+        db_connection.commit()
+
+        cursor.execute("INSERT INTO #pytest_row_nodup VALUES (1, 'test')")
+        db_connection.commit()
+
+        cursor.execute("SELECT * FROM #pytest_row_nodup")
+        row = cursor.fetchone()
+
+        mapping = row._mapping
+        keys = list(mapping.keys())
+        items = list(mapping.items())
+        d = dict(mapping)
+
+        # Exactly 2 columns, no duplicates, original casing preserved
+        assert len(keys) == 2
+        assert len(items) == 2
+        assert len(d) == 2
+        assert len(keys) == len(row)
+        assert keys == ["ProductID", "MixedCase"]
+
+    except Exception as e:
+        pytest.fail(f"Row _mapping no-duplicate-keys test failed: {e}")
+    finally:
+        try:
+            cursor.execute("DROP TABLE IF EXISTS #pytest_row_nodup")
+            db_connection.commit()
+        except Exception:
+            pass
+
+
+def test_row_getitem_type_guard(cursor, db_connection):
+    """Test Row.__getitem__ raises TypeError for unsupported index types."""
+    try:
+        cursor.execute("CREATE TABLE #pytest_row_typeguard (id INT)")
+        db_connection.commit()
+        cursor.execute("INSERT INTO #pytest_row_typeguard VALUES (1)")
+        db_connection.commit()
+
+        cursor.execute("SELECT * FROM #pytest_row_typeguard")
+        row = cursor.fetchone()
+
+        with pytest.raises(TypeError):
+            row[3.5]
+        with pytest.raises(TypeError):
+            row[None]
+    finally:
+        try:
+            cursor.execute("DROP TABLE IF EXISTS #pytest_row_typeguard")
+            db_connection.commit()
+        except Exception:
+            pass
+
+
+def test_row_case_sensitive_access(cursor, db_connection):
+    """Test exact-case access via cursor rows.
+
+    Normal SELECT uses _cached_column_map (original casing only, no lowercase
+    aliases). Case-insensitive access only works when the global lowercase
+    setting is enabled or when rows come from metadata methods.
+    """
+    try:
+        cursor.execute("CREATE TABLE #pytest_row_ci (ProductID INT, Name VARCHAR(50))")
+        db_connection.commit()
+        cursor.execute("INSERT INTO #pytest_row_ci VALUES (1, 'bar')")
+        db_connection.commit()
+
+        cursor.execute("SELECT * FROM #pytest_row_ci")
+        row = cursor.fetchone()
+
+        # Original casing works via all access methods
+        assert row["ProductID"] == 1
+        assert row.ProductID == 1
+
+        assert row["Name"] == "bar"
+        assert row.Name == "bar"
+
+        # Non-existent
+        with pytest.raises(KeyError):
+            row["nonexistent"]
+        with pytest.raises(AttributeError):
+            row.nonexistent
+
+    except Exception as e:
+        pytest.fail(f"Row case-insensitive access test failed: {e}")
+    finally:
+        try:
+            cursor.execute("DROP TABLE IF EXISTS #pytest_row_ci")
+            db_connection.commit()
+        except Exception:
+            pass
+
+
+def test_row_mapping_none_column_map():
+    """Test row._mapping edge case with column_map=None (empty mapping)."""
+    from mssql_python.row import Row
+
+    row = Row([], None, cursor=None)
+    mapping = row._mapping
+    assert list(mapping.keys()) == []
+    assert list(mapping.values()) == []
+    assert list(mapping.items()) == []
+    assert dict(mapping) == {}
+    assert len(mapping) == 0
+
+    # An absent column map has no named columns, so a string key must be treated
+    # as missing (KeyError / get-default / not-in), never surface a TypeError.
+    with pytest.raises(KeyError):
+        mapping["missing"]
+    assert mapping.get("missing", "fallback") == "fallback"
+    assert mapping.get("missing") is None
+    assert ("missing" in mapping) is False
+    with pytest.raises(AttributeError, match="missing"):
+        _ = row.missing
+
+
+def test_row_mapping_dedup_fallback():
+    """Test row._mapping reconstructs names from _column_map when cursor is None."""
+    from mssql_python.row import Row
+
+    column_map = {"ProductID": 0, "Name": 1}
+    row = Row([1, "foo"], column_map, cursor=None)
+
+    mapping = row._mapping
+    assert list(mapping.keys()) == ["ProductID", "Name"]
+    assert dict(mapping) == {"ProductID": 1, "Name": "foo"}
+
+
+def test_row_mapping_is_reusable(cursor, db_connection):
+    """Test row._mapping is a repeatable view, not a one-shot iterator."""
+    try:
+        cursor.execute("CREATE TABLE #pytest_row_reuse (id INT, name VARCHAR(50))")
+        db_connection.commit()
+        cursor.execute("INSERT INTO #pytest_row_reuse VALUES (1, 'foo')")
+        db_connection.commit()
+
+        cursor.execute("SELECT * FROM #pytest_row_reuse")
+        row = cursor.fetchone()
+
+        mapping = row._mapping
+        first = list(mapping.items())
+        second = list(mapping.items())
+        assert first == second
+        assert len(first) > 0
+    finally:
+        try:
+            cursor.execute("DROP TABLE IF EXISTS #pytest_row_reuse")
+            db_connection.commit()
+        except Exception:
+            pass
+
+
+def test_row_mapping_stable_after_cursor_reuse(cursor, db_connection):
+    """row._mapping reflects the row's own result set, not a later reused query.
+
+    Regression: an already-fetched row must not pick up column names from a
+    subsequent, differently-shaped query executed on the same cursor.
+    """
+    cursor.execute("SELECT 1 AS alpha, 2 AS beta")
+    row_a = cursor.fetchone()
+
+    # Reuse the same cursor for a different-shaped query.
+    cursor.execute("SELECT 10 AS gamma")
+    cursor.fetchone()
+
+    # row_a's mapping must still describe the FIRST result set.
+    assert list(row_a._mapping.keys()) == ["alpha", "beta"]
+    assert dict(row_a._mapping) == {"alpha": 1, "beta": 2}
+
+
+def test_row_mapping_column_named_mapping(cursor, db_connection):
+    """A column literally named '_mapping' is reachable via subscript/the view.
+
+    row._mapping is a property, so it always returns the mapping view; the column
+    value is reached with row['_mapping'] (and via the view itself).
+    """
+    from mssql_python.row import RowMapping
+
+    cursor.execute("SELECT 7 AS _mapping")
+    row = cursor.fetchone()
+
+    # The property still returns the mapping view, not the column value.
+    assert isinstance(row._mapping, RowMapping)
+    # The column value is reachable by subscript and through the view.
+    assert row["_mapping"] == 7
+    assert row._mapping["_mapping"] == 7
+
+
+def test_row_mapping_getitem_get_contains(cursor, db_connection):
+    """RowMapping supports __getitem__, get(), and 'in' with dict semantics."""
+    cursor.execute("SELECT 1 AS id, 'Alice' AS name")
+    row = cursor.fetchone()
+    mapping = row._mapping
+
+    # __getitem__ for a present string key
+    assert mapping["id"] == 1
+    assert mapping["name"] == "Alice"
+
+    # __getitem__ for a missing string key raises KeyError (not IndexError/TypeError)
+    with pytest.raises(KeyError):
+        mapping["missing"]
+
+    # __getitem__ for a non-string key raises KeyError (the mapping is name-keyed)
+    with pytest.raises(KeyError):
+        mapping[0]
+    with pytest.raises(KeyError):
+        mapping[None]
+
+    # get() returns the value or the default
+    assert mapping.get("id") == 1
+    assert mapping.get("missing") is None
+    assert mapping.get("missing", "fallback") == "fallback"
+
+    # 'in' membership: only existing string names are members
+    assert "id" in mapping
+    assert "missing" not in mapping
+    assert 0 not in mapping
+
+
+def test_row_mapping_repr_and_equality(cursor, db_connection):
+    """RowMapping compares equal to an equivalent dict and has a dict-like repr."""
+    cursor.execute("SELECT 1 AS id, 'Bob' AS name")
+    row = cursor.fetchone()
+    mapping = row._mapping
+
+    # Equality against a plain dict and another mapping (Mapping.__eq__).
+    assert mapping == {"id": 1, "name": "Bob"}
+    assert mapping == dict(mapping)
+    assert mapping != {"id": 1, "name": "DIFFERENT"}
+    assert mapping != {"id": 1}
+
+    # repr round-trips through the underlying dict representation.
+    assert repr(mapping) == f"RowMapping({dict(mapping)!r})"
+
+    # The property returns a fresh view each access, but views compare equal.
+    assert row._mapping is not row._mapping
+    assert row._mapping == row._mapping
+
+
+def test_row_mapping_is_read_only(cursor, db_connection):
+    """RowMapping is a read-only view: no item assignment or deletion."""
+    cursor.execute("SELECT 1 AS id")
+    row = cursor.fetchone()
+    mapping = row._mapping
+
+    with pytest.raises(TypeError):
+        mapping["id"] = 99
+    with pytest.raises(TypeError):
+        del mapping["id"]
+
+
+def test_row_mapping_duplicate_column_names(cursor, db_connection):
+    """Duplicate column labels collapse last-wins by name; values stay positional.
+
+    Design §6.4: a mapping holds one entry per name (last column wins), but every
+    value remains reachable via positional indexing.
+    """
+    cursor.execute("SELECT 1 AS dup, 2 AS dup")
+    row = cursor.fetchone()
+
+    # The name view is de-duplicated; the last column wins for the value.
+    assert list(row._mapping) == ["dup"]
+    assert dict(row._mapping) == {"dup": 2}
+    assert len(row._mapping) == 1
+
+    # Both values are still reachable positionally.
+    assert len(row) == 2
+    assert row[0] == 1
+    assert row[1] == 2
+
+
+def test_row_mapping_from_fetchall_and_fetchmany(cursor, db_connection):
+    """Rows from fetchall() and fetchmany() carry a correct _mapping.
+
+    Exercises the canonical-name snapshot on all three fetch paths, not just
+    fetchone().
+    """
+    try:
+        cursor.execute("CREATE TABLE #pytest_row_map_many (id INT, name VARCHAR(20))")
+        db_connection.commit()
+        cursor.execute("INSERT INTO #pytest_row_map_many VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        db_connection.commit()
+
+        # fetchall: every row maps correctly.
+        cursor.execute("SELECT id, name FROM #pytest_row_map_many ORDER BY id")
+        rows = cursor.fetchall()
+        assert [dict(r._mapping) for r in rows] == [
+            {"id": 1, "name": "a"},
+            {"id": 2, "name": "b"},
+            {"id": 3, "name": "c"},
+        ]
+        for r in rows:
+            assert list(r._mapping.keys()) == ["id", "name"]
+
+        # fetchmany: the first batch maps correctly.
+        cursor.execute("SELECT id, name FROM #pytest_row_map_many ORDER BY id")
+        batch = cursor.fetchmany(2)
+        assert [dict(r._mapping) for r in batch] == [
+            {"id": 1, "name": "a"},
+            {"id": 2, "name": "b"},
+        ]
+        for r in batch:
+            assert list(r._mapping.keys()) == ["id", "name"]
+    finally:
+        try:
+            cursor.execute("DROP TABLE IF EXISTS #pytest_row_map_many")
+            db_connection.commit()
+        except Exception:
+            pass
+
+
+def test_row_mapping_reflects_converted_values(cursor, db_connection):
+    """_mapping values equal the positional (already type-converted) values.
+
+    Design §7: decimal, GUID, datetime, unicode and NULL flow through the row's
+    normal conversion; the mapping copies nothing and must reflect them exactly.
+    """
+    try:
+        cursor.execute(
+            "CREATE TABLE #pytest_row_map_types ("
+            "amount DECIMAL(10,2), guid UNIQUEIDENTIFIER, "
+            "ts DATETIME2, note NVARCHAR(50), maybe INT)"
+        )
+        db_connection.commit()
+        cursor.execute(
+            "INSERT INTO #pytest_row_map_types VALUES "
+            "(123.45, '6F9619FF-8B86-D011-B42D-00CF4FC964FF', "
+            "'2024-01-02T03:04:05', N'café', NULL)"
+        )
+        db_connection.commit()
+
+        cursor.execute("SELECT amount, guid, ts, note, maybe FROM #pytest_row_map_types")
+        row = cursor.fetchone()
+        mapping = row._mapping
+
+        # Mapping values are identical to positional (post-conversion) values.
+        assert list(mapping.values()) == [row[0], row[1], row[2], row[3], row[4]]
+
+        # Spot-check that converted types are preserved, not stringified by the view.
+        assert isinstance(mapping["amount"], decimal.Decimal)
+        assert mapping["amount"] == decimal.Decimal("123.45")
+        assert mapping["note"] == "café"
+        assert mapping["maybe"] is None  # SQL NULL -> None
+    finally:
+        try:
+            cursor.execute("DROP TABLE IF EXISTS #pytest_row_map_types")
+            db_connection.commit()
+        except Exception:
+            pass
+
+
+def test_row_mapping_output_converter_reflected(db_connection):
+    """A registered output converter is reflected in _mapping values.
+
+    Design §7: output converters run at row construction, so the mapping must
+    expose the converted value, identical to positional access.
+    """
+    from mssql_python.constants import ConstantsDDBC
+
+    cursor = db_connection.cursor()
+    try:
+        db_connection.add_output_converter(
+            ConstantsDDBC.SQL_WVARCHAR.value,
+            lambda raw: "CONV:" + raw.decode("utf-16-le"),
+        )
+        cursor.execute("SELECT CAST(N'hello' AS NVARCHAR(20)) AS greeting")
+        row = cursor.fetchone()
+
+        assert row[0] == "CONV:hello"
+        assert row._mapping["greeting"] == "CONV:hello"
+        assert dict(row._mapping) == {"greeting": "CONV:hello"}
+    finally:
+        db_connection.clear_output_converters()
+        cursor.close()
+
+
+def test_row_mapping_lowercase_setting(db_connection):
+    """With lowercase=True, _mapping keys are lowercased (design §6.4).
+
+    lowercase is captured per result set at execute time, so a result fetched
+    under lowercase=True yields lowercased mapping keys.
+    """
+    original = mssql_python.lowercase
+    cursor = None
+    try:
+        mssql_python.lowercase = True
+        cursor = db_connection.cursor()
+        cursor.execute("SELECT 1 AS MixedCase, 2 AS UPPER")
+        row = cursor.fetchone()
+
+        assert list(row._mapping.keys()) == ["mixedcase", "upper"]
+        assert dict(row._mapping) == {"mixedcase": 1, "upper": 2}
+        assert row._mapping["mixedcase"] == 1
+        assert row._mapping["upper"] == 2
+    finally:
+        mssql_python.lowercase = original
+        if cursor is not None:
+            cursor.close()
+
+
+def test_row_mapping_lookup_agrees_with_iteration_lowercase(db_connection):
+    """_mapping lookup/membership must agree with iteration (Mapping contract).
+
+    With lowercase=True the canonical keys are lowercased. Row itself still
+    resolves the original mixed-case name (case-insensitive), but the mapping
+    view must NOT: its keys, ``in`` and ``[]`` are restricted to the iterated
+    canonical names, so it can never accept a name it does not yield.
+    """
+    original = mssql_python.lowercase
+    cursor = None
+    try:
+        mssql_python.lowercase = True
+        cursor = db_connection.cursor()
+        cursor.execute("SELECT 1 AS MixedCase")
+        row = cursor.fetchone()
+        mapping = row._mapping
+
+        # Row-level access is unchanged: case-insensitive name still resolves.
+        assert row["MixedCase"] == 1
+        assert row.MixedCase == 1
+
+        # The mapping view yields only the canonical lowercased key.
+        assert list(mapping) == ["mixedcase"]
+        assert mapping["mixedcase"] == 1
+
+        # The non-canonical mixed-case name is NOT a member and NOT subscriptable,
+        # so the key set agrees with membership and lookup.
+        assert "MixedCase" not in mapping
+        with pytest.raises(KeyError):
+            mapping["MixedCase"]
+        assert mapping.get("MixedCase") is None
+        assert mapping.get("MixedCase", "fallback") == "fallback"
+
+        # Every iterated key is a member and is subscriptable (contract holds).
+        for name in mapping:
+            assert name in mapping
+            assert mapping[name] == mapping.get(name)
+    finally:
+        mssql_python.lowercase = original
+        if cursor is not None:
+            cursor.close()
 
 
 def test_row_comparison_with_list(cursor, db_connection):
@@ -5157,26 +6482,57 @@ def test_nextset_diagnostics(cursor, db_connection):
 
 
 def test_fetchval_basic_functionality(cursor, db_connection):
-    """Test basic fetchval functionality with simple queries"""
-    try:
+    """Test basic fetchval functionality and per-call debug logging guards."""
+    with patch("mssql_python.cursor.logger") as mock_logger:
+        entry = call("fetchval: Fetching single value from first column")
+        debug = mock_logger.debug
+        mock_logger.is_debug_enabled = False
         # Test with COUNT query
         cursor.execute("SELECT COUNT(*) FROM sys.databases")
+        debug.reset_mock()
         count = cursor.fetchval()
         assert isinstance(count, int), "fetchval should return integer for COUNT(*)"
         assert count > 0, "COUNT(*) should return positive number"
+        assert cursor.fetchval() is None
+        debug.assert_not_called()
 
         # Test with literal value
+        mock_logger.is_debug_enabled = True
         cursor.execute("SELECT 42")
+        debug.reset_mock()
         value = cursor.fetchval()
         assert value == 42, "fetchval should return the literal value"
+        assert debug.call_args_list == [entry, call("fetchval: Value retrieved successfully")]
+        debug.reset_mock()
+        assert cursor.fetchval() is None
+        assert debug.call_args_list == [entry, call("fetchval: No value available (no rows)")]
 
         # Test with string literal
         cursor.execute("SELECT 'Hello World'")
-        text = cursor.fetchval()
-        assert text == "Hello World", "fetchval should return string literal"
+        mock_logger.is_debug_enabled = False
+        debug.reset_mock()
+        fetchone = cursor.fetchone
 
-    except Exception as e:
-        pytest.fail(f"Basic fetchval functionality test failed: {e}")
+        def fetchone_with_logging_change():
+            row = fetchone()
+            mock_logger.is_debug_enabled = not mock_logger.is_debug_enabled
+            return row
+
+        with patch.object(cursor, "fetchone", side_effect=fetchone_with_logging_change):
+            text = cursor.fetchval()
+            assert text == "Hello World", "fetchval should return string literal"
+            debug.assert_called_once_with("fetchval: Value retrieved successfully")
+            debug.reset_mock()
+            assert cursor.fetchval() is None
+            assert debug.call_args_list == [entry]
+
+        cursor.execute("DECLARE @value int")
+        non_result = call("fetchval: No result set available (non-SELECT statement)")
+        for enabled in (False, True):
+            mock_logger.is_debug_enabled = enabled
+            debug.reset_mock()
+            assert cursor.fetchval() is None
+            assert debug.call_args_list == ([entry, non_result] if enabled else [])
 
 
 def test_fetchval_different_data_types(cursor, db_connection):
@@ -6898,29 +8254,71 @@ def test_cursor_messages_format(cursor):
 
 
 def test_cursor_messages_with_warnings(cursor, db_connection):
-    """Test that warning messages are captured correctly"""
+    """Fetch warnings, including EOF diagnostics, survive batch cleanup exactly once."""
+    original_ansi_warnings = cursor.execute("SELECT SESSIONPROPERTY('ANSI_WARNINGS')").fetchval()
     try:
-        # Create a test case that might generate a warning
-        cursor.execute("CREATE TABLE #test_messages_warnings (id INT, value DECIMAL(5,2))")
-        db_connection.commit()
+        cursor.execute("SET ANSI_WARNINGS ON")
+        expected_messages = None
+        for method in ("fetchone", "fetchmany", "fetchall"):
+            # Stream beyond the driver's initial packet before evaluating the aggregate.
+            cursor.execute("""
+                SELECT TOP (8192) 1 AS id, CAST(REPLICATE('x', 128) AS VARCHAR(128)) AS txt
+                FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b
+                UNION ALL
+                SELECT SUM(v), CAST('aggregate' AS VARCHAR(128))
+                FROM (VALUES (2), (NULL)) AS warning_source(v)
+                UNION ALL
+                SELECT 3, CAST('after warning' AS VARCHAR(128))
+                OPTION (MAXDOP 1)
+                """)
+            fetched = []
+            warning_snapshot = list(cursor.messages) if cursor.messages else None
+            first_warning_phase = "execute" if warning_snapshot is not None else None
+            while True:
+                if method == "fetchone":
+                    row = cursor.fetchone()
+                    rows = [] if row is None else [row]
+                elif method == "fetchmany":
+                    rows = cursor.fetchmany(1)
+                else:
+                    rows = cursor.fetchall()
+                if cursor.messages:
+                    assert len(cursor.messages) == 1, "Warning must not be duplicated"
+                    assert cursor.messages[0][0] == "[01003] (8153)"
+                    if warning_snapshot is None:
+                        warning_snapshot = list(cursor.messages)
+                        first_warning_phase = "fetch returned rows" if rows else "exhaustion"
+                if warning_snapshot is not None:
+                    assert cursor.messages == warning_snapshot
+                if not rows:
+                    break
+                fetched.extend(tuple(row) for row in rows)
 
-        # Clear messages
-        del cursor.messages[:]
-
-        # Try to insert a value that might cause truncation warning
-        cursor.execute("INSERT INTO #test_messages_warnings VALUES (1, 123.456)")
-
-        # Check if any warning was captured
-        # Note: This might be implementation-dependent
-        # Some drivers might not report this as a warning
-        if len(cursor.messages) > 0:
+            # SQL Server can defer 8153 until EOF; this verifies that terminal
+            # warning, not an intermediate SQLFetch/SQLGetData warning.
+            print(f"{method}: warning first observed at {first_warning_phase}")
+            assert len(fetched) == 8194
+            assert fetched.count((1, "x" * 128)) == 8192
+            assert fetched.count((2, "aggregate")) == 1
+            assert fetched.count((3, "after warning")) == 1
+            assert len(cursor.messages) == 1
+            assert cursor.messages[0][0] == "[01003] (8153)"
             assert (
-                "truncat" in cursor.messages[0][1].lower()
-                or "convert" in cursor.messages[0][1].lower()
-            ), "Warning message should mention truncation or conversion"
-
+                "null value is eliminated by an aggregate or other set operation"
+                in cursor.messages[0][1].lower()
+            )
+            if expected_messages is None:
+                expected_messages = list(cursor.messages)
+            assert cursor.messages == expected_messages, "Warning identity/order must be stable"
+            if method == "fetchone":
+                assert cursor.fetchone() is None
+            elif method == "fetchmany":
+                assert cursor.fetchmany(1) == []
+            else:
+                assert cursor.fetchall() == []
+            assert cursor.messages == expected_messages, "Repeated EOF must not replay the warning"
     finally:
-        cursor.execute("DROP TABLE IF EXISTS #test_messages_warnings")
+        cursor.execute("SET ANSI_WARNINGS " + ("ON" if original_ansi_warnings else "OFF"))
         db_connection.commit()
 
 
@@ -7115,7 +8513,79 @@ def test_cursor_messages_nextset_trailing_print(cursor):
     assert not cursor.nextset()
 
 
-def test_tables_setup(cursor, db_connection):
+def test_nextset_updates_rowcount(cursor, db_connection):
+    """Test that nextset() refreshes rowcount for each statement of a batch.
+
+    execute() sets rowcount from the first statement only; each later
+    INSERT/UPDATE/DELETE result must report its own count after nextset(),
+    and a result set must report -1, as after execute().
+    """
+    try:
+        cursor.execute("CREATE TABLE #nextset_rowcount (id INT)")
+        db_connection.commit()
+
+        cursor.execute("""
+            INSERT INTO #nextset_rowcount VALUES (1);
+            INSERT INTO #nextset_rowcount VALUES (2), (3);
+            SELECT id FROM #nextset_rowcount;
+            UPDATE #nextset_rowcount SET id = id + 10;
+            DELETE FROM #nextset_rowcount WHERE id = 99;
+            """)
+        assert cursor.rowcount == 1, "execute() should report the first INSERT"
+
+        assert cursor.nextset()
+        assert cursor.rowcount == 2, "nextset() should report the second INSERT"
+
+        assert cursor.nextset()
+        assert cursor.description is not None
+        assert cursor.rowcount == -1, "A result set should report -1 before fetching"
+        assert len(cursor.fetchall()) == 3
+
+        assert cursor.nextset()
+        assert cursor.rowcount == 3, "nextset() should report the UPDATE"
+
+        assert cursor.nextset()
+        assert cursor.rowcount == 0, "nextset() should report a DELETE matching no rows"
+
+        assert not cursor.nextset()
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS #nextset_rowcount")
+        db_connection.commit()
+
+
+def test_nextset_rowcount_in_loop_batch(cursor, db_connection):
+    """Test that the per-statement counts of a T-SQL loop can be summed.
+
+    A WHILE loop sends one result per INSERT; summing rowcount over
+    nextset() must give the number of rows the batch inserted. Each
+    iteration inserts a different number of rows (1, 2, 3), so a stale
+    rowcount cannot add up to the right total by accident.
+    """
+    try:
+        cursor.execute("CREATE TABLE #nextset_loop (id INT)")
+        db_connection.commit()
+
+        cursor.execute("""
+            DECLARE @i INT = 1;
+            WHILE @i <= 3
+            BEGIN
+                INSERT INTO #nextset_loop
+                SELECT TOP (@i) n FROM (VALUES (1), (2), (3)) AS v(n);
+                SET @i = @i + 1;
+            END;
+            """)
+        counts = [cursor.rowcount]
+        while cursor.nextset():
+            counts.append(cursor.rowcount)
+
+        assert counts == [1, 2, 3], f"Per-statement rowcounts should be [1, 2, 3], got {counts}"
+        assert sum(counts) == 6
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS #nextset_loop")
+        db_connection.commit()
+
+
+def _setup_tables(cursor, db_connection):
     """Create test objects for tables method testing"""
     try:
         # Create a test schema for isolation
@@ -7159,7 +8629,7 @@ def test_tables_all(cursor, db_connection):
     """Test tables returns information about all tables/views"""
     try:
         # First set up our test tables
-        test_tables_setup(cursor, db_connection)
+        _setup_tables(cursor, db_connection)
 
         # Get all tables (no filters)
         tables_list = cursor.tables().fetchall()
@@ -8899,32 +10369,6 @@ def test_fetchmany_uuids(cursor, db_connection):
         db_connection.commit()
 
 
-def test_uuid_insert_with_none(cursor, db_connection):
-    """Test inserting None into a UUID column results in a NULL value."""
-    table_name = "#pytest_uuid_none"
-    try:
-        cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
-        cursor.execute(f"""
-            CREATE TABLE {table_name} (
-                id UNIQUEIDENTIFIER,
-                name NVARCHAR(50)
-            )
-        """)
-        db_connection.commit()
-
-        cursor.execute(f"INSERT INTO {table_name} (id, name) VALUES (?, ?)", [None, "Alice"])
-        db_connection.commit()
-
-        cursor.execute(f"SELECT id, name FROM {table_name}")
-        retrieved_uuid, retrieved_name = cursor.fetchone()
-
-        assert retrieved_uuid is None, f"Expected NULL UUID, got {retrieved_uuid}"
-        assert retrieved_name == "Alice"
-    finally:
-        cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
-        db_connection.commit()
-
-
 def test_invalid_uuid_inserts(cursor, db_connection):
     """Test inserting invalid UUID values raises appropriate errors."""
     table_name = "#pytest_uuid_invalid"
@@ -9096,455 +10540,6 @@ def test_executemany_uuid_roundtrip_fixed_value(cursor, db_connection):
 
     finally:
         cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
-        db_connection.commit()
-
-
-def test_decimal_separator_with_multiple_values(cursor, db_connection):
-    """Test decimal separator with multiple different decimal values"""
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_multi_test (
-            id INT PRIMARY KEY,
-            positive_value DECIMAL(10, 2),
-            negative_value DECIMAL(10, 2),
-            zero_value DECIMAL(10, 2),
-            small_value DECIMAL(10, 4)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test data
-        cursor.execute("""
-        INSERT INTO #pytest_decimal_multi_test VALUES (1, 123.45, -67.89, 0.00, 0.0001)
-        """)
-        db_connection.commit()
-
-        # Test with default separator first
-        cursor.execute("SELECT * FROM #pytest_decimal_multi_test")
-        row = cursor.fetchone()
-        default_str = str(row)
-        assert "123.45" in default_str, "Default positive value formatting incorrect"
-        assert "-67.89" in default_str, "Default negative value formatting incorrect"
-
-        # Change to comma separator
-        mssql_python.setDecimalSeparator(",")
-        cursor.execute("SELECT * FROM #pytest_decimal_multi_test")
-        row = cursor.fetchone()
-        comma_str = str(row)
-
-        # Verify comma is used in all decimal values
-        assert "123,45" in comma_str, "Positive value not formatted with comma"
-        assert "-67,89" in comma_str, "Negative value not formatted with comma"
-        assert "0,00" in comma_str, "Zero value not formatted with comma"
-        assert "0,0001" in comma_str, "Small value not formatted with comma"
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_multi_test")
-        db_connection.commit()
-
-
-def test_decimal_separator_calculations(cursor, db_connection):
-    """Test that decimal separator doesn't affect calculations"""
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_calc_test (
-            id INT PRIMARY KEY,
-            value1 DECIMAL(10, 2),
-            value2 DECIMAL(10, 2)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test data
-        cursor.execute("""
-        INSERT INTO #pytest_decimal_calc_test VALUES (1, 10.25, 5.75)
-        """)
-        db_connection.commit()
-
-        # Test with default separator
-        cursor.execute("SELECT value1 + value2 AS sum_result FROM #pytest_decimal_calc_test")
-        row = cursor.fetchone()
-        assert row.sum_result == decimal.Decimal(
-            "16.00"
-        ), "Sum calculation incorrect with default separator"
-
-        # Change to comma separator
-        mssql_python.setDecimalSeparator(",")
-
-        # Calculations should still work correctly
-        cursor.execute("SELECT value1 + value2 AS sum_result FROM #pytest_decimal_calc_test")
-        row = cursor.fetchone()
-        assert row.sum_result == decimal.Decimal(
-            "16.00"
-        ), "Sum calculation affected by separator change"
-
-        # But string representation should use comma
-        assert "16,00" in str(row), "Sum result not formatted with comma in string representation"
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_calc_test")
-        db_connection.commit()
-
-
-def test_decimal_separator_function(cursor, db_connection):
-    """Test decimal separator functionality with database operations"""
-    # Store original value to restore after test
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_separator_test (
-            id INT PRIMARY KEY,
-            decimal_value DECIMAL(10, 2)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test values with default separator (.)
-        test_value = decimal.Decimal("123.45")
-        cursor.execute(
-            """
-        INSERT INTO #pytest_decimal_separator_test (id, decimal_value)
-        VALUES (1, ?)
-        """,
-            [test_value],
-        )
-        db_connection.commit()
-
-        # First test with default decimal separator (.)
-        cursor.execute("SELECT id, decimal_value FROM #pytest_decimal_separator_test")
-        row = cursor.fetchone()
-        default_str = str(row)
-        assert "123.45" in default_str, "Default separator not found in string representation"
-
-        # Now change to comma separator and test string representation
-        mssql_python.setDecimalSeparator(",")
-        cursor.execute("SELECT id, decimal_value FROM #pytest_decimal_separator_test")
-        row = cursor.fetchone()
-
-        # This should format the decimal with a comma in the string representation
-        comma_str = str(row)
-        assert (
-            "123,45" in comma_str
-        ), f"Expected comma in string representation but got: {comma_str}"
-
-    finally:
-        # Restore original decimal separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_separator_test")
-        db_connection.commit()
-
-
-def test_decimal_separator_basic_functionality():
-    """Test basic decimal separator functionality without database operations"""
-    # Store original value to restore after test
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Test default value
-        assert mssql_python.getDecimalSeparator() == ".", "Default decimal separator should be '.'"
-
-        # Test setting to comma
-        mssql_python.setDecimalSeparator(",")
-        assert (
-            mssql_python.getDecimalSeparator() == ","
-        ), "Decimal separator should be ',' after setting"
-
-        # Test setting to other valid separators
-        mssql_python.setDecimalSeparator(":")
-        assert (
-            mssql_python.getDecimalSeparator() == ":"
-        ), "Decimal separator should be ':' after setting"
-
-        # Test invalid inputs
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator("")  # Empty string
-
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator("too_long")  # More than one character
-
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator(123)  # Not a string
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-
-def test_lowercase_attribute(cursor, db_connection):
-    """Test that the lowercase attribute properly converts column names to lowercase"""
-
-    # Store original value to restore after test
-    original_lowercase = mssql_python.lowercase
-    drop_cursor = None
-
-    try:
-        # Create a test table with mixed-case column names
-        cursor.execute("""
-        CREATE TABLE #pytest_lowercase_test (
-            ID INT PRIMARY KEY,
-            UserName VARCHAR(50),
-            EMAIL_ADDRESS VARCHAR(100),
-            PhoneNumber VARCHAR(20)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test data
-        cursor.execute("""
-        INSERT INTO #pytest_lowercase_test (ID, UserName, EMAIL_ADDRESS, PhoneNumber)
-        VALUES (1, 'JohnDoe', 'john@example.com', '555-1234')
-        """)
-        db_connection.commit()
-
-        # First test with lowercase=False (default)
-        mssql_python.lowercase = False
-        cursor1 = db_connection.cursor()
-        cursor1.execute("SELECT * FROM #pytest_lowercase_test")
-
-        # Description column names should preserve original case
-        column_names1 = [desc[0] for desc in cursor1.description]
-        assert "ID" in column_names1, "Column 'ID' should be present with original case"
-        assert "UserName" in column_names1, "Column 'UserName' should be present with original case"
-
-        # Make sure to consume all results and close the cursor
-        cursor1.fetchall()
-        cursor1.close()
-
-        # Now test with lowercase=True
-        mssql_python.lowercase = True
-        cursor2 = db_connection.cursor()
-        cursor2.execute("SELECT * FROM #pytest_lowercase_test")
-
-        # Description column names should be lowercase
-        column_names2 = [desc[0] for desc in cursor2.description]
-        assert "id" in column_names2, "Column names should be lowercase when lowercase=True"
-        assert "username" in column_names2, "Column names should be lowercase when lowercase=True"
-
-        # Make sure to consume all results and close the cursor
-        cursor2.fetchall()
-        cursor2.close()
-
-        # Create a fresh cursor for cleanup
-        drop_cursor = db_connection.cursor()
-
-    finally:
-        # Restore original value
-        mssql_python.lowercase = original_lowercase
-
-        try:
-            # Use a separate cursor for cleanup
-            if drop_cursor:
-                drop_cursor.execute("DROP TABLE IF EXISTS #pytest_lowercase_test")
-                db_connection.commit()
-                drop_cursor.close()
-        except Exception as e:
-            print(f"Warning: Failed to drop test table: {e}")
-
-
-def test_decimal_separator_function(cursor, db_connection):
-    """Test decimal separator functionality with database operations"""
-    # Store original value to restore after test
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_separator_test (
-            id INT PRIMARY KEY,
-            decimal_value DECIMAL(10, 2)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test values with default separator (.)
-        test_value = decimal.Decimal("123.45")
-        cursor.execute(
-            """
-        INSERT INTO #pytest_decimal_separator_test (id, decimal_value)
-        VALUES (1, ?)
-        """,
-            [test_value],
-        )
-        db_connection.commit()
-
-        # First test with default decimal separator (.)
-        cursor.execute("SELECT id, decimal_value FROM #pytest_decimal_separator_test")
-        row = cursor.fetchone()
-        default_str = str(row)
-        assert "123.45" in default_str, "Default separator not found in string representation"
-
-        # Now change to comma separator and test string representation
-        mssql_python.setDecimalSeparator(",")
-        cursor.execute("SELECT id, decimal_value FROM #pytest_decimal_separator_test")
-        row = cursor.fetchone()
-
-        # This should format the decimal with a comma in the string representation
-        comma_str = str(row)
-        assert (
-            "123,45" in comma_str
-        ), f"Expected comma in string representation but got: {comma_str}"
-
-    finally:
-        # Restore original decimal separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_separator_test")
-        db_connection.commit()
-
-
-def test_decimal_separator_basic_functionality():
-    """Test basic decimal separator functionality without database operations"""
-    # Store original value to restore after test
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Test default value
-        assert mssql_python.getDecimalSeparator() == ".", "Default decimal separator should be '.'"
-
-        # Test setting to comma
-        mssql_python.setDecimalSeparator(",")
-        assert (
-            mssql_python.getDecimalSeparator() == ","
-        ), "Decimal separator should be ',' after setting"
-
-        # Test setting to other valid separators
-        mssql_python.setDecimalSeparator(":")
-        assert (
-            mssql_python.getDecimalSeparator() == ":"
-        ), "Decimal separator should be ':' after setting"
-
-        # Test invalid inputs
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator("")  # Empty string
-
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator("too_long")  # More than one character
-
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator(123)  # Not a string
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-
-def test_decimal_separator_with_multiple_values(cursor, db_connection):
-    """Test decimal separator with multiple different decimal values"""
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_multi_test (
-            id INT PRIMARY KEY,
-            positive_value DECIMAL(10, 2),
-            negative_value DECIMAL(10, 2),
-            zero_value DECIMAL(10, 2),
-            small_value DECIMAL(10, 4)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test data
-        cursor.execute("""
-        INSERT INTO #pytest_decimal_multi_test VALUES (1, 123.45, -67.89, 0.00, 0.0001)
-        """)
-        db_connection.commit()
-
-        # Test with default separator first
-        cursor.execute("SELECT * FROM #pytest_decimal_multi_test")
-        row = cursor.fetchone()
-        default_str = str(row)
-        assert "123.45" in default_str, "Default positive value formatting incorrect"
-        assert "-67.89" in default_str, "Default negative value formatting incorrect"
-
-        # Change to comma separator
-        mssql_python.setDecimalSeparator(",")
-        cursor.execute("SELECT * FROM #pytest_decimal_multi_test")
-        row = cursor.fetchone()
-        comma_str = str(row)
-
-        # Verify comma is used in all decimal values
-        assert "123,45" in comma_str, "Positive value not formatted with comma"
-        assert "-67,89" in comma_str, "Negative value not formatted with comma"
-        assert "0,00" in comma_str, "Zero value not formatted with comma"
-        assert "0,0001" in comma_str, "Small value not formatted with comma"
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_multi_test")
-        db_connection.commit()
-
-
-def test_decimal_separator_calculations(cursor, db_connection):
-    """Test that decimal separator doesn't affect calculations"""
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_calc_test (
-            id INT PRIMARY KEY,
-            value1 DECIMAL(10, 2),
-            value2 DECIMAL(10, 2)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test data
-        cursor.execute("""
-        INSERT INTO #pytest_decimal_calc_test VALUES (1, 10.25, 5.75)
-        """)
-        db_connection.commit()
-
-        # Test with default separator
-        cursor.execute("SELECT value1 + value2 AS sum_result FROM #pytest_decimal_calc_test")
-        row = cursor.fetchone()
-        assert row.sum_result == decimal.Decimal(
-            "16.00"
-        ), "Sum calculation incorrect with default separator"
-
-        # Change to comma separator
-        mssql_python.setDecimalSeparator(",")
-
-        # Calculations should still work correctly
-        cursor.execute("SELECT value1 + value2 AS sum_result FROM #pytest_decimal_calc_test")
-        row = cursor.fetchone()
-        assert row.sum_result == decimal.Decimal(
-            "16.00"
-        ), "Sum calculation affected by separator change"
-
-        # But string representation should use comma
-        assert "16,00" in str(row), "Sum result not formatted with comma in string representation"
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_calc_test")
         db_connection.commit()
 
 
@@ -10020,266 +11015,6 @@ def test_datetimeoffset_native_vs_string_simple(cursor, db_connection):
         db_connection.commit()
 
 
-def test_lowercase_attribute(cursor, db_connection):
-    """Test that the lowercase attribute properly converts column names to lowercase"""
-
-    # Store original value to restore after test
-    original_lowercase = mssql_python.lowercase
-    drop_cursor = None
-
-    try:
-        # Create a test table with mixed-case column names
-        cursor.execute("""
-        CREATE TABLE #pytest_lowercase_test (
-            ID INT PRIMARY KEY,
-            UserName VARCHAR(50),
-            EMAIL_ADDRESS VARCHAR(100),
-            PhoneNumber VARCHAR(20)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test data
-        cursor.execute("""
-        INSERT INTO #pytest_lowercase_test (ID, UserName, EMAIL_ADDRESS, PhoneNumber)
-        VALUES (1, 'JohnDoe', 'john@example.com', '555-1234')
-        """)
-        db_connection.commit()
-
-        # First test with lowercase=False (default)
-        mssql_python.lowercase = False
-        cursor1 = db_connection.cursor()
-        cursor1.execute("SELECT * FROM #pytest_lowercase_test")
-
-        # Description column names should preserve original case
-        column_names1 = [desc[0] for desc in cursor1.description]
-        assert "ID" in column_names1, "Column 'ID' should be present with original case"
-        assert "UserName" in column_names1, "Column 'UserName' should be present with original case"
-
-        # Make sure to consume all results and close the cursor
-        cursor1.fetchall()
-        cursor1.close()
-
-        # Now test with lowercase=True
-        mssql_python.lowercase = True
-        cursor2 = db_connection.cursor()
-        cursor2.execute("SELECT * FROM #pytest_lowercase_test")
-
-        # Description column names should be lowercase
-        column_names2 = [desc[0] for desc in cursor2.description]
-        assert "id" in column_names2, "Column names should be lowercase when lowercase=True"
-        assert "username" in column_names2, "Column names should be lowercase when lowercase=True"
-
-        # Make sure to consume all results and close the cursor
-        cursor2.fetchall()
-        cursor2.close()
-
-        # Create a fresh cursor for cleanup
-        drop_cursor = db_connection.cursor()
-
-    finally:
-        # Restore original value
-        mssql_python.lowercase = original_lowercase
-
-        try:
-            # Use a separate cursor for cleanup
-            if drop_cursor:
-                drop_cursor.execute("DROP TABLE IF EXISTS #pytest_lowercase_test")
-                db_connection.commit()
-                drop_cursor.close()
-        except Exception as e:
-            print(f"Warning: Failed to drop test table: {e}")
-
-
-def test_decimal_separator_function(cursor, db_connection):
-    """Test decimal separator functionality with database operations"""
-    # Store original value to restore after test
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_separator_test (
-            id INT PRIMARY KEY,
-            decimal_value DECIMAL(10, 2)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test values with default separator (.)
-        test_value = decimal.Decimal("123.45")
-        cursor.execute(
-            """
-        INSERT INTO #pytest_decimal_separator_test (id, decimal_value)
-        VALUES (1, ?)
-        """,
-            [test_value],
-        )
-        db_connection.commit()
-
-        # First test with default decimal separator (.)
-        cursor.execute("SELECT id, decimal_value FROM #pytest_decimal_separator_test")
-        row = cursor.fetchone()
-        default_str = str(row)
-        assert "123.45" in default_str, "Default separator not found in string representation"
-
-        # Now change to comma separator and test string representation
-        mssql_python.setDecimalSeparator(",")
-        cursor.execute("SELECT id, decimal_value FROM #pytest_decimal_separator_test")
-        row = cursor.fetchone()
-
-        # This should format the decimal with a comma in the string representation
-        comma_str = str(row)
-        assert (
-            "123,45" in comma_str
-        ), f"Expected comma in string representation but got: {comma_str}"
-
-    finally:
-        # Restore original decimal separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_separator_test")
-        db_connection.commit()
-
-
-def test_decimal_separator_basic_functionality():
-    """Test basic decimal separator functionality without database operations"""
-    # Store original value to restore after test
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Test default value
-        assert mssql_python.getDecimalSeparator() == ".", "Default decimal separator should be '.'"
-
-        # Test setting to comma
-        mssql_python.setDecimalSeparator(",")
-        assert (
-            mssql_python.getDecimalSeparator() == ","
-        ), "Decimal separator should be ',' after setting"
-
-        # Test setting to other valid separators
-        mssql_python.setDecimalSeparator(":")
-        assert (
-            mssql_python.getDecimalSeparator() == ":"
-        ), "Decimal separator should be ':' after setting"
-
-        # Test invalid inputs
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator("")  # Empty string
-
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator("too_long")  # More than one character
-
-        with pytest.raises(ValueError):
-            mssql_python.setDecimalSeparator(123)  # Not a string
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-
-def test_decimal_separator_with_multiple_values(cursor, db_connection):
-    """Test decimal separator with multiple different decimal values"""
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_multi_test (
-            id INT PRIMARY KEY,
-            positive_value DECIMAL(10, 2),
-            negative_value DECIMAL(10, 2),
-            zero_value DECIMAL(10, 2),
-            small_value DECIMAL(10, 4)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test data
-        cursor.execute("""
-        INSERT INTO #pytest_decimal_multi_test VALUES (1, 123.45, -67.89, 0.00, 0.0001)
-        """)
-        db_connection.commit()
-
-        # Test with default separator first
-        cursor.execute("SELECT * FROM #pytest_decimal_multi_test")
-        row = cursor.fetchone()
-        default_str = str(row)
-        assert "123.45" in default_str, "Default positive value formatting incorrect"
-        assert "-67.89" in default_str, "Default negative value formatting incorrect"
-
-        # Change to comma separator
-        mssql_python.setDecimalSeparator(",")
-        cursor.execute("SELECT * FROM #pytest_decimal_multi_test")
-        row = cursor.fetchone()
-        comma_str = str(row)
-
-        # Verify comma is used in all decimal values
-        assert "123,45" in comma_str, "Positive value not formatted with comma"
-        assert "-67,89" in comma_str, "Negative value not formatted with comma"
-        assert "0,00" in comma_str, "Zero value not formatted with comma"
-        assert "0,0001" in comma_str, "Small value not formatted with comma"
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_multi_test")
-        db_connection.commit()
-
-
-def test_decimal_separator_calculations(cursor, db_connection):
-    """Test that decimal separator doesn't affect calculations"""
-    original_separator = mssql_python.getDecimalSeparator()
-
-    try:
-        # Create test table
-        cursor.execute("""
-        CREATE TABLE #pytest_decimal_calc_test (
-            id INT PRIMARY KEY,
-            value1 DECIMAL(10, 2),
-            value2 DECIMAL(10, 2)
-        )
-        """)
-        db_connection.commit()
-
-        # Insert test data
-        cursor.execute("""
-        INSERT INTO #pytest_decimal_calc_test VALUES (1, 10.25, 5.75)
-        """)
-        db_connection.commit()
-
-        # Test with default separator
-        cursor.execute("SELECT value1 + value2 AS sum_result FROM #pytest_decimal_calc_test")
-        row = cursor.fetchone()
-        assert row.sum_result == decimal.Decimal(
-            "16.00"
-        ), "Sum calculation incorrect with default separator"
-
-        # Change to comma separator
-        mssql_python.setDecimalSeparator(",")
-
-        # Calculations should still work correctly
-        cursor.execute("SELECT value1 + value2 AS sum_result FROM #pytest_decimal_calc_test")
-        row = cursor.fetchone()
-        assert row.sum_result == decimal.Decimal(
-            "16.00"
-        ), "Sum calculation affected by separator change"
-
-        # But string representation should use comma
-        assert "16,00" in str(row), "Sum result not formatted with comma in string representation"
-
-    finally:
-        # Restore original separator
-        mssql_python.setDecimalSeparator(original_separator)
-
-        # Cleanup
-        cursor.execute("DROP TABLE IF EXISTS #pytest_decimal_calc_test")
-        db_connection.commit()
-
-
 def test_cursor_setinputsizes_basic(db_connection):
     """Test the basic functionality of setinputsizes"""
 
@@ -10545,6 +11280,8 @@ def test_setinputsizes_sql_decimal_unconvertible_value(db_connection):
         # ...and the sensitive value / raw row is NOT leaked into the message.
         assert sensitive_value not in message
         assert repr((sensitive_value,)) not in message  # no repr of the parameter tuple
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
         # ...nor into the chained cause or the fully formatted traceback, which
         # is what tracebacks and APM/log shippers actually capture.
         formatted = "".join(
@@ -10558,20 +11295,21 @@ def test_setinputsizes_sql_decimal_unconvertible_value(db_connection):
 
 
 def test_setinputsizes_sql_decimal_str_raises_no_leak(db_connection):
-    """A parameter whose str() raises must not leak the exception text (GH-503).
+    """A parameter whose str() raises RuntimeError must not leak the text (GH-503).
 
     Exception chaining (raise ... from e) can surface a value-bearing cause
     through __cause__ and formatted tracebacks. For a value whose str() raises,
     the chain must be suppressed so the metadata-only guarantee holds across
-    tracebacks and APM/log shippers, not just str(exc).
+    tracebacks and APM/log shippers, not just str(exc). The sizing pass must
+    not convert independently, or a raw RuntimeError escapes sanitization.
     """
     cursor = db_connection.cursor()
 
-    secret = "secret-987-65-4321"
+    secret = "synthetic-private-parameter"
 
     class ExplodingStr:
         def __str__(self):
-            raise ValueError(secret)
+            raise RuntimeError(secret)
 
     cursor.execute("DROP TABLE IF EXISTS #test_sis_dec_explode")
     try:
@@ -10590,6 +11328,7 @@ def test_setinputsizes_sql_decimal_str_raises_no_leak(db_connection):
         # exposes it.
         assert secret not in str(exc_info.value)
         assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
         formatted = "".join(
             traceback.format_exception(
                 type(exc_info.value), exc_info.value, exc_info.value.__traceback__
@@ -10634,6 +11373,7 @@ def test_setinputsizes_sql_decimal_non_decimal_exception_no_leak(db_connection):
         assert "column 0" in message
         # ...no chained cause (the non-DecimalException branch suppresses it)...
         assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
         # ...and the input is absent from the message and formatted traceback.
         assert sensitive_value not in message
         formatted = "".join(
@@ -11386,7 +12126,7 @@ def test_gettypeinfo_cached_results(cursor):
         ), f"Expected SQL_VARCHAR type, got {row.data_type}"
 
 
-def test_procedures_setup(cursor, db_connection):
+def _setup_procedures(cursor, db_connection):
     """Create a test schema and procedures for testing"""
     try:
         # Create a test schema for isolation
@@ -11422,7 +12162,7 @@ def test_procedures_setup(cursor, db_connection):
 def test_procedures_all(cursor, db_connection):
     """Test getting information about all procedures"""
     # First set up our test procedures
-    test_procedures_setup(cursor, db_connection)
+    _setup_procedures(cursor, db_connection)
 
     try:
         # Get all procedures
@@ -11665,7 +12405,7 @@ def test_procedures_cleanup(cursor, db_connection):
         pytest.fail(f"Test cleanup failed: {e}")
 
 
-def test_foreignkeys_setup(cursor, db_connection):
+def _setup_foreignkeys(cursor, db_connection):
     """Create tables with foreign key relationships for testing"""
     try:
         # Create a test schema for isolation
@@ -11717,7 +12457,7 @@ def test_foreignkeys_all(cursor, db_connection):
     """Test getting all foreign keys"""
     try:
         # First set up our test tables
-        test_foreignkeys_setup(cursor, db_connection)
+        _setup_foreignkeys(cursor, db_connection)
 
         # Get all foreign keys
         fks = cursor.foreignKeys(table="orders", schema="pytest_fk_schema").fetchall()
@@ -11747,7 +12487,7 @@ def test_foreignkeys_specific_table(cursor, db_connection):
     """Test getting foreign keys for a specific table"""
     try:
         # First set up our test tables
-        test_foreignkeys_setup(cursor, db_connection)
+        _setup_foreignkeys(cursor, db_connection)
 
         # Get foreign keys for the orders table
         fks = cursor.foreignKeys(table="orders", schema="pytest_fk_schema").fetchall()
@@ -11773,7 +12513,7 @@ def test_foreignkeys_specific_foreign_table(cursor, db_connection):
     """Test getting foreign keys that reference a specific table"""
     try:
         # First set up our test tables
-        test_foreignkeys_setup(cursor, db_connection)
+        _setup_foreignkeys(cursor, db_connection)
 
         # Get foreign keys that reference the customers table
         fks = cursor.foreignKeys(
@@ -11803,7 +12543,7 @@ def test_foreignkeys_both_tables(cursor, db_connection):
     """Test getting foreign keys with both table and foreignTable specified"""
     try:
         # First set up our test tables
-        test_foreignkeys_setup(cursor, db_connection)
+        _setup_foreignkeys(cursor, db_connection)
 
         # Get foreign keys between the two tables
         fks = cursor.foreignKeys(
@@ -11844,7 +12584,7 @@ def test_foreignkeys_catalog_schema(cursor, db_connection):
     """Test foreignKeys() with catalog and schema filters"""
     try:
         # First set up our test tables
-        test_foreignkeys_setup(cursor, db_connection)
+        _setup_foreignkeys(cursor, db_connection)
 
         # Get current database name
         cursor.execute("SELECT DB_NAME() AS current_db")
@@ -11875,7 +12615,7 @@ def test_foreignkeys_result_structure(cursor, db_connection):
     """Test the structure of foreignKeys result rows"""
     try:
         # First set up our test tables
-        test_foreignkeys_setup(cursor, db_connection)
+        _setup_foreignkeys(cursor, db_connection)
 
         # Get foreign keys for the orders table
         fks = cursor.foreignKeys(table="orders", schema="pytest_fk_schema").fetchall()
@@ -12006,7 +12746,7 @@ def test_cleanup_schema(cursor, db_connection):
         pytest.fail(f"Schema cleanup failed: {e}")
 
 
-def test_primarykeys_setup(cursor, db_connection):
+def _setup_primarykeys(cursor, db_connection):
     """Create tables with primary keys for testing"""
     try:
         # Create a test schema for isolation
@@ -12046,7 +12786,7 @@ def test_primarykeys_simple(cursor, db_connection):
     """Test primaryKeys returns information about a simple primary key"""
     try:
         # First set up our test tables
-        test_primarykeys_setup(cursor, db_connection)
+        _setup_primarykeys(cursor, db_connection)
 
         # Get primary key information
         pks = cursor.primaryKeys("single_pk_test", schema="pytest_pk_schema").fetchall()
@@ -12741,7 +13481,7 @@ def test_specialcolumns_cleanup(cursor, db_connection):
         pytest.fail(f"Test cleanup failed: {e}")
 
 
-def test_statistics_setup(cursor, db_connection):
+def _setup_statistics(cursor, db_connection):
     """Create test tables and indexes for statistics testing"""
     try:
         # Create a test schema for isolation
@@ -12792,7 +13532,7 @@ def test_statistics_basic(cursor, db_connection):
     """Test basic functionality of statistics method"""
     try:
         # First set up our test tables
-        test_statistics_setup(cursor, db_connection)
+        _setup_statistics(cursor, db_connection)
 
         # Get statistics for the test table (all indexes)
         stats = cursor.statistics(table="stats_test", schema="pytest_stats_schema").fetchall()
@@ -13033,7 +13773,7 @@ def test_statistics_cleanup(cursor, db_connection):
         pytest.fail(f"Test cleanup failed: {e}")
 
 
-def test_columns_setup(cursor, db_connection):
+def _setup_columns(cursor, db_connection):
     """Create test tables for columns method testing"""
     try:
         # Create a test schema for isolation
@@ -13084,7 +13824,7 @@ def test_columns_all(cursor, db_connection):
     """Test columns returns information about all columns in all tables"""
     try:
         # First set up our test tables
-        test_columns_setup(cursor, db_connection)
+        _setup_columns(cursor, db_connection)
 
         # Get all columns (no filters)
         cols_cursor = cursor.columns()
@@ -13317,27 +14057,6 @@ def test_columns_with_underscore_pattern(cursor):
     finally:
         # Clean up happens in test_columns_cleanup
         pass
-
-
-def test_columns_nonexistent(cursor):
-    """Test columns with non-existent table or column"""
-    # Test with non-existent table
-    table_cols = cursor.columns(table="nonexistent_table_xyz123")
-    assert len(table_cols) == 0, "Should return empty list for non-existent table"
-
-    # Test with non-existent column in existing table
-    col_cols = cursor.columns(
-        table="columns_test",
-        schema="pytest_cols_schema",
-        column="nonexistent_column_xyz123",
-    ).fetchall()
-    assert len(col_cols) == 0, "Should return empty list for non-existent column"
-
-    # Test with non-existent schema
-    schema_cols = cursor.columns(
-        table="columns_test", schema="nonexistent_schema_xyz123"
-    ).fetchall()
-    assert len(schema_cols) == 0, "Should return empty list for non-existent schema"
 
 
 def test_columns_data_types(cursor):
@@ -14925,12 +15644,10 @@ def test_tables_error_handling(cursor):
         pass
 
 
-def test_callproc_not_supported_error(cursor):
-    """Test callproc NotSupportedError (Lines 2413-2421)."""
-
-    # This should always raise NotSupportedError (lines 2417-2420)
-    with pytest.raises(mssql_python.NotSupportedError, match="callproc.*is not yet implemented"):
-        cursor.callproc("test_proc")
+def test_callproc_invalid_name(cursor):
+    """Reject invalid procedure names before sending a request."""
+    with pytest.raises(ValueError, match="procedure"):
+        cursor.callproc("dbo..test_proc")
 
 
 def test_setoutputsize_no_op(cursor):
@@ -15220,419 +15937,6 @@ def test_row_cursor_log_method_availability(cursor, db_connection):
 
         # The hasattr check should complete without error
         # This covers the conditional log method availability checks
-
-    except Exception as e:
-        pytest.fail(f"Cursor log method availability test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_log_check")
-        db_connection.commit()
-
-
-def test_all_numeric_types_with_nulls(cursor, db_connection):
-    """Test NULL handling for all numeric types to ensure processor functions handle NULLs correctly"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_all_numeric_nulls")
-        cursor.execute("""
-            CREATE TABLE #pytest_all_numeric_nulls (
-                int_col INT,
-                bigint_col BIGINT,
-                smallint_col SMALLINT,
-                tinyint_col TINYINT,
-                bit_col BIT,
-                real_col REAL,
-                float_col FLOAT
-            )
-            """)
-        db_connection.commit()
-
-        # Insert row with all NULLs
-        cursor.execute(
-            "INSERT INTO #pytest_all_numeric_nulls VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
-        )
-        # Insert row with actual values
-        cursor.execute(
-            "INSERT INTO #pytest_all_numeric_nulls VALUES (42, 9223372036854775807, 32767, 255, 1, 3.14, 2.718281828)"
-        )
-        db_connection.commit()
-
-        cursor.execute("SELECT * FROM #pytest_all_numeric_nulls ORDER BY int_col ASC")
-        rows = cursor.fetchall()
-
-        # First row should be all NULLs
-        assert len(rows) == 2, "Should have exactly 2 rows"
-        assert all(val is None for val in rows[0]), "First row should be all NULLs"
-
-        # Second row should have actual values
-        assert rows[1][0] == 42, "INT column should be 42"
-        assert rows[1][1] == 9223372036854775807, "BIGINT column should match"
-        assert rows[1][2] == 32767, "SMALLINT column should be 32767"
-        assert rows[1][3] == 255, "TINYINT column should be 255"
-        assert rows[1][4] == True, "BIT column should be True"
-        assert abs(rows[1][5] - 3.14) < 0.01, "REAL column should be approximately 3.14"
-        assert (
-            abs(rows[1][6] - 2.718281828) < 0.0001
-        ), "FLOAT column should be approximately 2.718281828"
-
-    except Exception as e:
-        pytest.fail(f"All numeric types NULL test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_all_numeric_nulls")
-        db_connection.commit()
-
-
-def test_lob_data_types(cursor, db_connection):
-    """Test LOB (Large Object) data types to ensure LOB fallback paths are exercised"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_lob_test")
-        cursor.execute("""
-            CREATE TABLE #pytest_lob_test (
-                id INT,
-                text_lob VARCHAR(MAX),
-                ntext_lob NVARCHAR(MAX),
-                binary_lob VARBINARY(MAX)
-            )
-            """)
-        db_connection.commit()
-
-        # Create large data that will trigger LOB handling
-        large_text = "A" * 10000  # 10KB text
-        large_ntext = "B" * 10000  # 10KB unicode text
-        large_binary = b"\x01\x02\x03\x04" * 2500  # 10KB binary
-
-        cursor.execute(
-            "INSERT INTO #pytest_lob_test VALUES (?, ?, ?, ?)",
-            (1, large_text, large_ntext, large_binary),
-        )
-        db_connection.commit()
-
-        cursor.execute("SELECT id, text_lob, ntext_lob, binary_lob FROM #pytest_lob_test")
-        row = cursor.fetchone()
-
-        assert row[0] == 1, "ID should be 1"
-        assert row[1] == large_text, "VARCHAR(MAX) LOB data should match"
-        assert row[2] == large_ntext, "NVARCHAR(MAX) LOB data should match"
-        assert row[3] == large_binary, "VARBINARY(MAX) LOB data should match"
-
-    except Exception as e:
-        pytest.fail(f"LOB data types test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_lob_test")
-        db_connection.commit()
-
-
-def test_lob_char_column_types(cursor, db_connection):
-    """Test LOB fetching specifically for CHAR/VARCHAR columns (covers lines 3313-3314)"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_lob_char")
-        cursor.execute("""
-            CREATE TABLE #pytest_lob_char (
-                id INT,
-                char_lob VARCHAR(MAX)
-            )
-            """)
-        db_connection.commit()
-
-        # Create data large enough to trigger LOB path (>8000 bytes)
-        large_char_data = "X" * 20000  # 20KB text
-
-        cursor.execute("INSERT INTO #pytest_lob_char VALUES (?, ?)", (1, large_char_data))
-        db_connection.commit()
-
-        cursor.execute("SELECT id, char_lob FROM #pytest_lob_char")
-        row = cursor.fetchone()
-
-        assert row[0] == 1, "ID should be 1"
-        assert row[1] == large_char_data, "VARCHAR(MAX) LOB data should match"
-        assert len(row[1]) == 20000, "VARCHAR(MAX) should be 20000 chars"
-
-    except Exception as e:
-        pytest.fail(f"LOB CHAR column test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_lob_char")
-        db_connection.commit()
-
-
-def test_lob_wchar_column_types(cursor, db_connection):
-    """Test LOB fetching specifically for WCHAR/NVARCHAR columns (covers lines 3358-3359)"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_lob_wchar")
-        cursor.execute("""
-            CREATE TABLE #pytest_lob_wchar (
-                id INT,
-                wchar_lob NVARCHAR(MAX)
-            )
-            """)
-        db_connection.commit()
-
-        # Create unicode data large enough to trigger LOB path (>4000 characters for NVARCHAR)
-        large_wchar_data = "🔥" * 5000 + "Unicode™" * 1000  # Mix of emoji and special chars
-
-        cursor.execute("INSERT INTO #pytest_lob_wchar VALUES (?, ?)", (1, large_wchar_data))
-        db_connection.commit()
-
-        cursor.execute("SELECT id, wchar_lob FROM #pytest_lob_wchar")
-        row = cursor.fetchone()
-
-        assert row[0] == 1, "ID should be 1"
-        assert row[1] == large_wchar_data, "NVARCHAR(MAX) LOB data should match"
-        assert "🔥" in row[1], "Should contain emoji characters"
-
-    except Exception as e:
-        pytest.fail(f"LOB WCHAR column test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_lob_wchar")
-        db_connection.commit()
-
-
-def test_lob_binary_column_types(cursor, db_connection):
-    """Test LOB fetching specifically for BINARY/VARBINARY columns (covers lines 3384-3385)"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_lob_binary")
-        cursor.execute("""
-            CREATE TABLE #pytest_lob_binary (
-                id INT,
-                binary_lob VARBINARY(MAX)
-            )
-            """)
-        db_connection.commit()
-
-        # Create binary data large enough to trigger LOB path (>8000 bytes)
-        large_binary_data = bytes(range(256)) * 100  # 25.6KB of varied binary data
-
-        cursor.execute("INSERT INTO #pytest_lob_binary VALUES (?, ?)", (1, large_binary_data))
-        db_connection.commit()
-
-        cursor.execute("SELECT id, binary_lob FROM #pytest_lob_binary")
-        row = cursor.fetchone()
-
-        assert row[0] == 1, "ID should be 1"
-        assert row[1] == large_binary_data, "VARBINARY(MAX) LOB data should match"
-        assert len(row[1]) == 25600, "VARBINARY(MAX) should be 25600 bytes"
-
-    except Exception as e:
-        pytest.fail(f"LOB BINARY column test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_lob_binary")
-        db_connection.commit()
-
-
-def test_zero_length_complex_types(cursor, db_connection):
-    """Test zero-length data for complex types (covers lines 3531-3533)"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_zero_length")
-        cursor.execute("""
-            CREATE TABLE #pytest_zero_length (
-                id INT,
-                empty_varchar VARCHAR(100),
-                empty_nvarchar NVARCHAR(100),
-                empty_binary VARBINARY(100)
-            )
-            """)
-        db_connection.commit()
-
-        # Insert empty (non-NULL) values
-        cursor.execute("INSERT INTO #pytest_zero_length VALUES (?, ?, ?, ?)", (1, "", "", b""))
-        db_connection.commit()
-
-        cursor.execute(
-            "SELECT id, empty_varchar, empty_nvarchar, empty_binary FROM #pytest_zero_length"
-        )
-        row = cursor.fetchone()
-
-        assert row[0] == 1, "ID should be 1"
-        assert row[1] == "", "Empty VARCHAR should be empty string"
-        assert row[2] == "", "Empty NVARCHAR should be empty string"
-        assert row[3] == b"", "Empty VARBINARY should be empty bytes"
-
-    except Exception as e:
-        pytest.fail(f"Zero-length complex types test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_zero_length")
-        db_connection.commit()
-
-
-def test_guid_with_nulls(cursor, db_connection):
-    """Test GUID type with NULL values"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_guid_nulls")
-        cursor.execute("""
-            CREATE TABLE #pytest_guid_nulls (
-                id INT,
-                guid_col UNIQUEIDENTIFIER
-            )
-            """)
-        db_connection.commit()
-
-        # Insert NULL GUID
-        cursor.execute("INSERT INTO #pytest_guid_nulls VALUES (1, NULL)")
-        # Insert actual GUID
-        cursor.execute("INSERT INTO #pytest_guid_nulls VALUES (2, NEWID())")
-        db_connection.commit()
-
-        cursor.execute("SELECT id, guid_col FROM #pytest_guid_nulls ORDER BY id")
-        rows = cursor.fetchall()
-
-        assert len(rows) == 2, "Should have exactly 2 rows"
-        assert rows[0][1] is None, "First GUID should be NULL"
-        assert rows[1][1] is not None, "Second GUID should not be NULL"
-
-    except Exception as e:
-        pytest.fail(f"GUID with NULLs test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_guid_nulls")
-        db_connection.commit()
-
-
-def test_datetimeoffset_with_nulls(cursor, db_connection):
-    """Test DATETIMEOFFSET type with NULL values"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_dto_nulls")
-        cursor.execute("""
-            CREATE TABLE #pytest_dto_nulls (
-                id INT,
-                dto_col DATETIMEOFFSET
-            )
-            """)
-        db_connection.commit()
-
-        # Insert NULL DATETIMEOFFSET
-        cursor.execute("INSERT INTO #pytest_dto_nulls VALUES (1, NULL)")
-        # Insert actual DATETIMEOFFSET
-        cursor.execute("INSERT INTO #pytest_dto_nulls VALUES (2, SYSDATETIMEOFFSET())")
-        db_connection.commit()
-
-        cursor.execute("SELECT id, dto_col FROM #pytest_dto_nulls ORDER BY id")
-        rows = cursor.fetchall()
-
-        assert len(rows) == 2, "Should have exactly 2 rows"
-        assert rows[0][1] is None, "First DATETIMEOFFSET should be NULL"
-        assert rows[1][1] is not None, "Second DATETIMEOFFSET should not be NULL"
-
-    except Exception as e:
-        pytest.fail(f"DATETIMEOFFSET with NULLs test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_dto_nulls")
-        db_connection.commit()
-
-
-def test_decimal_conversion_edge_cases(cursor, db_connection):
-    """Test DECIMAL/NUMERIC type conversion including edge cases"""
-    try:
-        drop_table_if_exists(cursor, "#pytest_decimal_edge")
-        cursor.execute("""
-            CREATE TABLE #pytest_decimal_edge (
-                id INT,
-                dec_col DECIMAL(18, 4)
-            )
-            """)
-        db_connection.commit()
-
-        # Insert various decimal values including edge cases
-        test_values = [
-            (1, "123.4567"),
-            (2, "0.0001"),
-            (3, "-999999999999.9999"),
-            (4, "999999999999.9999"),
-            (5, "0.0000"),
-        ]
-
-        for id_val, dec_val in test_values:
-            cursor.execute(
-                "INSERT INTO #pytest_decimal_edge VALUES (?, ?)", (id_val, decimal.Decimal(dec_val))
-            )
-
-        # Also insert NULL
-        cursor.execute("INSERT INTO #pytest_decimal_edge VALUES (6, NULL)")
-        db_connection.commit()
-
-        cursor.execute("SELECT id, dec_col FROM #pytest_decimal_edge ORDER BY id")
-        rows = cursor.fetchall()
-
-        assert len(rows) == 6, "Should have exactly 6 rows"
-
-        # Verify the values
-        for i, (id_val, expected_str) in enumerate(test_values):
-            assert rows[i][0] == id_val, f"Row {i} ID should be {id_val}"
-            assert rows[i][1] == decimal.Decimal(
-                expected_str
-            ), f"Row {i} decimal should match {expected_str}"
-
-        # Verify NULL
-        assert rows[5][0] == 6, "Last row ID should be 6"
-        assert rows[5][1] is None, "Last decimal should be NULL"
-
-    except Exception as e:
-        pytest.fail(f"Decimal conversion edge cases test failed: {e}")
-    finally:
-        drop_table_if_exists(cursor, "#pytest_decimal_edge")
-        db_connection.commit()
-
-
-def test_fixed_length_char_type(cursor, db_connection):
-    """Test SQL_CHAR (fixed-length CHAR) column processor path (Lines 3464-3467)"""
-    try:
-        cursor.execute("CREATE TABLE #pytest_char_test (id INT, char_col CHAR(10))")
-        cursor.execute("INSERT INTO #pytest_char_test VALUES (1, 'hello')")
-        cursor.execute("INSERT INTO #pytest_char_test VALUES (2, 'world')")
-
-        cursor.execute("SELECT char_col FROM #pytest_char_test ORDER BY id")
-        rows = cursor.fetchall()
-
-        # CHAR pads with spaces to fixed length
-        assert len(rows) == 2, "Should fetch 2 rows"
-        assert rows[0][0].rstrip() == "hello", "First CHAR value should be 'hello'"
-        assert rows[1][0].rstrip() == "world", "Second CHAR value should be 'world'"
-
-        cursor.execute("DROP TABLE #pytest_char_test")
-    except Exception as e:
-        pytest.fail(f"Fixed-length CHAR test failed: {e}")
-
-
-def test_fixed_length_nchar_type(cursor, db_connection):
-    """Test SQL_WCHAR (fixed-length NCHAR) column processor path (Lines 3469-3472)"""
-    try:
-        cursor.execute("CREATE TABLE #pytest_nchar_test (id INT, nchar_col NCHAR(10))")
-        cursor.execute("INSERT INTO #pytest_nchar_test VALUES (1, N'hello')")
-        cursor.execute("INSERT INTO #pytest_nchar_test VALUES (2, N'世界')")  # Unicode test
-
-        cursor.execute("SELECT nchar_col FROM #pytest_nchar_test ORDER BY id")
-        rows = cursor.fetchall()
-
-        # NCHAR pads with spaces to fixed length
-        assert len(rows) == 2, "Should fetch 2 rows"
-        assert rows[0][0].rstrip() == "hello", "First NCHAR value should be 'hello'"
-        assert rows[1][0].rstrip() == "世界", "Second NCHAR value should be '世界'"
-
-        cursor.execute("DROP TABLE #pytest_nchar_test")
-    except Exception as e:
-        pytest.fail(f"Fixed-length NCHAR test failed: {e}")
-
-
-def test_fixed_length_binary_type(cursor, db_connection):
-    """Test SQL_BINARY (fixed-length BINARY) column processor path (Lines 3474-3477)"""
-    try:
-        cursor.execute("CREATE TABLE #pytest_binary_test (id INT, binary_col BINARY(8))")
-        cursor.execute("INSERT INTO #pytest_binary_test VALUES (1, 0x0102030405)")
-        cursor.execute("INSERT INTO #pytest_binary_test VALUES (2, 0xAABBCCDD)")
-
-        cursor.execute("SELECT binary_col FROM #pytest_binary_test ORDER BY id")
-        rows = cursor.fetchall()
-
-        # BINARY pads with zeros to fixed length (8 bytes)
-        assert len(rows) == 2, "Should fetch 2 rows"
-        assert len(rows[0][0]) == 8, "BINARY(8) should be 8 bytes"
-        assert len(rows[1][0]) == 8, "BINARY(8) should be 8 bytes"
-        # First 5 bytes should match, rest padded with zeros
-        assert (
-            rows[0][0][:5] == b"\x01\x02\x03\x04\x05"
-        ), "First BINARY value should start with inserted bytes"
-        assert rows[0][0][5:] == b"\x00\x00\x00", "BINARY should be zero-padded"
-
-        cursor.execute("DROP TABLE #pytest_binary_test")
-    except Exception as e:
-        pytest.fail(f"Fixed-length BINARY test failed: {e}")
-    # The hasattr check should complete without error
-    # This covers the conditional log method availability checks
 
     except Exception as e:
         pytest.fail(f"Cursor log method availability test failed: {e}")
@@ -17199,6 +17503,20 @@ def _make_bare_cursor():
     return cur
 
 
+def _initialize_mock_query_operation(cur, monkeypatch):
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python._query_operation import QueryConnectionState, QuerySlot
+
+    cur.json_output = "text"
+    cur._connection.closed = False
+    cur._connection._query_state = QueryConnectionState()
+    cur._query_slot = QuerySlot()
+    operation = MagicMock()
+    operation.return_value.finish.return_value = False
+    monkeypatch.setattr(ddbc_bindings, "_StatementOperation", operation)
+
+
 def test_compute_column_type_large_decimal():
     """_compute_column_type picks the highest-precision Decimal as sample."""
     cur = _make_bare_cursor()
@@ -17232,6 +17550,415 @@ def test_map_sql_type_decimal_in_money_returns_varchar():
     sql_type, c_type, _, _, _ = cur._map_sql_type(val, dummy_row, 0)
     assert sql_type == _C.SQL_VARCHAR.value
     assert c_type == _C.SQL_C_CHAR.value
+
+
+def test_gh745_executemany_money_range_binds_as_numeric(monkeypatch):
+    """executemany auto-detect binds money-range Decimals as SQL_NUMERIC (GH-745)."""
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    cur = Cursor.__new__(Cursor)
+    cur._inputsizes = None
+    cur._timeout = 0
+    cur.closed = False
+    cur.hstmt = MagicMock()
+    cur.messages = []
+    cur.is_stmt_prepared = [False]
+    cur._connection = MagicMock()
+    cur._connection._encoding = "utf-8"
+    cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
+    captured = {}
+
+    def fake_sql_execute_many(hstmt, op, col_params, param_types, row_count, enc):
+        captured["parameters_type"] = param_types
+        captured["columnwise_params"] = col_params
+        return 0
+
+    monkeypatch.setattr(cur, "_check_closed", lambda: None)
+    monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", fake_sql_execute_many)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: 2)
+    data = [
+        (decimal.Decimal("12.34"),),
+        (decimal.Decimal("12345.6789"),),
+        (decimal.Decimal("-0.1"),),
+    ]
+    cur.executemany("UPDATE t SET x = 1 WHERE v = ?", data)
+    pt = captured["parameters_type"]
+    assert len(pt) == 1
+    assert pt[0].paramSQLType == _C.SQL_NUMERIC.value
+    assert pt[0].paramCType == _C.SQL_C_CHAR.value
+    # columnSize is NUMERIC precision (not formatted-string length).
+    assert pt[0].columnSize == 9
+    assert pt[0].columnSize <= 38
+    assert pt[0].decimalDigits >= 4
+    longest = max(len(v) for v in captured["columnwise_params"][0])
+    assert pt[0].arrayBufferSize >= longest
+    for val in captured["columnwise_params"][0]:
+        assert isinstance(val, str)
+
+
+def test_gh745_executemany_near_max_precision_stays_within_38(monkeypatch):
+    """NUMERIC columnSize stays <= 38; CHAR bufferWidth fits Decimal("1E-38")."""
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    cur = Cursor.__new__(Cursor)
+    cur._inputsizes = None
+    cur._timeout = 0
+    cur.closed = False
+    cur.hstmt = MagicMock()
+    cur.messages = []
+    cur.is_stmt_prepared = [False]
+    cur._connection = MagicMock()
+    cur._connection._encoding = "utf-8"
+    cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
+    captured = {}
+
+    def fake_sql_execute_many(hstmt, op, col_params, param_types, row_count, enc):
+        captured["parameters_type"] = param_types
+        captured["columnwise_params"] = col_params
+        return 0
+
+    monkeypatch.setattr(cur, "_check_closed", lambda: None)
+    monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", fake_sql_execute_many)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: 1)
+    # Decimal('1E-38') needs precision=38, scale=38. Formatted string length is > 38,
+    # so columnSize must stay at precision while arrayBufferSize covers the encoding.
+    tiny = decimal.Decimal("1E-38")
+    encoded = format(tiny, "f")
+    data = [(tiny,)]
+    cur.executemany("UPDATE t SET x = 1 WHERE v = ?", data)
+    pt = captured["parameters_type"][0]
+    assert pt.paramSQLType == _C.SQL_NUMERIC.value
+    assert pt.columnSize == 38
+    assert pt.decimalDigits == 38
+    assert len(encoded) == 40
+    assert pt.arrayBufferSize >= len(encoded)
+    assert captured["columnwise_params"][0][0] == encoded
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [(decimal.Decimal("0"),), (decimal.Decimal("1E-38"),)],
+        [(decimal.Decimal("1E-38"),), (decimal.Decimal("0"),)],
+        [(decimal.Decimal("0"),), (None,), (decimal.Decimal("1E-38"),)],
+    ],
+    ids=["zero-then-tiny", "tiny-then-zero", "zero-null-tiny"],
+)
+def test_gh745_executemany_zero_and_tiny_stays_within_38(monkeypatch, data):
+    """Zero plus Decimal("1E-38") must stay NUMERIC(38,38) (jahnvi480)."""
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    cur = Cursor.__new__(Cursor)
+    cur._inputsizes = None
+    cur._timeout = 0
+    cur.closed = False
+    cur.hstmt = MagicMock()
+    cur.messages = []
+    cur.is_stmt_prepared = [False]
+    cur._connection = MagicMock()
+    cur._connection._encoding = "utf-8"
+    cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
+    captured = {}
+
+    def fake_sql_execute_many(hstmt, op, col_params, param_types, row_count, enc):
+        captured["parameters_type"] = param_types
+        return 0
+
+    monkeypatch.setattr(cur, "_check_closed", lambda: None)
+    monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", fake_sql_execute_many)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: len(data))
+    cur.executemany("UPDATE t SET x = 1 WHERE v = ?", data)
+    pt = captured["parameters_type"][0]
+    assert pt.paramSQLType == _C.SQL_NUMERIC.value
+    assert pt.columnSize == 38
+    assert pt.decimalDigits == 38
+
+
+def test_gh745_executemany_buffer_fits_mixed_sign_short_precision(monkeypatch):
+    """Mixed-sign Decimals must fit CHAR buffer even when precision is small.
+
+    e.g. [-12.34, 56.78] -> NUMERIC(4,2) but "-12.34" is 6 characters.
+    """
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    cur = Cursor.__new__(Cursor)
+    cur._inputsizes = None
+    cur._timeout = 0
+    cur.closed = False
+    cur.hstmt = MagicMock()
+    cur.messages = []
+    cur.is_stmt_prepared = [False]
+    cur._connection = MagicMock()
+    cur._connection._encoding = "utf-8"
+    cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
+    captured = {}
+
+    def fake_sql_execute_many(hstmt, op, col_params, param_types, row_count, enc):
+        captured["parameters_type"] = param_types
+        captured["columnwise_params"] = col_params
+        return 0
+
+    monkeypatch.setattr(cur, "_check_closed", lambda: None)
+    monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", fake_sql_execute_many)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: 2)
+    data = [(decimal.Decimal("-12.34"),), (decimal.Decimal("56.78"),)]
+    cur.executemany("UPDATE t SET x = 1 WHERE v = ?", data)
+    pt = captured["parameters_type"][0]
+    encoded = [format(decimal.Decimal("-12.34"), "f"), format(decimal.Decimal("56.78"), "f")]
+    assert pt.paramSQLType == _C.SQL_NUMERIC.value
+    assert pt.columnSize == 4
+    assert pt.decimalDigits == 2
+    assert pt.arrayBufferSize >= max(len(s) for s in encoded)
+    assert pt.arrayBufferSize > pt.columnSize
+    assert captured["columnwise_params"][0] == encoded
+
+
+def test_setinputsizes_sql_decimal_memoryerror_no_leak_unit(monkeypatch):
+    """Huge scientific string must raise sanitized ValueError, not MemoryError."""
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    cur = Cursor.__new__(Cursor)
+    cur._timeout = 0
+    cur.closed = False
+    cur.hstmt = MagicMock()
+    cur.messages = []
+    cur.is_stmt_prepared = [False]
+    cur._connection = MagicMock()
+    cur._connection._encoding = "utf-8"
+    cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
+
+    monkeypatch.setattr(cur, "_check_closed", lambda: None)
+    monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", lambda *a, **k: 0)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: 0)
+
+    sensitive_value = "1e999999999999999999"
+    cur.setinputsizes([(mssql_python.SQL_DECIMAL, 18, 2)])
+    with pytest.raises(ValueError) as exc_info:
+        cur.executemany("INSERT INTO t VALUES (?)", [(sensitive_value,)])
+
+    message = str(exc_info.value)
+    assert "Failed to convert parameter" in message
+    assert "row 0" in message
+    assert "column 0" in message
+    assert exc_info.value.__cause__ is None
+    assert sensitive_value not in message
+    formatted = "".join(
+        traceback.format_exception(
+            type(exc_info.value), exc_info.value, exc_info.value.__traceback__
+        )
+    )
+    assert sensitive_value not in formatted
+
+
+def test_setinputsizes_sql_decimal_runtimeerror_no_leak_unit(monkeypatch):
+    """str() raising RuntimeError must become sanitized ValueError (no marker leak)."""
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    cur = Cursor.__new__(Cursor)
+    cur._timeout = 0
+    cur.closed = False
+    cur.hstmt = MagicMock()
+    cur.messages = []
+    cur.is_stmt_prepared = [False]
+    cur._connection = MagicMock()
+    cur._connection._encoding = "utf-8"
+    cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
+
+    monkeypatch.setattr(cur, "_check_closed", lambda: None)
+    monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", lambda *a, **k: 0)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: 0)
+
+    marker = "synthetic-private-parameter"
+
+    class ExplodingStr:
+        def __str__(self):
+            raise RuntimeError(marker)
+
+    cur.setinputsizes([(mssql_python.SQL_DECIMAL, 18, 2)])
+    with pytest.raises(ValueError) as exc_info:
+        cur.executemany("INSERT INTO t VALUES (?)", [(ExplodingStr(),)])
+
+    assert marker not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert "row 0" in str(exc_info.value)
+    assert "column 0" in str(exc_info.value)
+    formatted = "".join(
+        traceback.format_exception(
+            type(exc_info.value), exc_info.value, exc_info.value.__traceback__
+        )
+    )
+    assert marker not in formatted
+
+
+def test_setinputsizes_sql_numeric_keeps_declared_precision_scale(monkeypatch):
+    """Explicit setinputsizes NUMERIC(10,2) must not widen after conversion (sumitmsft).
+
+    arrayBufferSize may still grow to fit the encoded text, but columnSize/decimalDigits
+    stay at the declared (10, 2) even when Decimal("1.234") needs scale 3.
+    """
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    cur = Cursor.__new__(Cursor)
+    cur._timeout = 0
+    cur.closed = False
+    cur.hstmt = MagicMock()
+    cur.messages = []
+    cur.is_stmt_prepared = [False]
+    cur._connection = MagicMock()
+    cur._connection._encoding = "utf-8"
+    cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
+    captured = {}
+
+    def fake_sql_execute_many(hstmt, op, col_params, param_types, row_count, enc):
+        captured["parameters_type"] = param_types
+        captured["columnwise_params"] = col_params
+        return 0
+
+    monkeypatch.setattr(cur, "_check_closed", lambda: None)
+    monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", fake_sql_execute_many)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: 1)
+
+    cur.setinputsizes([(mssql_python.SQL_NUMERIC, 10, 2)])
+    cur.executemany("SELECT ?", [(decimal.Decimal("1.234"),)])
+    pt = captured["parameters_type"][0]
+    encoded = format(decimal.Decimal("1.234"), "f")
+    assert pt.paramSQLType == _C.SQL_NUMERIC.value
+    assert pt.columnSize == 10
+    assert pt.decimalDigits == 2
+    assert pt.arrayBufferSize >= len(encoded)
+    assert captured["columnwise_params"][0][0] == encoded
+
+
+def test_setinputsizes_sql_decimal_buffer_from_protected_conversion(monkeypatch):
+    """setinputsizes DECIMAL arrayBufferSize comes from protected conversion text.
+
+    Provisional sizing must not convert non-Decimals (that leaked MemoryError /
+    RuntimeError). After the protected loop, arrayBufferSize must still fit
+    Decimal("1E-38") and string inputs like "1E-38".
+    """
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    def _run(data):
+        cur = Cursor.__new__(Cursor)
+        cur._timeout = 0
+        cur.closed = False
+        cur.hstmt = MagicMock()
+        cur.messages = []
+        cur.is_stmt_prepared = [False]
+        cur._connection = MagicMock()
+        cur._connection._encoding = "utf-8"
+        cur._connection._conn = MagicMock()
+        _initialize_mock_query_operation(cur, monkeypatch)
+        captured = {}
+
+        def fake_sql_execute_many(hstmt, op, col_params, param_types, row_count, enc):
+            captured["parameters_type"] = param_types
+            captured["columnwise_params"] = col_params
+            return 0
+
+        monkeypatch.setattr(cur, "_check_closed", lambda: None)
+        monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+        monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", fake_sql_execute_many)
+        monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+        monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: len(data))
+        cur.setinputsizes([(mssql_python.SQL_DECIMAL, 38, 38)])
+        cur.executemany("INSERT INTO t VALUES (?)", data)
+        return captured
+
+    tiny = decimal.Decimal("1E-38")
+    encoded = format(tiny, "f")
+    assert len(encoded) == 40
+
+    for payload in ([(tiny,)], [("1E-38",)]):
+        captured = _run(payload)
+        pt = captured["parameters_type"][0]
+        assert pt.paramSQLType == _C.SQL_DECIMAL.value
+        assert pt.columnSize == 38
+        assert pt.decimalDigits == 38
+        assert pt.arrayBufferSize >= len(encoded)
+        assert captured["columnwise_params"][0][0] == encoded
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [(decimal.Decimal("1.0"),), (decimal.Decimal("NaN"),)],
+        [(decimal.Decimal("NaN"),), (decimal.Decimal("1.0"),)],
+        [(decimal.Decimal("Infinity"),), (decimal.Decimal("1.0"),)],
+        [(decimal.Decimal("1.0"),), (decimal.Decimal("-Infinity"),)],
+    ],
+    ids=["finite-then-nan", "nan-then-finite", "inf-then-finite", "finite-then-neginf"],
+)
+def test_gh745_executemany_rejects_non_finite_both_orders(monkeypatch, data):
+    """executemany must raise ValueError for NaN/Inf, not TypeError (sumitmsft)."""
+    from unittest.mock import MagicMock
+    from mssql_python import ddbc_bindings
+    from mssql_python.cursor import Cursor
+
+    cur = Cursor.__new__(Cursor)
+    cur._inputsizes = None
+    cur._timeout = 0
+    cur.closed = False
+    cur.hstmt = MagicMock()
+    cur.messages = []
+    cur.is_stmt_prepared = [False]
+    cur._connection = MagicMock()
+    cur._connection._encoding = "utf-8"
+    cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
+
+    monkeypatch.setattr(cur, "_check_closed", lambda: None)
+    monkeypatch.setattr(cur, "_reset_cursor", lambda: None)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", lambda *a, **k: 0)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLGetAllDiagRecords", lambda h: [])
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda h: 0)
+
+    with pytest.raises(ValueError, match="non-finite"):
+        cur.executemany("INSERT INTO t VALUES (?)", data)
+
+
+def test_gh745_compute_column_type_rejects_non_finite():
+    """_compute_column_type must reject NaN before exponent comparisons."""
+    cur = _make_bare_cursor()
+    with pytest.raises(ValueError, match="non-finite"):
+        cur._compute_column_type([decimal.Decimal("1.0"), decimal.Decimal("NaN")])
 
 
 def test_executemany_numeric_override_needed():
@@ -17272,6 +17999,7 @@ def test_executemany_decimal_numeric_override_coverage(monkeypatch):
     from mssql_python.cursor import Cursor
 
     cur = Cursor.__new__(Cursor)
+    cur.json_output = "text"
     cur._inputsizes = None
     cur._timeout = 0
     cur.closed = False
@@ -17281,6 +18009,7 @@ def test_executemany_decimal_numeric_override_coverage(monkeypatch):
     cur._connection = MagicMock()
     cur._connection._encoding = "utf-8"
     cur._connection._conn = MagicMock()
+    _initialize_mock_query_operation(cur, monkeypatch)
     captured = {}
 
     def fake_sql_execute_many(hstmt, op, col_params, param_types, row_count, enc):

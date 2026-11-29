@@ -4,6 +4,7 @@
 #pragma once
 #include "../ddbc_bindings.h"
 #include <memory>
+#include <optional>
 #include <string>
 #include <mutex>
 #include <unordered_map>
@@ -32,13 +33,19 @@ class Connection {
   public:
     Connection(const std::u16string& connStr, bool fromPool);
 
-    ~Connection();
+    ~Connection() noexcept;
 
     // Establish the connection using the stored connection string.
     void connect(const py::dict& attrs_before = py::dict());
 
     // Disconnect and free the connection handle.
-    void disconnect();
+    void disconnect(bool rollbackBeforeDisconnect = false);
+
+    // Roll back and disconnect without Python callbacks or escaping exceptions.
+    void disconnectNoThrow() noexcept;
+
+    // Relinquish native handles without ODBC calls during interpreter finalization.
+    void abandonDuringFinalization() noexcept;
 
     // Commit the current transaction.
     void commit();
@@ -47,12 +54,13 @@ class Connection {
     void rollback();
 
     // Enable or disable autocommit mode.
-    void setAutocommit(bool value);
+    void setAutocommit(bool value, bool force = false);
 
     //  Check whether autocommit is enabled.
     bool getAutocommit() const;
     bool isAlive() const;
-    bool reset();
+    bool reset(unsigned int timeoutSeconds, bool autocommit = true);
+    void prepareForPool();
     void updateLastUsed();
     std::chrono::steady_clock::time_point lastUsed() const;
     void setMock(bool mock) { _isMock = mock; }
@@ -98,7 +106,7 @@ class Connection {
     // Get information about the driver and data source
     py::object getInfo(SQLUSMALLINT infoType) const;
 
-    SQLRETURN setAttribute(SQLINTEGER attribute, py::object value);
+    SQLRETURN setAttribute(SQLINTEGER attribute, py::object value, bool& odbcCalled);
 
     // Add getter for DBC handle for error reporting
     const SqlHandlePtr& getDbcHandle() const { return _dbcHandle; }
@@ -107,6 +115,8 @@ class Connection {
     void allocateDbcHandle();
     void checkError(SQLRETURN ret) const;
     void applyAttrsBefore(const py::dict& attrs_before);
+    void clearResultMetadata(bool discardPendingRows = false,
+                             std::optional<int64_t> requestedAutocommit = std::nullopt);
 
     std::u16string _connStr;
     bool _fromPool = false;
@@ -114,6 +124,14 @@ class Connection {
     bool _isMock = false;
     uint64_t _originPoolId = 0;
     uint64_t _originGeneration = 0;
+    // Only successful rollback + AUTOCOMMIT_ON establishes this proof. A new
+    // login or deferred SQL_ATTR_RESET_CONNECTION alone does not establish it.
+    mutable bool _poolClean = false;
+    // True only after check-in has triggered the driver reset. Checkout still
+    // restores isolation, but can skip scheduling a duplicate session reset.
+    mutable bool _poolSessionReset = false;
+    // Escaped raw handles and arbitrary/deferred attributes cannot be tracked.
+    mutable bool _poolProofDisabled = false;
     SqlHandlePtr _dbcHandle;
     std::chrono::steady_clock::time_point _lastUsed;
     // POSIX-epoch expiry (seconds) of the access token this connection last
@@ -143,7 +161,12 @@ class Connection {
     // Prevents data races between allocStatementHandle() and disconnect(),
     // or concurrent GC finalizers running from different threads
     mutable std::mutex _childHandlesMutex;
+    // Child wrappers retain this gate even after the Connection is destroyed.
+    const std::shared_ptr<ConnectionCleanupState> _cleanupState =
+        std::make_shared<ConnectionCleanupState>();
 };
+
+class ConnectionPool;
 
 class ConnectionHandle {
   public:
@@ -153,12 +176,14 @@ class ConnectionHandle {
                      const py::object& tokenFactory = py::object());
     ~ConnectionHandle();
 
-    void close();
+    void close(bool rollbackBeforeDisconnect = false);
+    void discard();
     void commit();
     void rollback();
     void setAutocommit(bool enabled);
     bool getAutocommit() const;
     SqlHandlePtr allocStatementHandle();
+    SQLULEN getConnectionTimeout() const;
     void setAttr(int attribute, py::object value);
 
     // Get information about the driver and data source
@@ -176,4 +201,7 @@ class ConnectionHandle {
     // Entra access-token auth so distinct identities never share a pool.
     // Empty is never stored; the ctor falls back to _connStr.
     std::u16string _poolKey;
+    // Identifies the exact pool generation that issued _conn. A weak reference
+    // prevents a checked-out connection from keeping a disabled pool alive.
+    std::weak_ptr<ConnectionPool> _originPool;
 };
