@@ -1924,7 +1924,27 @@ def test_pool_prune_stale_disconnect_keeps_in_flight_until_disconnected(conn_str
     )
 
 
-def test_pool_manager_serializes_same_key_replacement_while_old_pool_closing(conn_str):
+def test_pool_manager_retained_disconnect_hook_survives_python_shutdown(conn_str):
+    """Manager-owned callbacks may outlive the Python interpreter."""
+    _run_in_subprocess(
+        """
+        from mssql_python import ddbc_bindings
+
+        ddbc_bindings._set_pool_manager_mock_mode(True)
+        ddbc_bindings.enable_pooling(1, 600)
+        key = "SERVER=dummy_test_746;shutdown_hook"
+        conn = ddbc_bindings.Connection(key, True, {}, key, lambda: {})
+        conn.close()
+        pool = ddbc_bindings._get_pool_for_key(key)
+        pool.set_on_disconnect_hook(lambda: None)
+        del pool
+        """,
+        conn_str,
+    )
+
+
+@pytest.mark.parametrize("force_b_win", [False, True])
+def test_pool_manager_serializes_same_key_replacement_while_old_pool_closing(conn_str, force_b_win):
     """Regression test for GH-746: serialize replacement-pool creation while old pool is closing.
 
     When ConnectionPoolManager evicts an evictable pool and begins closing it, concurrent
@@ -1994,7 +2014,21 @@ def test_pool_manager_serializes_same_key_replacement_while_old_pool_closing(con
             finally:
                 thread_b_finished.set()
 
-        t_a = threading.Thread(target=thread_a_worker)
+        if FORCE_B_WIN:
+            import logging
+            from mssql_python.logging import driver_logger, setup_logging
+
+            class LetThreadBWin(logging.Filter):
+                def filter(self, record):
+                    if (threading.current_thread().name == "replacement-a"
+                            and "Creating new connection pool" in record.getMessage()):
+                        assert thread_b_finished.wait(timeout=5.0)
+                    return True
+
+            setup_logging(output="stdout")
+            driver_logger.addFilter(LetThreadBWin())
+
+        t_a = threading.Thread(target=thread_a_worker, name="replacement-a")
         t_a.start()
 
         assert hook_entered.wait(timeout=5.0), "Disconnect hook was not reached"
@@ -2009,27 +2043,25 @@ def test_pool_manager_serializes_same_key_replacement_while_old_pool_closing(con
         t_a.join(timeout=5.0)
         t_b.join(timeout=5.0)
 
-        assert len(thread_a_result) == 1 and not isinstance(thread_a_result[0], Exception)
-        conn_a = thread_a_result[0]
+        assert not t_a.is_alive() and not t_b.is_alive()
+        assert len(thread_a_result) == 1 and len(thread_b_result) == 1
+        results = thread_a_result + thread_b_result
+        successful = [result for result in results if not isinstance(result, Exception)]
+        errors = [result for result in results if isinstance(result, Exception)]
+        assert len(successful) == 1 and len(errors) == 1, results
+        assert isinstance(errors[0], RuntimeError) and "pool size limit reached" in str(errors[0])
+        if FORCE_B_WIN:
+            assert successful[0] is thread_b_result[0]
 
-        # Thread B must have been serialized and checked out from the replacement pool.
-        # Since Thread A took the only slot on the replacement pool (max_size=1),
-        # Thread B was rejected with 'pool size limit reached'.
-        assert len(thread_b_result) == 1
-        res_b = thread_b_result[0]
-        assert isinstance(res_b, RuntimeError) and "pool size limit reached" in str(res_b), (
-            f"Expected pool size limit reached on serialized replacement pool, got: {res_b}"
-        )
-
-        # Free slot on replacement pool and verify subsequent acquire succeeds
-        expected_pool_id = conn_a.origin_pool_id
-        conn_a.close()
+        # Either thread may take the only slot. Both must select the replacement pool.
+        expected_pool_id = successful[0].origin_pool_id
+        successful[0].close()
         conn_after = ddbc_bindings.Connection(conn_str, True, {}, pool_key, lambda: {})
         assert conn_after.origin_pool_id == expected_pool_id
         conn_after.close()
 
         ddbc_bindings.close_pooling()
-        """,
+        """.replace("FORCE_B_WIN", repr(force_b_win)),
         conn_str,
     )
 

@@ -72,7 +72,6 @@ void ConnectionPool::invokeDisconnectHook() {
         if (*hook) {
             (*hook)();
         }
-        py::gil_scoped_acquire gil;
         hook.reset();
     }
 }
@@ -678,9 +677,11 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(
                 LOG("ConnectionPoolManager: closing evicted pool failed: %s", ex.what());
             }
             old_pool_to_close.reset();
+            bool accepted = false;
             {
                 std::lock_guard<std::mutex> lock(_manager_mutex);
-                if (_accepting) {
+                accepted = _accepting;
+                if (accepted) {
                     auto& pool_ref = _pools[key];
                     if (!pool_ref) {
                         pool_ref = std::make_shared<ConnectionPool>(_default_max_size, _default_idle_secs);
@@ -693,7 +694,7 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(
                 }
                 closing_guard.remove(key);
             }
-            if (!_accepting) {
+            if (!accepted) {
                 return nullptr;
             }
         }

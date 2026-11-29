@@ -6139,7 +6139,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         PyObject* ptr = nullptr;
         explicit PyObjectHolder(py::object obj) : ptr(obj.release().ptr()) {}
         ~PyObjectHolder() {
-            if (ptr) {
+            if (ptr && !is_python_finalizing()) {
                 py::gil_scoped_acquire gil;
                 Py_XDECREF(ptr);
                 ptr = nullptr;
@@ -6152,7 +6152,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         }
         PyObjectHolder& operator=(PyObjectHolder&& other) noexcept {
             if (this != &other) {
-                if (ptr) {
+                if (ptr && !is_python_finalizing()) {
                     py::gil_scoped_acquire gil;
                     Py_XDECREF(ptr);
                 }
@@ -6182,6 +6182,9 @@ PYBIND11_MODULE(ddbc_bindings, m) {
                 } else {
                     auto holder = std::make_shared<PyObjectHolder>(std::move(hook));
                     auto fn = std::make_shared<std::function<void()>>([holder]() {
+                        if (is_python_finalizing()) {
+                            return;
+                        }
                         py::gil_scoped_acquire gil;
                         if (holder && holder->ptr) {
                             py::handle h(holder->ptr);
