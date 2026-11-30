@@ -123,6 +123,18 @@ modules default to the serial runtime group. Local and release test runs are
 unchanged unless this option is explicitly requested; do not use unrestricted
 xdist scheduling for the database suite.
 
+Emulated ARM64 jobs also use `--assert=plain` to avoid pytest's assertion-AST
+rewriting during collection. Python assertions still execute normally, and
+JUnit results, retries, and combined worker coverage remain mandatory. Failure
+tracebacks retain the assertion expression and explicit message but do not
+expand its intermediate values. Do not substitute Python's `-O` option, which
+would disable the checks.
+
+On ARM64 Python 3.12 and later, coverage uses the lower-overhead `sys.monitoring`
+engine (`COVERAGE_CORE=sysmon`), with the same measured source and XML report.
+The Python 3.10/3.11 legs retain the C tracer. Worker contracts verify the active
+engine, both groups' measured lines, and failures in either group.
+
 The Unix Conda recipe installs the binding, ODBC wheel, and optional selected
 Rust wheel in one offline pip invocation. Recipe tests still exercise both native
 installation and cross-platform extraction, enforce the same 30-second timeout,

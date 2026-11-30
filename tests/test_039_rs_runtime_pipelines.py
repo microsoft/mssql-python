@@ -582,6 +582,7 @@ def test_pr_validation_keeps_every_runtime_test_in_each_matrix_leg():
         "--dist",
         "loadgroup",
         "--validation-groups",
+        "--assert=plain",
     ]
     runtime_jobs = set()
     for job in pr["jobs"]:
@@ -605,6 +606,24 @@ def test_pr_validation_keeps_every_runtime_test_in_each_matrix_leg():
         "PytestOnLinux_Alpine",
         "PytestOnLinux_Alpine_ARM64",
     }
+    arm64 = next(job for job in pr["jobs"] if job["job"] == "PytestOnLinux_ARM64")
+    assert {
+        name: leg["arm64CoverageCore"] for name, leg in arm64["strategy"]["matrix"].items()
+    } == {
+        "Ubuntu_ARM64": "ctrace",
+        "Debian_ARM64": "ctrace",
+        "Debian_Python315_ARM64": "sysmon",
+    }
+    for job in pr["jobs"]:
+        steps = [
+            step["script"]
+            for step in job["steps"]
+            if "$(arm64PytestArgs)" in step.get("script", "")
+        ]
+        if steps:
+            expected = "$(arm64CoverageCore)" if job is arm64 else "sysmon"
+            assert len(steps) == 1
+            assert f"-e COVERAGE_CORE={expected} " in steps[0]
 
 
 @pytest.mark.parametrize("failing_group", [None, "contracts", "runtime"])
@@ -613,9 +632,17 @@ def test_validation_workers_overlap_keep_each_group_serial_and_propagate_failure
 ):
     from xml.etree import ElementTree
 
+    coverage_core = "sysmon" if hasattr(sys, "monitoring") else "ctrace"
     tests = tmp_path / "tests"
     tests.mkdir()
     shutil.copy2(ROOT / "tests/conftest.py", tests / "conftest.py")
+    (tmp_path / "validation_probe.py").write_text(
+        "import coverage\n"
+        "def contracts():\n    return dict(coverage.Coverage.current().sys_info())['core']\n"
+        "def runtime():\n    return dict(coverage.Coverage.current().sys_info())['core']\n",
+        encoding="utf-8",
+    )
+    expected_core = "SysMonitor" if coverage_core == "sysmon" else "CTracer"
     for group, filename, other in (
         ("contracts", "test_036_profiler_ci.py", "runtime"),
         ("runtime", "test_new_runtime.py", "contracts"),
@@ -623,8 +650,10 @@ def test_validation_workers_overlap_keep_each_group_serial_and_propagate_failure
         (tests / filename).write_text(
             "from pathlib import Path\n"
             "import os, time\n"
+            f"from validation_probe import {group}\n"
             "ROOT = Path(__file__).parents[1]\n"
             f"def test_{group}_overlaps():\n"
+            f"    assert {group}() == '{expected_core}'\n"
             "    worker = os.environ['PYTEST_XDIST_WORKER']\n"
             f"    (ROOT / '{group}.worker').write_text(worker)\n"
             "    deadline = time.monotonic() + 10\n"
@@ -637,7 +666,11 @@ def test_validation_workers_overlap_keep_each_group_serial_and_propagate_failure
             f"    assert {group != failing_group!r}\n",
             encoding="utf-8",
         )
-    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join((str(tmp_path), str(ROOT))),
+        COVERAGE_CORE=coverage_core,
+    )
     result = subprocess.run(
         [
             sys.executable,
@@ -649,7 +682,10 @@ def test_validation_workers_overlap_keep_each_group_serial_and_propagate_failure
             "--dist",
             "loadgroup",
             "--validation-groups",
+            "--assert=plain",
             "--junitxml=results.xml",
+            "--cov=validation_probe",
+            "--cov-report=xml:coverage.xml",
         ],
         cwd=tmp_path,
         env=env,
@@ -666,6 +702,10 @@ def test_validation_workers_overlap_keep_each_group_serial_and_propagate_failure
     )
     workers = [(tmp_path / f"{group}.worker").read_text() for group in ("contracts", "runtime")]
     assert len(set(workers)) == 2
+    coverage = ElementTree.parse(tmp_path / "coverage.xml")
+    probe = coverage.find(".//class[@filename='validation_probe.py']")
+    assert probe is not None
+    assert probe.get("line-rate") == "1"
 
 
 @pytest.mark.parametrize("platform", ("windows", "macos", "linux"))

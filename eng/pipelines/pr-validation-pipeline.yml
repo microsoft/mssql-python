@@ -14,7 +14,8 @@ parameters:
 
 variables:
   pytestRetryArgs: '--reruns 3 -rfER'
-  arm64PytestArgs: '-n 2 --dist loadgroup --validation-groups'
+  # Avoid emulating pytest's assertion AST rewriting; Python assertions still execute.
+  arm64PytestArgs: '-n 2 --dist loadgroup --validation-groups --assert=plain'
   # QEMU 10.2.3, qualified against the ARM64 GCC startup crash and shutdown tests.
   arm64QemuImage: 'tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0'
 
@@ -1196,6 +1197,7 @@ jobs:
         dockerImage: 'ubuntu:22.04'
         distroName: 'Ubuntu'
         archName: 'arm64'
+        arm64CoverageCore: 'ctrace'
       Debian_ARM64:
         # Python 3.11 is preinstalled (byte-compiled natively at image-build
         # time) so we never run the apt python3 post-install byte-compilation
@@ -1204,10 +1206,12 @@ jobs:
         dockerImage: 'python:3.11-bookworm'
         distroName: 'Debian'
         archName: 'arm64'
+        arm64CoverageCore: 'ctrace'
       Debian_Python315_ARM64:
         dockerImage: 'python:3.15.0rc3-bookworm'
         distroName: 'Debian-Python315'
         archName: 'arm64'
+        arm64CoverageCore: 'sysmon'
 
   steps:
   - template: steps/cache-arm64-validation.yml
@@ -1407,6 +1411,7 @@ jobs:
       docker exec \
         -e DB_CONNECTION_STRING \
         -e DB_PASSWORD \
+        -e COVERAGE_CORE=$(arm64CoverageCore) \
         test-container-$(distroName)-$(archName) bash -c "
         source /opt/venv/bin/activate
         echo 'Build successful, running tests now on $(distroName) ARM64'
@@ -1856,6 +1861,7 @@ jobs:
       docker exec \
         -e DB_CONNECTION_STRING \
         -e DB_PASSWORD \
+        -e COVERAGE_CORE=sysmon \
         test-container-rhel9-arm64 bash -c "
         source myvenv/bin/activate
         echo 'Build successful, running tests now on RHEL 9 ARM64'
@@ -2351,6 +2357,7 @@ jobs:
       docker exec \
         -e DB_CONNECTION_STRING \
         -e DB_PASSWORD \
+        -e COVERAGE_CORE=sysmon \
         test-container-alpine-arm64 bash -c "
         echo 'Build successful, running tests now on Alpine ARM64'
         echo 'Architecture:' \$(uname -m)
