@@ -2012,6 +2012,7 @@ jobs:
   - script: |
       # Install Python dependencies in the Alpine x86_64 container using virtual environment
       docker exec test-container-alpine bash -c "
+        set -euo pipefail
         # Create virtual environment
         python -m venv /workspace/venv
         

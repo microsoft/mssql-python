@@ -92,6 +92,12 @@ with Python 3.14 and later. Older interpreters and all Linux environments instal
 `zstandard` as the fallback: some Linux Python builds omit the optional stdlib
 module. Keep both decompression paths covered when changing archive tests.
 
+The XML test-report dependency pins `lxml` to a release with Windows and musllinux
+wheels for Python 3.14/3.15. Coverage stays below 7.18 because that release's LCOV
+function locations fail rendering with `genhtml` 2.4. Verify wheel availability
+and unified HTML/XML report generation before lifting these bounds; do not
+suppress coverage-rendering errors.
+
 Timing assertions for queries must include consuming the result, since executing
 a statement can return before the result is ready. Logging tests that need a
 connection failure use a local unresponsive socket with a short login timeout
