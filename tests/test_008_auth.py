@@ -44,7 +44,7 @@ import secrets
 SAMPLE_TOKEN = secrets.token_hex(44)
 
 
-@pytest.mark.parametrize("route", ["public", "native", "native_factory"])
+@pytest.mark.parametrize("route", ["public", "native", "native_factory", "native_legacy_factory"])
 @pytest.mark.parametrize(
     "token, malformed",
     [
@@ -78,6 +78,14 @@ def test_empty_access_token_rejected_before_pool_checkout(conn_str, route, token
 
 
 @pytest.mark.parametrize("route", ["native", "pooled_native"])
+def test_access_token_validation_converts_attribute_keys(conn_str, route):
+    """Attribute IDs use native integer conversion, not dictionary equality."""
+    _run_access_token_probe(conn_str, route, b"", True, nonstandard_key=True)
+
+
+@pytest.mark.parametrize(
+    "route", ["native", "pooled_native", "native_factory", "native_legacy_factory"]
+)
 @pytest.mark.parametrize("token", ["not-binary", 1256, None], ids=["str", "int", "none"])
 def test_native_non_binary_access_token_rejected_before_checkout(conn_str, route, token):
     """Bypass Python's type guard and exercise native rejection before acquisition."""
@@ -90,12 +98,118 @@ def test_native_non_binary_access_token_rejected_before_checkout(conn_str, route
     )
 
 
+@pytest.mark.parametrize("token_type", ["str", "bytes", "bytearray"])
+@pytest.mark.parametrize("return_format", ["tuple", "dict"])
+def test_near_expiry_factory_token_validation(conn_str, token_type, return_format):
+    """Validate refreshes before same-token reuse, with a binary reuse control."""
+    from mssql_python import ddbc_bindings
+
+    addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
+    if "SQLSetConnectAttr_ptr" not in addresses:
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested token attribute interposition is unavailable")
+        pytest.skip("Requires a test-interposition build")
+    if not conn_str:
+        pytest.skip("DB_CONNECTION_STRING is required for native token probes")
+    body = textwrap.dedent(f"""
+        import ctypes as ct
+        import logging
+        import os
+        import time
+        import mssql_python as ms
+        from mssql_python import ddbc_bindings as ddbc
+        from mssql_python.auth import AADAuth
+        from mssql_python.logging import logger
+
+        logging.disable(logging.CRITICAL)
+        logger.disabled = True
+        ms.pooling(max_size=1, idle_timeout=30)
+        connection_string = os.environ["DB_CONNECTION_STRING"]
+        # Initialize driver pointers using the endpoint's normal authentication.
+        with ms.connect(connection_string, timeout=5):
+            pass
+        pointer = ct.c_void_p.from_address(
+            ddbc.module._arrow_test_pointer_addresses["SQLSetConnectAttr_ptr"]
+        )
+        original_address = pointer.value
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        set_attr_type = callback(ct.c_short, ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int)
+        original_set_attr = set_attr_type(original_address)
+        token = AADAuth.get_token_struct("opaque")
+        token_handles = []
+        calls = 0
+        refreshing = False
+
+        @set_attr_type
+        def set_attr(handle, attribute, value, length):
+            if attribute == 1256:
+                # Retain native token bookkeeping but authenticate normally:
+                # the test checks pool validation, not Entra credential validity.
+                token_handles.append(handle)
+                return 0
+            return original_set_attr(handle, attribute, value, length)
+
+        def factory():
+            global calls
+            calls += 1
+            attrs = {{1256: token, ms.SQL_ATTR_LOGIN_TIMEOUT: 5}}
+            expiry = int(time.time()) + 60
+            if refreshing:
+                attrs[1256] = {{
+                    "str": lambda: token.decode("utf-8"),
+                    "bytes": lambda: token,
+                    "bytearray": lambda: bytearray(token),
+                }}[{token_type!r}]()
+                expiry += 3600
+            if {return_format!r} == "dict":
+                return attrs
+            return attrs, expiry
+
+        key = connection_string + "\\x00token_validation_refresh"
+        try:
+            pointer.value = ct.cast(set_attr, ct.c_void_p).value
+            first = ddbc.Connection(connection_string, True, {{}}, key, factory)
+            first.close()
+            assert calls == 1
+            assert len(token_handles) == 1
+            refreshing = True
+            if {token_type!r} == "str":
+                try:
+                    refreshed = ddbc.Connection(connection_string, True, {{}}, key, factory)
+                except RuntimeError as exc:
+                    assert (
+                        "SQL_COPT_SS_ACCESS_TOKEN must be supplied as bytes or bytearray."
+                        in str(exc)
+                    ), str(exc)
+                else:
+                    refreshed.close()
+                    raise AssertionError("Non-binary factory token was accepted")
+                assert len(token_handles) == 1, "Invalid refresh reached ODBC"
+                refreshing = False
+                recovered = ddbc.Connection(connection_string, True, {{}}, key, factory)
+                recovered.close()
+            else:
+                refreshed = ddbc.Connection(connection_string, True, {{}}, key, factory)
+                assert calls == 2, "Near-expiry checkout must invoke the factory"
+                if {return_format!r} == "tuple":
+                    assert len(token_handles) == 1, "Same binary token was not reused"
+                else:
+                    assert len(token_handles) == 2, "Unknown expiry must force a reconnect"
+                refreshed.close()
+        finally:
+            ms.pooling(enabled=False)
+            pointer.value = original_address
+        """)
+    _run_token_subprocess(conn_str, body)
+
+
 def _run_access_token_probe(
     conn_str,
     route,
     token,
     malformed,
     expected_error="Invalid SQL_COPT_SS_ACCESS_TOKEN structure",
+    nonstandard_key=False,
 ):
     if not conn_str:
         pytest.skip("DB_CONNECTION_STRING is required for native token probes")
@@ -135,6 +249,12 @@ def _run_access_token_probe(
                     cursor.execute("SELECT 1")
                     assert cursor.fetchone()[0] == 1
         attrs = {{1256: {token!r}, ms.SQL_ATTR_LOGIN_TIMEOUT: 5}}
+        if {nonstandard_key!r}:
+            class TokenAttribute(int):
+                def __eq__(self, other):
+                    return False
+                __hash__ = int.__hash__
+            attrs = {{TokenAttribute(1256): {token!r}, ms.SQL_ATTR_LOGIN_TIMEOUT: 5}}
         route = {route!r}
         malformed = {malformed!r}
         try:
@@ -145,7 +265,11 @@ def _run_access_token_probe(
                 native_string, _ = Connection.__new__(Connection)._construct_connection_string(
                     connection_string
                 )
-                factory = (lambda: (attrs, None)) if route == "native_factory" else None
+                factory = None
+                if route == "native_factory":
+                    factory = lambda: (attrs, None)
+                elif route == "native_legacy_factory":
+                    factory = lambda: attrs
                 conn = ddbc_bindings.Connection(
                     native_string, pooled, {{}} if factory else attrs, "", factory
                 )
@@ -168,6 +292,10 @@ def _run_access_token_probe(
                     assert cursor.fetchone()[0] == 1
             ms.pooling(enabled=False)
         """)
+    _run_token_subprocess(conn_str, body)
+
+
+def _run_token_subprocess(conn_str, body):
     env = os.environ.copy()
     env["DB_CONNECTION_STRING"] = str(conn_str)
     proc = subprocess.run(

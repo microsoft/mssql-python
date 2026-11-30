@@ -15,6 +15,7 @@
 #include <vector>
 
 #define SQL_MAX_SMALL_INT 32767        // Maximum value for SQLSMALLINT
+#define ACCESS_TOKEN_LENGTH_HEADER_SIZE 4
 
 // Logging uses LOG() macro for all diagnostic output
 #include "logger_bridge.hpp"
@@ -27,7 +28,8 @@ static void validateAccessTokenStructure(const py::object& value) {
     }
     const Py_ssize_t bufferSize =
         isBytes ? PyBytes_GET_SIZE(value.ptr()) : PyByteArray_GET_SIZE(value.ptr());
-    if (bufferSize < 4 || bufferSize > std::numeric_limits<SQLINTEGER>::max()) {
+    if (bufferSize < ACCESS_TOKEN_LENGTH_HEADER_SIZE ||
+        bufferSize > std::numeric_limits<SQLINTEGER>::max()) {
         ThrowStdException(
             "Invalid SQL_COPT_SS_ACCESS_TOKEN structure: expected a 4-byte length "
             "header and a payload that fits SQLINTEGER.");
@@ -35,15 +37,33 @@ static void validateAccessTokenStructure(const py::object& value) {
     const char* data =
         isBytes ? PyBytes_AS_STRING(value.ptr()) : PyByteArray_AS_STRING(value.ptr());
     SQLUINTEGER payloadLength = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < ACCESS_TOKEN_LENGTH_HEADER_SIZE; ++i) {
         payloadLength |=
             static_cast<SQLUINTEGER>(static_cast<unsigned char>(data[i])) << (8 * i);
     }
     if (payloadLength == 0 || payloadLength % 2 != 0 ||
-        static_cast<size_t>(payloadLength) != static_cast<size_t>(bufferSize - 4)) {
+        static_cast<size_t>(payloadLength) !=
+            static_cast<size_t>(bufferSize - ACCESS_TOKEN_LENGTH_HEADER_SIZE)) {
         ThrowStdException(
             "Invalid SQL_COPT_SS_ACCESS_TOKEN structure: the length header must "
             "match a non-empty, even-length token payload.");
+    }
+}
+
+static void validateAccessTokenAttributes(const py::dict& attrs) {
+    // Match applyAttrsBefore's key conversion rather than Python dictionary equality.
+    for (const auto& item : attrs) {
+        int key;
+        try {
+            key = py::cast<int>(item.first);
+        } catch (const py::cast_error&) {
+            continue;
+        } catch (const py::error_already_set&) {
+            continue;
+        }
+        if (key == SQL_COPT_SS_ACCESS_TOKEN) {
+            validateAccessTokenStructure(py::reinterpret_borrow<py::object>(item.second));
+        }
     }
 }
 
@@ -914,24 +934,21 @@ py::dict Connection::invokeTokenFactory(const py::object& tokenFactory,
                                         long long& outExpiryEpoch) {
     outExpiryEpoch = 0;
     py::object result = tokenFactory();
+    py::dict attrs;
     // New contract: factory returns (attrs, expires_on). Remain
     // backward compatible with the legacy contract where it returned a
     // bare attrs dict.
-    if (py::isinstance<py::tuple>(result)) {
+    if (py::isinstance<py::tuple>(result) && py::len(result) >= 1) {
         py::tuple parts = result.cast<py::tuple>();
-        // Defensive: a well-formed factory always returns at least (attrs,).
-        // Guard the index so a misbehaving/empty tuple falls through to the
-        // cast below (which raises a clear tuple->dict error) instead of an
-        // out-of-range access on parts[0].
-        if (parts.size() >= 1) {
-            py::dict attrs = parts[0].cast<py::dict>();
-            if (parts.size() > 1 && !parts[1].is_none()) {
-                outExpiryEpoch = parts[1].cast<long long>();
-            }
-            return attrs;
+        attrs = parts[0].cast<py::dict>();
+        if (parts.size() > 1 && !parts[1].is_none()) {
+            outExpiryEpoch = parts[1].cast<long long>();
         }
+    } else {
+        attrs = result.cast<py::dict>();
     }
-    return result.cast<py::dict>();
+    validateAccessTokenAttributes(attrs);
+    return attrs;
 }
 
 void Connection::setTokenExpiry(long long epochSeconds) {
@@ -968,9 +985,8 @@ ConnectionHandle::ConnectionHandle(const std::u16string& connStr, bool usePool,
     : _usePool(usePool), _connStr(connStr), _poolKey(poolKey.empty() ? connStr : poolKey) {
     PERF_TIMER("ConnectionHandle::ConnectionHandle");
     // Pool hits skip setAttribute(), but explicit token buffers must still be valid.
-    const py::int_ tokenAttribute(SQL_COPT_SS_ACCESS_TOKEN);
-    if (!attrsBefore.is_none() && attrsBefore.contains(tokenAttribute)) {
-        validateAccessTokenStructure(attrsBefore[tokenAttribute]);
+    if (!attrsBefore.is_none()) {
+        validateAccessTokenAttributes(attrsBefore);
     }
     if (_usePool) {
         _conn = ConnectionPoolManager::getInstance().acquireConnection(_connStr, attrsBefore,
