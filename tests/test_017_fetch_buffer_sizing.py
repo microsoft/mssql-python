@@ -496,6 +496,19 @@ def _run_case(case):
                 assert not text_reads and not length_probes
                 ncols = len(columns) + 1
                 first = bindings[:ncols]
+                if case in ("wide", "narrow", "unicode", "compact-wide", "compact-medium"):
+                    assert first[0] == (1, -16, 4)  # SQL_C_SLONG
+                    if case == "narrow":
+                        ctype = 1  # SQL_C_CHAR
+                        capacity = 8001 if sys.platform == "win32" else 32001
+                    else:
+                        ctype = -8  # SQL_C_WCHAR
+                        declared_width = {
+                            "unicode": 4000,
+                            "compact-medium": 257,
+                        }.get(case, 8000)
+                        capacity = (declared_width + 1) * 2
+                    assert first[1:] == [(col, ctype, capacity) for col in range(2, ncols + 1)]
                 row_bytes = sum(length + ct.sizeof(sql_len) for _, _, length in first)
                 initial = max(1, min(100, 1024 * 1024 // row_bytes))
                 assert rowsets[0] == initial
@@ -518,6 +531,9 @@ def _run_case(case):
                     assert all(size == target for size in fetches[1:-1])
                     assert fetches[-1] == initial  # Exhausted second fetchall.
                     assert rowsets[1] == target
+                    first_fetch = events.index("fetch")
+                    second_bind = events.index("bind", first_fetch + 1)
+                    assert "unbind" in events[first_fetch + 1 : second_bind]
                     assert bindings[ncols : 2 * ncols] == first
             elif (
                 not case.startswith("overflow-") and case != "lob" and not case.endswith("-failure")
