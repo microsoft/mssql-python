@@ -1441,6 +1441,8 @@ jobs:
     displayName: 'Clean up $(distroName) ARM64 containers'
     condition: always()
 
+  - template: steps/finalize-arm64-validation-cache.yml
+
   - task: PublishTestResults@2
     condition: succeededOrFailed()
     inputs:
@@ -1886,6 +1888,8 @@ jobs:
       docker rm test-container-rhel9-arm64 || true
     displayName: 'Clean up RHEL 9 ARM64 containers'
     condition: always()
+
+  - template: steps/finalize-arm64-validation-cache.yml
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -2393,6 +2397,8 @@ jobs:
       docker rm test-container-alpine-arm64 || true
     displayName: 'Clean up Alpine ARM64 containers'
     condition: always()
+
+  - template: steps/finalize-arm64-validation-cache.yml
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()

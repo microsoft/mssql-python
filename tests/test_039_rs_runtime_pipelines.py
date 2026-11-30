@@ -529,6 +529,15 @@ def test_arm64_caches_are_mounted_and_used_by_dependency_and_native_builds():
         assert "-e PIP_CACHE_DIR=/validation-cache/pip" in create["script"]
         assert "set -euo pipefail" in create["script"]
         assert "chown 0:0 /validation-cache/pip" in create["script"]
+        finalize = next(
+            step
+            for step in job["steps"]
+            if step.get("template") == "steps/finalize-arm64-validation-cache.yml"
+        )
+        cleanup = next(
+            step for step in job["steps"] if "ARM64 containers" in step.get("displayName", "")
+        )
+        assert job["steps"].index(finalize) > job["steps"].index(cleanup)
         build = next(step for step in job["steps"] if "./build.sh" in step.get("script", ""))
         for option in (
             "-e CMAKE_BUILD_PARALLEL_LEVEL=2",
@@ -552,6 +561,17 @@ def test_arm64_caches_are_mounted_and_used_by_dependency_and_native_builds():
     assert "$(Build.SourceVersion)" in cache["key"]
     assert "${{ parameters.flavor }}" in cache["restoreKeys"]
     assert cache["path"] == "$(Pipeline.Workspace)/arm64-validation-cache"
+    finalize_template = yaml.safe_load(
+        (ROOT / "eng/pipelines/steps/finalize-arm64-validation-cache.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    handoff = finalize_template["steps"][0]
+    assert handoff["condition"] == "always()"
+    assert (
+        'sudo chown -R "$(id -u):$(id -g)" "$(Pipeline.Workspace)/arm64-validation-cache"'
+        in handoff["bash"]
+    )
 
 
 def test_pr_validation_keeps_every_runtime_test_in_each_matrix_leg():

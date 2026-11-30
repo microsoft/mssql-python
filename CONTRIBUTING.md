@@ -109,6 +109,8 @@ contents, source, headers, and compiler flags before reusing an object; native
 builds use at most two concurrent compile tasks and report cache hit statistics.
 The mounted pip-cache directory must be owned by the container user; otherwise
 pip disables the cache even when that user can write to it.
+After container cleanup, restore the cache tree to the host agent's ownership
+before publication: pip writes private files that the host otherwise cannot archive.
 Cold caches still require a full build. No test files, matrix legs, retries,
 or coverage are removed. Compare cold and warm pipeline runs before claiming
 a runtime improvement.

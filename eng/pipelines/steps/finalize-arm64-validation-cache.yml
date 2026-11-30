@@ -1,0 +1,6 @@
+steps:
+  - bash: |
+      set -euo pipefail
+      sudo chown -R "$(id -u):$(id -g)" "$(Pipeline.Workspace)/arm64-validation-cache"
+    displayName: 'Restore host ownership before publishing ARM64 caches'
+    condition: always()
