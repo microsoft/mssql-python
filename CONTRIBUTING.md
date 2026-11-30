@@ -97,6 +97,22 @@ a statement can return before the result is ready. Logging tests that need a
 connection failure use a local unresponsive socket with a short login timeout
 rather than waiting for DNS or the default connection timeout.
 
+Emulated ARM64 PR-validation jobs cache pip downloads/built wheels and C++
+compiler objects by distro/Python flavor. `ccache` still validates compiler
+contents, source, headers, and compiler flags before reusing an object; native
+builds use at most two concurrent compile tasks and report cache hit statistics.
+Cold caches still require a full build. No test files, matrix legs, retries,
+or coverage are removed. Compare cold and warm pipeline runs before claiming
+a runtime improvement.
+
+ARM64 test runs use `-n 2 --dist loadgroup --validation-groups`: reviewed
+source/synthetic-fixture contracts run in one worker while all database and
+native tests remain serial in the other. Every test runs, both groups must
+pass, and pytest-cov combines worker coverage into the existing report. New
+modules default to the serial runtime group. Local and release test runs are
+unchanged unless this option is explicitly requested; do not use unrestricted
+xdist scheduling for the database suite.
+
 ### Install Local Formatting Hooks
 
 From the repository root, with your Python 3.10+ development virtual environment

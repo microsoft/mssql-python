@@ -10,6 +10,7 @@ pyodbc
 pytest
 pytest-asyncio
 pytest-rerunfailures
+pytest-xdist==3.8.0
 PyYAML
 setuptools
 wheel

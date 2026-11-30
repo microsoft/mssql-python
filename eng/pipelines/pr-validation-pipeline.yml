@@ -14,6 +14,7 @@ parameters:
 
 variables:
   pytestRetryArgs: '--reruns 3 -rfER'
+  arm64PytestArgs: '-n 2 --dist loadgroup --validation-groups'
   # QEMU 10.2.3, qualified against the ARM64 GCC startup crash and shutdown tests.
   arm64QemuImage: 'tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0'
 
@@ -1209,6 +1210,10 @@ jobs:
         archName: 'arm64'
 
   steps:
+  - template: steps/cache-arm64-validation.yml
+    parameters:
+      flavor: '$(distroName)'
+
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -1225,6 +1230,8 @@ jobs:
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-$(distroName)-$(archName) \
         --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
+        -v "$(Pipeline.Workspace)/arm64-validation-cache:/validation-cache" \
+        -e PIP_CACHE_DIR=/validation-cache/pip \
         -w /workspace \
         --network bridge \
         $(dockerImage) \
@@ -1251,7 +1258,7 @@ jobs:
           export TZ=UTC
           ln -snf /usr/share/zoneinfo/\$TZ /etc/localtime && echo \$TZ > /etc/timezone
           apt-get update
-          apt-get install -y python3 python3-pip python3-venv python3-full cmake curl wget gnupg software-properties-common build-essential python3-dev pybind11-dev
+          apt-get install -y python3 python3-pip python3-venv python3-full cmake ccache curl wget gnupg software-properties-common build-essential python3-dev pybind11-dev
           # Verify architecture
           uname -m
           dpkg --print-architecture
@@ -1272,7 +1279,7 @@ jobs:
           export TZ=UTC
           ln -snf /usr/share/zoneinfo/\$TZ /etc/localtime && echo \$TZ > /etc/timezone
           apt-get update
-          apt-get install -y cmake curl wget gnupg build-essential
+          apt-get install -y cmake ccache curl wget gnupg build-essential
           # Verify architecture
           uname -m
           dpkg --print-architecture
@@ -1337,7 +1344,15 @@ jobs:
 
   - script: |
       # Build pybind bindings in the ARM64 container
-      docker exec test-container-$(distroName)-$(archName) bash -c "
+      docker exec \
+        -e CMAKE_BUILD_PARALLEL_LEVEL=2 \
+        -e CMAKE_C_COMPILER_LAUNCHER=ccache \
+        -e CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -e CCACHE_DIR=/validation-cache/ccache \
+        -e CCACHE_BASEDIR=/workspace \
+        -e CCACHE_COMPILERCHECK=content \
+        -e CCACHE_MAXSIZE=500M \
+        test-container-$(distroName)-$(archName) bash -c "
         set -euo pipefail
         if [ ! -f /opt/venv/bin/activate ]; then
           echo '/opt/venv/bin/activate is missing. Python dependency setup did not complete.'
@@ -1348,7 +1363,9 @@ jobs:
         command -v cmake >/dev/null 2>&1
         cd mssql_python/pybind
         chmod +x build.sh
+        ccache --zero-stats
         ./build.sh
+        ccache --show-stats
       "
     displayName: 'Build pybind bindings (.so) in $(distroName) ARM64 container'
 
@@ -1393,7 +1410,7 @@ jobs:
         echo 'Architecture:' \$(uname -m)
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
         python main.py
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName)-$(archName).xml --cov=. --cov-report=xml:coverage-$(distroName)-$(archName).xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) $(arm64PytestArgs) --junitxml=test-results-$(distroName)-$(archName).xml --cov=. --cov-report=xml:coverage-$(distroName)-$(archName).xml --capture=tee-sys --cache-clear
       "
     displayName: 'Run pytest with coverage in $(distroName) ARM64 container'
     env:
@@ -1643,6 +1660,10 @@ jobs:
     vmImage: 'ubuntu-latest'
 
   steps:
+  - template: steps/cache-arm64-validation.yml
+    parameters:
+      flavor: 'rhel9-python312'
+
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -1659,6 +1680,8 @@ jobs:
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9-arm64 \
         --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
+        -v "$(Pipeline.Workspace)/arm64-validation-cache:/validation-cache" \
+        -e PIP_CACHE_DIR=/validation-cache/pip \
         -w /workspace \
         --network bridge \
         redhat/ubi9:latest \
@@ -1691,7 +1714,7 @@ jobs:
         # Note: curl and wget omitted to avoid conflicts with curl-minimal
         # ODBC needs the extra iconv modules for legacy code pages such as Korean CP949.
         dnf install -y python3.12 python3.12-pip python3.12-devel python3.12-libs gnupg2 glibc-devel glibc-gconv-extra kernel-headers
-        dnf install -y gcc gcc-c++ make binutils cmake
+        dnf install -y gcc gcc-c++ make binutils cmake ccache
         # If that doesn't work, try installing from different repositories
         if ! which gcc; then
           echo 'Trying alternative gcc installation...'
@@ -1768,7 +1791,16 @@ jobs:
 
   - script: |
       # Build pybind bindings in the ARM64 container
-      docker exec test-container-rhel9-arm64 bash -c "
+      docker exec \
+        -e CMAKE_BUILD_PARALLEL_LEVEL=2 \
+        -e CMAKE_C_COMPILER_LAUNCHER=ccache \
+        -e CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -e CCACHE_DIR=/validation-cache/ccache \
+        -e CCACHE_BASEDIR=/workspace \
+        -e CCACHE_COMPILERCHECK=content \
+        -e CCACHE_MAXSIZE=500M \
+        test-container-rhel9-arm64 bash -c "
+        set -euo pipefail
         source myvenv/bin/activate
         ls /usr/include/python3.12
         # Set compiler environment variables
@@ -1777,7 +1809,9 @@ jobs:
 
         cd mssql_python/pybind
         chmod +x build.sh
+        ccache --zero-stats
         ./build.sh
+        ccache --show-stats
       "
     displayName: 'Build pybind bindings (.so) in RHEL 9 ARM64 container'
 
@@ -1820,7 +1854,7 @@ jobs:
         echo 'Build successful, running tests now on RHEL 9 ARM64'
         echo 'Architecture:' \$(uname -m)
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9-arm64.xml --cov=. --cov-report=xml:coverage-rhel9-arm64.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) $(arm64PytestArgs) --junitxml=test-results-rhel9-arm64.xml --cov=. --cov-report=xml:coverage-rhel9-arm64.xml --capture=tee-sys --cache-clear
       "
     displayName: 'Run pytest with coverage in RHEL 9 ARM64 container'
     env:
@@ -2104,6 +2138,10 @@ jobs:
     vmImage: 'ubuntu-latest'
 
   steps:
+  - template: steps/cache-arm64-validation.yml
+    parameters:
+      flavor: 'alpine322'
+
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -2122,6 +2160,8 @@ jobs:
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-alpine-arm64 \
         --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
+        -v "$(Pipeline.Workspace)/arm64-validation-cache:/validation-cache" \
+        -e PIP_CACHE_DIR=/validation-cache/pip \
         -w /workspace \
         --network bridge \
         alpine:3.22 \
@@ -2149,6 +2189,7 @@ jobs:
         apk add --no-cache \
           build-base \
           cmake \
+          ccache \
           clang \
           git \
           bash \
@@ -2242,13 +2283,24 @@ jobs:
 
   - script: |
       # Build pybind bindings in the Alpine ARM64 container
-      docker exec test-container-alpine-arm64 bash -c "
+      docker exec \
+        -e CMAKE_BUILD_PARALLEL_LEVEL=2 \
+        -e CMAKE_C_COMPILER_LAUNCHER=ccache \
+        -e CMAKE_CXX_COMPILER_LAUNCHER=ccache \
+        -e CCACHE_DIR=/validation-cache/ccache \
+        -e CCACHE_BASEDIR=/workspace \
+        -e CCACHE_COMPILERCHECK=content \
+        -e CCACHE_MAXSIZE=500M \
+        test-container-alpine-arm64 bash -c "
+        set -euo pipefail
         # Activate virtual environment
         source /workspace/venv/bin/activate
         
         cd mssql_python/pybind
         chmod +x build.sh
+        ccache --zero-stats
         ./build.sh
+        ccache --show-stats
       "
     displayName: 'Build pybind bindings (.so) in Alpine ARM64 container'
 
@@ -2306,7 +2358,7 @@ jobs:
         fi
         
         # Run pytest
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine-arm64.xml --cov=. --cov-report=xml:coverage-alpine-arm64.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) $(arm64PytestArgs) --junitxml=test-results-alpine-arm64.xml --cov=. --cov-report=xml:coverage-alpine-arm64.xml --capture=tee-sys --cache-clear
       "
     displayName: 'Run pytest with coverage in Alpine ARM64 container'
     env:

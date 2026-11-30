@@ -1,0 +1,18 @@
+parameters:
+  - name: flavor
+    type: string
+
+steps:
+  - bash: |
+      set -euo pipefail
+      mkdir -p "$(Pipeline.Workspace)/arm64-validation-cache/pip" \
+        "$(Pipeline.Workspace)/arm64-validation-cache/ccache"
+    displayName: 'Prepare ARM64 dependency and compiler caches'
+
+  - task: Cache@2
+    inputs:
+      key: '"arm64-validation-v1" | "${{ parameters.flavor }}" | requirements.txt | "$(Build.SourceVersion)"'
+      restoreKeys: |
+        "arm64-validation-v1" | "${{ parameters.flavor }}"
+      path: '$(Pipeline.Workspace)/arm64-validation-cache'
+    displayName: 'Cache ARM64 wheels and compiler objects (${{ parameters.flavor }})'

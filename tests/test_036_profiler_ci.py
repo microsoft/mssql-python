@@ -931,6 +931,8 @@ def test_row_to_dict_workload_times_only_warm_conversion(monkeypatch, report):
     context = MagicMock()
     context.collect.return_value = ({}, {})
     clock = MagicMock()
+    enabled = context.enable
+    collected = context.collect
 
     class ObservedRow:
         def __init__(self, index):
@@ -944,12 +946,10 @@ def test_row_to_dict_workload_times_only_warm_conversion(monkeypatch, report):
         @property
         def _mapping(self):
             if visits[self.index] == 0:
-                context.enable.assert_not_called()
-                clock.assert_not_called()
+                assert enabled.call_count == clock.call_count == 0
             else:
-                context.enable.assert_called_once()
-                assert clock.call_count == 1
-            context.collect.assert_not_called()
+                assert enabled.call_count == clock.call_count == 1
+            assert collected.call_count == 0
             visits[self.index] += 1
             return self.row._mapping
 

@@ -503,6 +503,149 @@ def test_validation_retries_pytest_cases_not_suites():
                 assert "--maxfail=1" in command
 
 
+def test_arm64_caches_are_mounted_and_used_by_dependency_and_native_builds():
+    pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
+    cache_jobs = {
+        job["job"]: job
+        for job in pr["jobs"]
+        if any(step.get("template") == "steps/cache-arm64-validation.yml" for step in job["steps"])
+    }
+    assert set(cache_jobs) == {
+        "PytestOnLinux_ARM64",
+        "PytestOnLinux_RHEL9_ARM64",
+        "PytestOnLinux_Alpine_ARM64",
+    }
+    flavors = set()
+    for job in cache_jobs.values():
+        cache_step = next(
+            step for step in job["steps"] if "cache-arm64-validation" in step.get("template", "")
+        )
+        flavors.add(cache_step["parameters"]["flavor"])
+        create = next(step for step in job["steps"] if "Create " in step.get("displayName", ""))
+        assert job["steps"].index(cache_step) < job["steps"].index(create)
+        assert (
+            '"$(Pipeline.Workspace)/arm64-validation-cache:/validation-cache"' in create["script"]
+        )
+        assert "-e PIP_CACHE_DIR=/validation-cache/pip" in create["script"]
+        build = next(step for step in job["steps"] if "./build.sh" in step.get("script", ""))
+        for option in (
+            "-e CMAKE_BUILD_PARALLEL_LEVEL=2",
+            "-e CMAKE_C_COMPILER_LAUNCHER=ccache",
+            "-e CMAKE_CXX_COMPILER_LAUNCHER=ccache",
+            "-e CCACHE_DIR=/validation-cache/ccache",
+            "-e CCACHE_BASEDIR=/workspace",
+            "-e CCACHE_COMPILERCHECK=content",
+        ):
+            assert option in build["script"], (job["job"], option)
+        assert build["script"].index("ccache --zero-stats") < build["script"].index("./build.sh")
+        assert build["script"].index("./build.sh") < build["script"].index("ccache --show-stats")
+        assert "set -euo pipefail" in build["script"]
+    assert len(flavors) == len(cache_jobs)
+    template = yaml.safe_load(
+        (ROOT / "eng/pipelines/steps/cache-arm64-validation.yml").read_text(encoding="utf-8")
+    )
+    cache = next(step["inputs"] for step in template["steps"] if step.get("task") == "Cache@2")
+    assert "${{ parameters.flavor }}" in cache["key"]
+    assert "requirements.txt" in cache["key"]
+    assert "$(Build.SourceVersion)" in cache["key"]
+    assert "${{ parameters.flavor }}" in cache["restoreKeys"]
+    assert cache["path"] == "$(Pipeline.Workspace)/arm64-validation-cache"
+
+
+def test_pr_validation_keeps_every_runtime_test_in_each_matrix_leg():
+    pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
+    assert shlex.split(pr["variables"]["arm64PytestArgs"]) == [
+        "-n",
+        "2",
+        "--dist",
+        "loadgroup",
+        "--validation-groups",
+    ]
+    runtime_jobs = set()
+    for job in pr["jobs"]:
+        for step in job["steps"]:
+            for line in step.get("script", "").splitlines():
+                if "python -m pytest " not in line or "test_typing.py" in line:
+                    continue
+                arguments = line.split("python -m pytest ", maxsplit=1)[1]
+                assert not re.search(r"(?:^|\s)(?:tests/|-m\s|--ignore|--deselect|-k\s)", arguments)
+                assert "$(pytestRetryArgs)" in arguments
+                assert "--cov=." in arguments and "--junitxml=" in arguments
+                assert ("$(arm64PytestArgs)" in arguments) == job["job"].endswith("_ARM64")
+                runtime_jobs.add(job["job"])
+    assert runtime_jobs == {
+        "pytestonwindows",
+        "PytestOnMacOS",
+        "PytestOnLinux",
+        "PytestOnLinux_ARM64",
+        "PytestOnLinux_RHEL9",
+        "PytestOnLinux_RHEL9_ARM64",
+        "PytestOnLinux_Alpine",
+        "PytestOnLinux_Alpine_ARM64",
+    }
+
+
+@pytest.mark.parametrize("failing_group", [None, "contracts", "runtime"])
+def test_validation_workers_overlap_keep_each_group_serial_and_propagate_failure(
+    tmp_path, failing_group
+):
+    from xml.etree import ElementTree
+
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    shutil.copy2(ROOT / "tests/conftest.py", tests / "conftest.py")
+    for group, filename, other in (
+        ("contracts", "test_036_profiler_ci.py", "runtime"),
+        ("runtime", "test_new_runtime.py", "contracts"),
+    ):
+        (tests / filename).write_text(
+            "from pathlib import Path\n"
+            "import os, time\n"
+            "ROOT = Path(__file__).parents[1]\n"
+            f"def test_{group}_overlaps():\n"
+            "    worker = os.environ['PYTEST_XDIST_WORKER']\n"
+            f"    (ROOT / '{group}.worker').write_text(worker)\n"
+            "    deadline = time.monotonic() + 10\n"
+            f"    while not (ROOT / '{other}.worker').exists():\n"
+            "        assert time.monotonic() < deadline, 'groups did not overlap'\n"
+            "        time.sleep(0.01)\n"
+            f"    assert (ROOT / '{other}.worker').read_text() != worker\n"
+            f"def test_{group}_stays_serial():\n"
+            f"    assert (ROOT / '{group}.worker').read_text() == os.environ['PYTEST_XDIST_WORKER']\n"
+            f"    assert {group != failing_group!r}\n",
+            encoding="utf-8",
+        )
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-n",
+            "2",
+            "--dist",
+            "loadgroup",
+            "--validation-groups",
+            "--junitxml=results.xml",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == (1 if failing_group else 0), result.stdout + result.stderr
+    cases = ElementTree.parse(tmp_path / "results.xml").findall(".//testcase")
+    assert len(cases) == 4
+    assert sum(case.find("failure") is not None for case in cases) == bool(failing_group)
+    assert not any(
+        case.find("error") is not None or case.find("skipped") is not None for case in cases
+    )
+    workers = [(tmp_path / f"{group}.worker").read_text() for group in ("contracts", "runtime")]
+    assert len(set(workers)) == 2
+
+
 @pytest.mark.parametrize("platform", ("windows", "macos", "linux"))
 def test_official_build_guards_run_before_runtime_installation(platform):
     source = (PIPELINES / f"stages/build-{platform}-single-stage.yml").read_text(encoding="utf-8")
@@ -750,14 +893,19 @@ class TestReleaseBuildDependencies:
                 requirement,
             )
 
-    def test_release_test_locks_include_performance_and_windows_timezone_dependencies(self):
+    def test_release_test_locks_include_performance_timezone_and_worker_dependencies(self):
         for lock_name in (
             "requirements-build-windows.txt",
             "requirements-build-macos.txt",
             "requirements-test-linux.txt",
         ):
             lock = (ROOT / "eng" / lock_name).read_text(encoding="utf-8")
-            for requirement in (r"pyperf==\S+", r"""tzdata==\S+ ; sys_platform == ['"]win32['"]"""):
+            for requirement in (
+                r"pyperf==\S+",
+                r"""tzdata==\S+ ; sys_platform == ['"]win32['"]""",
+                r"pytest-xdist==3\.8\.0",
+                r"execnet==\S+",
+            ):
                 assert re.search(rf"^{requirement} \\\n +--hash=sha256:", lock, re.M), lock_name
 
     def test_python_315_source_builds_preserve_stable_binary_only_matrix(self):

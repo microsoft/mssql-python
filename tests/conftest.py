@@ -12,9 +12,32 @@ Functions:
 import pytest
 import os
 import re
+from pathlib import Path
 from mssql_python import connect
 from mssql_python.connection_string_parser import sanitize_connection_string
 import time
+
+_SOURCE_CONTRACT_MODULES = frozenset(
+    {
+        "test_027_conda_release_metadata.py",
+        "test_028_stub_signature_parity.py",
+        "test_029_bundled_binary_audit.py",
+        "test_030_pe_machine_assert.py",
+        "test_034_conda_verify_cwd.py",
+        "test_035_conda_macho_assert.py",
+        "test_036_conda_provenance.py",
+        "test_036_profiler_ci.py",
+        "test_037_rs_wheel_download.py",
+        "test_038_conda_archive_limits.py",
+        "test_038_mssql_odbc_daily_validation.py",
+        "test_039_rs_runtime_pipelines.py",
+        "test_040_rs_runtime_selection.py",
+        "test_041_rs_nightly_selection.py",
+        "test_fork_coverage_security.py",
+        "test_pr_code_coverage_workflow.py",
+        "test_test_definitions.py",
+    }
+)
 
 
 class _MaskedConnectionString(str):
@@ -51,9 +74,38 @@ def is_azure_sql_connection(conn_str):
     return server_match is not None
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--validation-groups",
+        action="store_true",
+        help="Run source contracts and serial database/native tests in two mandatory workers",
+    )
+
+
 def pytest_configure(config):
-    # Add any necessary configuration here
-    pass
+    if config.getoption("--validation-groups") and not hasattr(config, "workerinput"):
+        if (
+            config.getoption("numprocesses", default=None) != 2
+            or config.getoption("dist", default=None) != "loadgroup"
+        ):
+            raise pytest.UsageError("--validation-groups requires -n 2 --dist loadgroup")
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_make_scheduler(config, log):
+    if not config.getoption("--validation-groups"):
+        return None
+    from xdist.scheduler.loadscope import LoadScopeScheduling
+
+    class ValidationGroupScheduling(LoadScopeScheduling):
+        def _split_scope(self, nodeid):
+            path = config.rootpath / nodeid.split("::", maxsplit=1)[0]
+            # New/unreviewed modules stay serial with every database/native test.
+            if path.parent == Path(__file__).parent and path.name in _SOURCE_CONTRACT_MODULES:
+                return "contracts"
+            return "runtime"
+
+    return ValidationGroupScheduling(config, log)
 
 
 @pytest.fixture(scope="session")

@@ -3,6 +3,7 @@ pytest
 pytest-cov
 pytest-asyncio
 pytest-rerunfailures
+pytest-xdist==3.8.0
 PyYAML
 # Some Linux builds omit compression.zstd even on Python 3.14+.
 zstandard; python_version < "3.14" or platform_system == "Linux"
