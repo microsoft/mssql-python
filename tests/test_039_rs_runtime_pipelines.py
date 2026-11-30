@@ -527,6 +527,8 @@ def test_arm64_caches_are_mounted_and_used_by_dependency_and_native_builds():
             '"$(Pipeline.Workspace)/arm64-validation-cache:/validation-cache"' in create["script"]
         )
         assert "-e PIP_CACHE_DIR=/validation-cache/pip" in create["script"]
+        assert "set -euo pipefail" in create["script"]
+        assert "chown 0:0 /validation-cache/pip" in create["script"]
         build = next(step for step in job["steps"] if "./build.sh" in step.get("script", ""))
         for option in (
             "-e CMAKE_BUILD_PARALLEL_LEVEL=2",

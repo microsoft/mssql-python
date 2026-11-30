@@ -1226,6 +1226,7 @@ jobs:
     displayName: 'Setup Docker buildx for ARM64 emulation'
 
   - script: |
+      set -euo pipefail
       # Create a Docker container for testing on ARM64
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-$(distroName)-$(archName) \
         --platform linux/arm64 \
@@ -1236,6 +1237,8 @@ jobs:
         --network bridge \
         $(dockerImage) \
         tail -f /dev/null
+      # pip requires its cache to be owned by the user running inside the container.
+      docker exec --user 0 test-container-$(distroName)-$(archName) chown 0:0 /validation-cache/pip
     displayName: 'Create $(distroName) ARM64 container'
 
   - script: |
@@ -1676,6 +1679,7 @@ jobs:
     displayName: 'Setup Docker buildx for ARM64 emulation'
 
   - script: |
+      set -euo pipefail
       # Create a Docker container for testing on ARM64
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9-arm64 \
         --platform linux/arm64 \
@@ -1686,6 +1690,7 @@ jobs:
         --network bridge \
         redhat/ubi9:latest \
         tail -f /dev/null
+      docker exec --user 0 test-container-rhel9-arm64 chown 0:0 /validation-cache/pip
     displayName: 'Create RHEL 9 ARM64 container'
 
   - script: |
@@ -2155,6 +2160,7 @@ jobs:
     displayName: 'Setup Docker buildx for ARM64 emulation'
 
   - script: |
+      set -euo pipefail
       # Create a Docker container for testing on ARM64
       # TODO(AB#40901): Temporary pin to 3.22 due to msodbcsql ARM64 package arch mismatch
       # Revert to alpine:latest once ODBC team releases fixed ARM64 package
@@ -2167,6 +2173,7 @@ jobs:
         --network bridge \
         alpine:3.22 \
         tail -f /dev/null
+      docker exec --user 0 test-container-alpine-arm64 chown 0:0 /validation-cache/pip
     displayName: 'Create Alpine ARM64 container'
 
   - script: |

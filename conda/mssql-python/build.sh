@@ -23,11 +23,11 @@ fi
 # osx-arm64 (built on Intel): the arm64 Python can't execute, so extract both wheels
 # (zips) with unzip instead -- same approach as the Windows bld.bat.
 if "$PYTHON" -c "import sys" >/dev/null 2>&1; then
-  "$PYTHON" -m pip install --no-deps --no-index --find-links "$WHEELS_DIR" "$PKG_NAME==$PKG_VERSION" -vv
-  "$PYTHON" -m pip install --no-deps --no-index --find-links "$WHEELS_DIR" "mssql-python-odbc==$odbc_ver" -vv
+  install_wheels=("$PKG_NAME==$PKG_VERSION" "mssql-python-odbc==$odbc_ver")
   if [ -n "$rs_ver" ]; then
-    "$PYTHON" -m pip install --no-deps --no-index "$WHEELS_DIR/$rs_whl" -vv
+    install_wheels+=("$WHEELS_DIR/$rs_whl")
   fi
+  "$PYTHON" -m pip install --no-deps --no-index --find-links "$WHEELS_DIR" "${install_wheels[@]}" -vv
   core_suffix="$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
 elif [[ "${target_platform:-${CONDA_SUBDIR:-}}" == osx-* ]]; then
   core_suffix=".cpython-${CONDA_PY}-darwin.so"

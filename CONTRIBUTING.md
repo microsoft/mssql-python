@@ -107,6 +107,8 @@ Emulated ARM64 PR-validation jobs cache pip downloads/built wheels and C++
 compiler objects by distro/Python flavor. `ccache` still validates compiler
 contents, source, headers, and compiler flags before reusing an object; native
 builds use at most two concurrent compile tasks and report cache hit statistics.
+The mounted pip-cache directory must be owned by the container user; otherwise
+pip disables the cache even when that user can write to it.
 Cold caches still require a full build. No test files, matrix legs, retries,
 or coverage are removed. Compare cold and warm pipeline runs before claiming
 a runtime improvement.
@@ -118,6 +120,11 @@ pass, and pytest-cov combines worker coverage into the existing report. New
 modules default to the serial runtime group. Local and release test runs are
 unchanged unless this option is explicitly requested; do not use unrestricted
 xdist scheduling for the database suite.
+
+The Unix Conda recipe installs the binding, ODBC wheel, and optional selected
+Rust wheel in one offline pip invocation. Recipe tests still exercise both native
+installation and cross-platform extraction, enforce the same 30-second timeout,
+and verify that native installation uses one pip invocation.
 
 ### Install Local Formatting Hooks
 

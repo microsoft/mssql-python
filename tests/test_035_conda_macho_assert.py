@@ -10,6 +10,7 @@ accepting the real wheel layout with separate thin arm64 and x86_64 driver direc
 import io
 import json
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -313,15 +314,24 @@ def test_unix_recipe_requires_core_on_both_install_paths(tmp_path, cross_build, 
         )
         wheel.writestr("mssql_python_odbc-18.6.2.1.dist-info/RECORD", "")
     site_packages = tmp_path / "site-packages"
+    pip_calls = tmp_path / "pip-calls"
+    python = tmp_path / "nonexecutable-python"
+    if not cross_build:
+        python = tmp_path / "native-python"
+        python.write_text(
+            "#!/bin/sh\n"
+            'if [ "${1-}" = "-m" ] && [ "${2-}" = "pip" ]; then\n'
+            f"  printf 'pip\\n' >> {shlex.quote(pip_calls.as_posix())}\n"
+            "fi\n"
+            f'exec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n',
+            newline="\n",
+        )
+        python.chmod(0o755)
     result = subprocess.run(
         [bash, (_ROOT / "conda/mssql-python/build.sh").as_posix()],
         env=dict(
             os.environ,
-            PYTHON=(
-                (tmp_path / "nonexecutable-python").as_posix()
-                if cross_build
-                else Path(sys.executable).as_posix()
-            ),
+            PYTHON=python.as_posix(),
             PKG_NAME="mssql-python",
             PKG_VERSION="1.13.0",
             CONDA_PY="312",
@@ -340,6 +350,10 @@ def test_unix_recipe_requires_core_on_both_install_paths(tmp_path, cross_build, 
         timeout=30,
     )
     output = result.stdout + result.stderr
+    if cross_build:
+        assert not pip_calls.exists()
+    else:
+        assert pip_calls.read_text().splitlines() == ["pip"], output
     if state in ("valid", "abi3"):
         assert result.returncode == 0, output
         assert (site_packages / "mssql_python_odbc/__init__.py").is_file()
