@@ -566,8 +566,10 @@ can grow once to the ordinary 8 MiB rowset budget. Every driver fetch retains
 cancellation and diagnostic handling; rebinding preserves cleanup lifetimes.
 Fixed-width and short-text result sets retain rowset batching. Wide-text result
 sets trade smaller rowsets and additional driver calls for lower temporary
-buffer use, not demonstrated throughput improvement. More batches also repeat
-conversion-metadata setup and, until dense growth, indicator scans.
+buffer use, not demonstrated throughput improvement. Conversion metadata and
+processor dispatch are prepared once per native reusable-rowset call, including
+across buffer growth. Density scans only inspect full batches that can grow and
+stop once the dense threshold is reached; sparse batches may still require scans.
 For a historical Windows observation of 5,000 rows with an integer ID and eight
 short values declared `VARCHAR(8000)`, bound data plus indicators fell from about
 7.94 MiB to 0.98 MiB, while driver fetch calls rose from 78 to 626.

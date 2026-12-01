@@ -396,6 +396,36 @@ def test_cpp_profiling_captures_query():
 
 @_needs_cpp
 @_needs_db
+@pytest.mark.parametrize("fetch_size", [None, 129], ids=["fetchall", "fetchmany"])
+@pytest.mark.parametrize("dense", [False, True])
+def test_reusable_fetch_prepares_conversion_once_per_call(db_connection, fetch_size, dense):
+    value = "x" * 3998 + "\U0001f642" if dense else "short"
+    sql = (
+        "WITH d(n) AS (SELECT n FROM (VALUES (0),(1),(2),(3),(4),"
+        "(5),(6),(7),(8),(9)) v(n)) "
+        "SELECT n, "
+        + ", ".join(["CAST(? AS NVARCHAR(4000))"] * 8)
+        + " FROM (SELECT a.n+10*b.n+100*c.n AS n FROM d a CROSS JOIN d b CROSS JOIN d c) v "
+        "WHERE n < 137 ORDER BY n"
+    )
+    with db_connection.cursor() as cursor:
+        for expected in (value, "different"):
+            cursor.execute(sql, (expected,) * 8)
+            ddbc.profiling.reset()
+            ddbc.profiling.enable()
+            try:
+                rows = cursor.fetchall() if fetch_size is None else cursor.fetchmany(fetch_size)
+            finally:
+                ddbc.profiling.disable()
+            stats = ddbc.profiling.get_stats()
+            count = 137 if fetch_size is None else fetch_size
+            assert [tuple(row) for row in rows] == [(n,) + (expected,) * 8 for n in range(count)]
+            assert stats["ddbc::FetchBatchData::SQLFetchScroll_call"]["calls"] > 1
+            assert stats["ddbc::FetchBatchData::cache_column_metadata"]["calls"] == 1
+
+
+@_needs_cpp
+@_needs_db
 def test_cpp_timeline_captures_events():
     import mssql_python
 

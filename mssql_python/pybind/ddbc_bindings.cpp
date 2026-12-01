@@ -5909,21 +5909,7 @@ void ValidateArrowFetchedRowCount(SQLULEN numRowsFetched, int currentFetchSize,
     }
 }
 
-// Fetch rows in batches
-// TODO: Move to anonymous namespace, since it is not used outside this file
-template <bool strictLengths = false, typename Metadata>
-SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
-                         py::list& rows, SQLUSMALLINT numCols, SQLULEN& numRowsFetched,
-                         const std::vector<SQLUSMALLINT>& lobColumns,
-                         const std::string& charEncoding = "utf-16le", int charCtype = SQL_C_WCHAR,
-                         py::handle messages = {}, py::handle converters = {}, SQLULEN firstRow = 0,
-                         int bufferRows = 0) {
-    // Pre-cache column metadata to avoid repeated dictionary lookups.
-    // The vectors below are consumed later by construct_rows, so they are
-    // declared at function scope; only the population work is wrapped in the
-    // cache_column_metadata timer's block (an earlier version put the timer at
-    // function scope, so it stayed active through construct_rows and made
-    // metadata caching look like a dominant fetch cost).
+struct BufferedRowConversion {
     struct ColumnInfo {
         SQLSMALLINT dataType;
         SQLULEN columnSize;
@@ -5933,18 +5919,33 @@ SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Meta
         size_t fixedValueSize;
         bool isLob;
     };
-    const bool useWideChar = (charCtype == SQL_C_WCHAR);
-    std::vector<ColumnInfo> columnInfos(numCols);
-    // Performance: Build function pointer dispatch table (once per batch).
-    // This eliminates the switch statement from the hot loop - 10,000 rows × 10
-    // cols reduces from 100,000 switch evaluations to just 10 switch evaluations.
-    std::vector<ColumnProcessor> columnProcessors(numCols);
-    std::vector<ColumnInfoExt> columnInfosExt(numCols);
-    // Compute effective char encoding once for the batch (same for all columns)
-    const std::string effectiveCharEnc = GetEffectiveCharDecoding(charEncoding);
+    std::vector<ColumnInfo> columnInfos;
+    std::vector<ColumnProcessor> columnProcessors;
+    std::vector<ColumnInfoExt> columnInfosExt;
+    bool prepared = false;
+};
 
-    {
+// Fetch rows in batches
+// TODO: Move to anonymous namespace, since it is not used outside this file
+template <bool strictLengths = false, typename Metadata>
+SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
+                         py::list& rows, SQLUSMALLINT numCols, SQLULEN& numRowsFetched,
+                         const std::vector<SQLUSMALLINT>& lobColumns,
+                         const std::string& charEncoding = "utf-16le", int charCtype = SQL_C_WCHAR,
+                         py::handle messages = {}, py::handle converters = {}, SQLULEN firstRow = 0,
+                         int bufferRows = 0, BufferedRowConversion* reusableConversion = nullptr) {
+    BufferedRowConversion localConversion;
+    auto& conversion = reusableConversion ? *reusableConversion : localConversion;
+    auto& columnInfos = conversion.columnInfos;
+    auto& columnProcessors = conversion.columnProcessors;
+    auto& columnInfosExt = conversion.columnInfosExt;
+    if (!conversion.prepared) {
         PERF_TIMER("FetchBatchData::cache_column_metadata");
+        const bool useWideChar = (charCtype == SQL_C_WCHAR);
+        const std::string effectiveCharEnc = GetEffectiveCharDecoding(charEncoding);
+        columnInfos.resize(numCols);
+        columnProcessors.resize(numCols);
+        columnInfosExt.resize(numCols);
         for (SQLUSMALLINT col = 0; col < numCols; col++) {
             const auto& columnMeta = GetFetchColumnMetadata(columnNames, col);
             columnInfos[col].dataType = GetFetchColumnType(columnMeta);
@@ -6051,7 +6052,8 @@ SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Meta
                     break;
             }
         }
-    }  // end cache_column_metadata timer scope
+        conversion.prepared = true;
+    }
 
     // Performance: Single-phase row creation pattern
     // Create each row, fill it completely, then append to results list
@@ -6289,7 +6291,8 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
                          const std::vector<SQLUSMALLINT>& lobColumns,
                          const std::string& charEncoding = "utf-16le", int charCtype = SQL_C_WCHAR,
                          py::handle messages = {}, py::handle converters = {},
-                         size_t maximumRows = 0) {
+                         size_t maximumRows = 0,
+                         BufferedRowConversion* reusableConversion = nullptr) {
     PERF_TIMER("FetchBatchData");
     LOG("FetchBatchData: Fetching data in batches");
     SQLRETURN ret;
@@ -6307,7 +6310,8 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
             ThrowStdException("Invalid bounded fetch row count");
     }
     ConvertBufferedRows<strictLengths>(hStmt, buffers, columnNames, rows, numCols, numRowsFetched,
-                         lobColumns, charEncoding, charCtype, messages, converters);
+                         lobColumns, charEncoding, charCtype, messages, converters,
+                         0, 0, reusableConversion);
     return ret;
 }
 
@@ -6455,6 +6459,9 @@ static SQLRETURN FetchReusableTextRows(const SqlHandlePtr& handle, SQLUSMALLINT 
     guard.observe(ret);
     guard.configure(boundRows);
     size_t configuredRows = boundRows;
+    // Strides and conversion settings stay fixed across complete-cell rebindings.
+    // Keep this plan local to the call; it owns no pointers into bound storage.
+    BufferedRowConversion conversion;
     bool dense = false;
     for (size_t count = 0; count < limit;) {
         const size_t rowArray = std::min(boundRows, limit - count);
@@ -6464,23 +6471,24 @@ static SQLRETURN FetchReusableTextRows(const SqlHandlePtr& handle, SQLUSMALLINT 
         }
         ret = FetchBatchData<true>(statement, guard.storage->columns, columns, rows, numCols,
                              guard.storage->rowsFetched, {}, charEncoding, charCtype, messages,
-                             converters, rowArray);
+                             converters, rowArray, &conversion);
         CheckFetchError(handle, ret);
         if (ret == SQL_NO_DATA)
             break;
         if (!SQL_SUCCEEDED(ret))
             return ret;
         const size_t fetched = guard.storage->rowsFetched;
-        size_t bytes = 0;
-        if (!dense)
-            for (size_t column = 0; column < numCols; ++column)
-                for (size_t row = 0; row < fetched; ++row)
+        count += fetched;
+        if (!dense && count < limit && fetched == rowArray) {
+            const size_t denseBytes =
+                CheckedMultiplySize(fetched, boundBytes / 2, "Fetch density size is too large");
+            size_t bytes = 0;
+            for (size_t column = 0; column < numCols && bytes < denseBytes; ++column)
+                for (size_t row = 0; row < fetched && bytes < denseBytes; ++row)
                     if (guard.storage->columns.indicators[column][row] >= 0)
                         bytes +=
                             static_cast<size_t>(guard.storage->columns.indicators[column][row]);
-        count += fetched;
-        if (!dense && count < limit && fetched == rowArray) {
-            dense = bytes / fetched >= boundBytes / 2;
+            dense = bytes >= denseBytes;
             // Dense values benefit from the regular larger rowset budget.
             const size_t targetRows =
                 dense ? std::clamp<size_t>(denseBudget / boundBytes, 1, maximumRows) : sparseRows;
