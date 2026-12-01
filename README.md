@@ -566,7 +566,17 @@ can grow once to the ordinary 8 MiB rowset budget. Every driver fetch retains
 cancellation and diagnostic handling; rebinding preserves cleanup lifetimes.
 Fixed-width and short-text result sets retain rowset batching. Wide-text result
 sets trade smaller rowsets and additional driver calls for lower temporary
-buffer use. They do not change the forward-only cursor type or recover truncated
+buffer use, not demonstrated throughput improvement. More batches also repeat
+conversion-metadata setup and, until dense growth, indicator scans.
+For a historical Windows observation of 5,000 rows with an integer ID and eight
+short values declared `VARCHAR(8000)`, bound data plus indicators fell from about
+7.94 MiB to 0.98 MiB, while driver fetch calls rose from 78 to 626.
+These are driver-call counts, not measured network round trips; they do not
+establish production latency on the current revision. Profiling-enabled CI
+reports are attribution evidence, and a "no signal" result does not rule out
+smaller slowdowns. Repeated, matched, profiling-disabled measurements are needed
+before claiming a throughput benefit or no regression.
+The rowsets do not change the forward-only cursor type or recover truncated
 multirow bindings with `SQLGetData`. A row larger than either budget remains
 complete; Python results and allocator overhead are outside those targets.
 `fetchmany()` retains the native 256 MiB caller-size guard based on the requested
