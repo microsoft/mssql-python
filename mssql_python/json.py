@@ -94,6 +94,10 @@ def _bulkcopy_json_rows(
         }
     )
     for row in rows:
+        if not isinstance(row, tuple):
+            # Preserve invalid row shapes for the native writer to reject.
+            yield row
+            continue
         converted = None
         for index, value in enumerate(row):
             if (mapped is None or index in mapped) and type(value) is Json:

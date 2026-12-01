@@ -1455,6 +1455,19 @@ def test_bulk_json_legacy_cells_are_not_snapshotted_or_prefetched():
     carrier.assert_not_called()
 
 
+@pytest.mark.parametrize("value", [Json("{}"), "{}"], ids=["typed-json", "text"])
+def test_bulk_json_bridge_preserves_invalid_row_shape(value):
+    from mssql_python.json import _bulkcopy_json_rows
+
+    invalid_row = [value]
+    carrier = Mock()
+    rows = _bulkcopy_json_rows([(None,), invalid_row], carrier, None)
+
+    assert next(rows) == (None,)
+    assert next(rows) is invalid_row
+    carrier.assert_not_called()
+
+
 def test_bulk_json_bridge_preserves_vector_rejection(bulk_json_cursor, monkeypatch):
     from mssql_python import Vector
     import mssql_python.cursor as cursor_module
@@ -1523,6 +1536,28 @@ def test_bulk_json_native_mapping_and_wrong_destination(qualified_bulk_runtime, 
                 cursor.bulkcopy(table, [(2, Json({}))], use_internal_transaction=True)
             cursor.execute(f"SELECT id, doc FROM {table}")
             assert [tuple(row) for row in cursor.fetchall()] == [(1, "legacy")]
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("value", [Json("{}"), "{}"], ids=["typed-json", "text"])
+def test_bulk_json_native_rejects_later_list_row(qualified_bulk_runtime, conn_str, value):
+    table = "json_bulk_row_shape_" + uuid.uuid4().hex
+    tail_consumed = []
+
+    def rows():
+        yield (None,)
+        yield [value]
+        tail_consumed.append(True)
+        yield (None,)
+
+    with connect(conn_str, autocommit=True) as connection, connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc NVARCHAR(MAX))")
+        try:
+            with pytest.raises(ValueError, match="Expected tuple"):
+                cursor.bulkcopy(table, rows(), batch_size=0, use_internal_transaction=True)
+            assert tail_consumed == []
+            assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchval() == 0
         finally:
             cursor.execute(f"DROP TABLE {table}")
 
