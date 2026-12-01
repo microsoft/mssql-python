@@ -2141,6 +2141,7 @@ class Cursor:
         attempt: int,
         max_attempts: int,
         error: BaseException,
+        refusal: Optional[str] = None,
     ) -> bool:
         """Wait out the retry delay and return True when the failed statement should run again.
 
@@ -2148,6 +2149,8 @@ class Cursor:
         driver fills from the statement's diagnostic record on the direct and on the prepared
         path alike. Any other error, such as a ``RuntimeError`` from the native layer or a
         ``TypeError`` from parameter conversion, carries none and is never retried.
+        ``refusal`` is a reason the caller already has for not running the statement again; it
+        is logged like any other refusal, with no delay and no autocommit read.
 
         The checks run once before the delay and once more after it, since the delay is the
         widest window in which another thread could turn autocommit off. Each retry is logged
@@ -2158,9 +2161,11 @@ class Cursor:
         if policy is None or max_attempts == 1:
             return False
         sqlstate = error.sqlstate if isinstance(error, Error) else None
+        if refusal is None and sqlstate is None:
+            refusal = f"{type(error).__name__} carries no SQLSTATE"
         reason = (
-            f"{type(error).__name__} carries no SQLSTATE"
-            if sqlstate is None
+            refusal
+            if refusal is not None
             else self._statement_retry_refusal(policy, attempt, max_attempts, sqlstate)
         )
         announced = attempt > 1
@@ -2247,7 +2252,9 @@ class Cursor:
             attempt's handle is released; a parameterized statement is prepared again on it,
             and a parameterless statement is executed directly, as it always is. Each attempt
             is bounded separately by the query timeout, so the wall clock time is roughly the
-            timeouts plus the delays.
+            timeouts plus the delays. A ``TableValuedParameter`` whose rows come from an
+            iterator is never retried, since the first attempt consumed them; rows given as a
+            list or tuple are sent again.
 
             Cursors are not thread safe. The delay lengthens the window in which another
             thread could turn autocommit off, so autocommit, and whether the cursor is still
@@ -2433,6 +2440,17 @@ class Cursor:
         # The native type detector rewrites list slots in place, so a retried attempt binds a
         # fresh list built from the values as they were before the first attempt.
         pristine = tuple(bound_parameters) if max_attempts > 1 else ()
+        # A TVP reads its rows from the row source on every execution, so rows from an iterator
+        # are gone after the first attempt and a retry would send an empty table.
+        rows_refusal = (
+            "a table-valued parameter reads its rows from an iterator"
+            if max_attempts > 1
+            and any(
+                isinstance(parameter, TableValuedParameter) and isinstance(parameter.rows, Iterator)
+                for parameter in bound_parameters
+            )
+            else None
+        )
         for attempt in range(1, max_attempts + 1):
             if attempt > 1:
                 # _reset_cursor replaced the statement handle and the is_stmt_prepared list,
@@ -2480,7 +2498,7 @@ class Cursor:
                 # The SQLSTATE is read from the raised error, whether the native execute raised
                 # it, as it does for most parameterized failures, or check_error did.
                 if not recovered or not self._wait_to_retry_statement(
-                    policy, attempt, max_attempts, e
+                    policy, attempt, max_attempts, e, rows_refusal
                 ):
                     raise
                 continue

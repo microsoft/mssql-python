@@ -36,6 +36,7 @@ from mssql_python.exceptions import (
     raise_exception,
 )
 from mssql_python.retry import DEFAULT_RETRIABLE_SQLSTATES
+from mssql_python.table_valued_parameter import TableValuedParameter
 
 DRIVER_PREFIX = "[Microsoft][ODBC Driver 18 for SQL Server]"
 SQL_SUCCESS = 0
@@ -128,6 +129,8 @@ class FakeNative:
         self.sqlstate = sqlstate
         self.calls = []
         self.raised = []
+        # The rows each execution read from every TVP it was given, as the native binder does.
+        self.rows_sent = []
         self.check_error_calls = 0
         self.check_error_handles = []
         # Index, counting from 1, of the call that raises a RuntimeError instead of failing
@@ -151,6 +154,8 @@ class FakeNative:
         for i, value in enumerate(params):
             if isinstance(value, (decimal.Decimal, uuid.UUID)):
                 params[i] = str(value)
+            elif isinstance(value, TableValuedParameter):
+                self.rows_sent.append(list(value.rows))
         if not is_stmt_prepared[0]:
             if not use_prepare:
                 raise RuntimeError("Cannot execute unprepared statement")
@@ -415,6 +420,36 @@ def test_each_attempt_binds_a_fresh_copy_of_the_original_parameters(native, slee
         # list would have arrived here holding these strings instead of the originals.
         assert call.params == [str(amount), str(row_id)]
     assert len({id(call.params) for call in native.calls}) == 3
+
+
+def id_list(rows):
+    """A one column TVP of ints over ``rows``."""
+    return TableValuedParameter("dbo.IdList", [("id", ConstantsDDBC.SQL_INTEGER.value)], rows)
+
+
+def test_tvp_rows_from_a_list_are_sent_again_on_a_retry(native, sleeps):
+    native.failures = 1
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=2, jitter=False))
+    cur.execute("EXEC dbo.load_ids ?", id_list([(1,), (2,)]))
+    assert len(native.calls) == 2
+    assert sleeps == [1.0]
+    assert native.rows_sent == [[(1,), (2,)], [(1,), (2,)]]
+
+
+def test_tvp_rows_from_an_iterator_are_never_retried(native, sleeps, driver_log):
+    native.failures = 1
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=2, jitter=False))
+    with pytest.raises(OperationalError) as exc_info:
+        cur.execute("EXEC dbo.load_ids ?", id_list(iter([(1,), (2,)])))
+    assert exc_info.value is native.raised[0]
+    # The first attempt consumed the rows, so a retry would have sent an empty table.
+    assert native.rows_sent == [[(1,), (2,)]]
+    assert len(native.calls) == 1
+    assert sleeps == []
+    assert cur._connection.autocommit_reads == 0
+    debug = retry_lines(driver_log, logging.DEBUG)
+    assert len(debug) == 1 and "reads its rows from an iterator" in debug[0]
+    assert retry_lines(driver_log, logging.WARNING) == []
 
 
 def test_input_sizes_reach_every_attempt_and_are_cleared_after(native, sleeps):
