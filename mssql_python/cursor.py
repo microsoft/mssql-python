@@ -2225,8 +2225,9 @@ class Cursor:
             Statement retry, when a ``retry_policy`` is active, works as follows. A retried
             statement runs again from its beginning, on the same connection, after
             ``RetryPolicy.compute_delay(attempt)`` seconds. Each retry is logged at warning
-            level through the driver logger, without the SQL text or the parameter values.
-            The failed attempt itself is still logged as any failed execute is.
+            level through the driver logger, without the SQL text or the parameter values,
+            and so is the attempt that gives up after a retry, with the reason. The failed
+            attempt itself is still logged as any failed execute is.
 
             It happens only when the connection is in autocommit mode at the moment of
             failure. With autocommit off the statement belongs to a transaction whose state
@@ -2250,11 +2251,12 @@ class Cursor:
 
             Attempts after the first run on a fresh statement handle, since the failed
             attempt's handle is released; a parameterized statement is prepared again on it,
-            and a parameterless statement is executed directly, as it always is. Each attempt
-            is bounded separately by the query timeout, so the wall clock time is roughly the
-            timeouts plus the delays. A ``TableValuedParameter`` whose rows come from an
-            iterator is never retried, since the first attempt consumed them; rows given as a
-            list or tuple are sent again.
+            and a parameterless statement is executed directly, as it always is. If no fresh
+            handle can be allocated, the statement is not run again and its own error is
+            raised. Each attempt is bounded separately by the query timeout, so the wall clock
+            time is roughly the timeouts plus the delays. A ``TableValuedParameter`` whose rows
+            come from an iterator is never retried, since the first attempt consumed them; rows
+            given as a list or tuple are sent again.
 
             Cursors are not thread safe. The delay lengthens the window in which another
             thread could turn autocommit off, so autocommit, and whether the cursor is still
@@ -2487,19 +2489,19 @@ class Cursor:
                 check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
             except BaseException as e:  # Reset even when a TVP iterator raises KeyboardInterrupt.
                 logger.warning("Execute failed, resetting cursor: %s", e)
-                recovered = True
+                refusal = rows_refusal
                 try:
                     self._reset_cursor()
                 except Exception as cleanup_error:
                     # A callback may have closed the connection. Preserve its
                     # original error instead of replacing it with an allocation error.
                     logger.warning("Cursor recovery failed: %s", cleanup_error)
-                    recovered = False
+                    # With no statement handle there is nothing to run again; after a retry
+                    # the attempt that gives up is still logged with this reason.
+                    refusal = f"the cursor could not be reset ({type(cleanup_error).__name__})"
                 # The SQLSTATE is read from the raised error, whether the native execute raised
                 # it, as it does for most parameterized failures, or check_error did.
-                if not recovered or not self._wait_to_retry_statement(
-                    policy, attempt, max_attempts, e, rows_refusal
-                ):
+                if not self._wait_to_retry_statement(policy, attempt, max_attempts, e, refusal):
                     raise
                 continue
             finally:

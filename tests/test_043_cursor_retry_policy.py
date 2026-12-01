@@ -769,26 +769,58 @@ def test_autocommit_turned_off_during_the_delay_stops_the_loop(
     assert "autocommit is off" in warnings[1] and "after the delay" in warnings[1]
 
 
-def test_reset_failure_on_the_first_attempt_raises_the_statement_error(
-    native, sleeps, driver_log, raised
+@pytest.mark.parametrize(
+    "sql, parameters",
+    [pytest.param("SELECT 1", (), id="direct"), pytest.param("SELECT ?", (1,), id="prepared")],
+)
+@pytest.mark.parametrize(
+    "failures, fail_alloc_at, expected_sleeps",
+    [
+        pytest.param(1, 2, [], id="first_attempt"),
+        pytest.param(2, 3, [1.0], id="after_one_retry"),
+        pytest.param(3, 4, [1.0, 2.0], id="last_attempt"),
+    ],
+)
+def test_reset_failure_raises_the_statement_error_and_logs_the_give_up(
+    native, sleeps, driver_log, raised, sql, parameters, failures, fail_alloc_at, expected_sleeps
 ):
-    native.failures = 1
+    native.failures = failures
     connection = FakeConnection()
-    # The failed attempt ran on handle 1; _reset_cursor releases it and allocates handle 2
-    # before the retry decision, and here that allocation fails as it would on a dead link.
-    connection.fail_alloc_at = 2
+    # Attempt n runs on handle n. When it fails, _reset_cursor releases that handle and
+    # allocates handle n + 1 before the retry decision, and here that allocation fails as it
+    # would on a dead link, so the last attempt to run is attempt number ``failures``.
+    connection.fail_alloc_at = fail_alloc_at
     cur = make_cursor(connection, RetryPolicy(max_attempts=3, jitter=False))
     with pytest.raises(OperationalError) as exc_info:
-        cur.execute("SELECT 1")
-    # The statement's own error, not the allocation error, as without a policy.
-    assert exc_info.value is raised[0]
-    assert len(native.calls) == 1
-    assert sleeps == []
-    assert connection.autocommit_reads == 0
-    assert retry_lines(driver_log) == []
+        cur.execute(sql, *parameters)
+    attempt = failures
+    # The failed attempt's own error, not the allocation error, exactly as without a policy.
+    assert exc_info.value is (raised if not parameters else native.raised)[-1]
+    assert exc_info.value.sqlstate == "40001"
+    assert len(native.calls) == attempt
+    assert sleeps == expected_sleeps
+    # Autocommit is read before and after each delay, and not at all once the reset failed.
+    assert connection.autocommit_reads == 2 * (attempt - 1)
+    assert len(connection.handles) == attempt
+    assert connection.handles[-1].freed and cur.hstmt is None
     messages = [r.getMessage() for r in driver_log.records if r.levelno == logging.WARNING]
-    assert sum("Cursor recovery failed" in m for m in messages) == 1
-    assert connection.handles[0].freed and cur.hstmt is None
+    assert sum("Cursor recovery failed" in message for message in messages) == 1
+    give_up = (
+        f"attempt {attempt} of 3 with SQLSTATE 40001; "
+        "not retrying because the cursor could not be reset (RuntimeError)"
+    )
+    warnings = retry_lines(driver_log, logging.WARNING)
+    debug = retry_lines(driver_log, logging.DEBUG)
+    if attempt == 1:
+        # No retry was announced, so the refusal is a debug line like any other refusal.
+        assert warnings == []
+        assert len(debug) == 1 and give_up in debug[0]
+    else:
+        # A warning for each retry, then the give up with the attempt count and the reason.
+        assert len(warnings) == attempt
+        assert give_up in warnings[-1]
+        assert sum("not retrying" in warning for warning in warnings) == 1
+        assert debug == []
 
 
 def test_executemany_row_by_row_fallback_follows_the_cursor_policy(native, sleeps):
