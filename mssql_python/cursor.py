@@ -33,6 +33,7 @@ from mssql_python.logging import logger
 from mssql_python import ddbc_bindings
 from mssql_python import retry
 from mssql_python.exceptions import (
+    Error,
     InterfaceError,
     NotSupportedError,
     ProgrammingError,
@@ -2106,25 +2107,6 @@ class Cursor:
         """
         return next(self)
 
-    def _statement_sqlstate(self, ret: int) -> Optional[str]:
-        """Return the SQLSTATE of a failed native execute, or None.
-
-        ODBC keeps a handle's diagnostic records until the next call other than SQLGetDiagRec
-        on that handle, so this read leaves the same records for ``check_error``;
-        ``executemany`` already reads a failed handle twice. If the read itself fails the
-        result is None, which is never retried, so the statement's own error is still the one
-        the caller sees.
-        """
-        if ret >= 0:
-            return None
-        try:
-            info = ddbc_bindings.DDBCSQLCheckError(
-                ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret
-            )
-        except Exception:  # pylint: disable=broad-exception-caught
-            return None
-        return info.sqlState or None
-
     def _statement_retry_refusal(
         self,
         policy: retry.RetryPolicy,
@@ -2135,7 +2117,7 @@ class Cursor:
         """Return why the statement that just failed may not run again, or None if it may.
 
         The autocommit read is a native call, so it runs last: a dead link (class 08) is
-        refused without it, and a cursor closed by another thread is never used again. Any
+        refused without it, and a cursor that was closed meanwhile is never used again. Any
         exception from that read counts as a refusal (fail closed), so the statement's own
         exception is what the caller sees.
         """
@@ -2158,19 +2140,29 @@ class Cursor:
         policy: Optional[retry.RetryPolicy],
         attempt: int,
         max_attempts: int,
-        sqlstate: Optional[str],
+        error: BaseException,
     ) -> bool:
         """Wait out the retry delay and return True when the failed statement should run again.
 
+        The SQLSTATE is the ``sqlstate`` attribute of the error the attempt raised, which the
+        driver fills from the statement's diagnostic record on the direct and on the prepared
+        path alike. Any other error, such as a ``RuntimeError`` from the native layer or a
+        ``TypeError`` from parameter conversion, carries none and is never retried.
+
         The checks run once before the delay and once more after it, since the delay is the
-        widest window in which another thread could close the cursor or turn autocommit off.
-        Each retry is logged at warning level, and so is the attempt that gives up once a
-        retry has been logged. A refusal on the first attempt of a code the policy lists, for
-        example with autocommit off, is logged at debug level with the reason.
+        widest window in which another thread could turn autocommit off. Each retry is logged
+        at warning level, and so is the attempt that gives up once a retry has been logged. A
+        refusal on the first attempt of a code the policy lists, for example with autocommit
+        off, is logged at debug level with the reason.
         """
-        if policy is None:
+        if policy is None or max_attempts == 1:
             return False
-        reason = self._statement_retry_refusal(policy, attempt, max_attempts, sqlstate)
+        sqlstate = error.sqlstate if isinstance(error, Error) else None
+        reason = (
+            f"{type(error).__name__} carries no SQLSTATE"
+            if sqlstate is None
+            else self._statement_retry_refusal(policy, attempt, max_attempts, sqlstate)
+        )
         announced = attempt > 1
         if reason is None:
             delay = policy.compute_delay(attempt)
@@ -2246,7 +2238,10 @@ class Cursor:
             ON) while autocommit is on is invisible to the driver.
 
             Only codes accepted by ``RetryPolicy.is_retriable_on_same_connection()`` are
-            retried: class 08, HYT01 and 40003 never are, even if the policy lists them.
+            retried: class 08, HYT01 and 40003 never are, even if the policy lists them. The
+            code is the ``sqlstate`` of the raised error, so an error that carries none, such
+            as a parameter conversion error raised before the statement was sent, is never
+            retried.
 
             Attempts after the first run on a fresh statement handle, since the failed
             attempt's handle is released; a parameterized statement is prepared again on it,
@@ -2255,9 +2250,10 @@ class Cursor:
             timeouts plus the delays.
 
             Cursors are not thread safe. The delay lengthens the window in which another
-            thread could close the cursor or turn autocommit off, so both are checked again
-            after it; if either changed, the statement is not run again and the original
-            failure is raised.
+            thread could turn autocommit off, so autocommit, and whether the cursor is still
+            open, are checked again after it; if either changed, the statement is not run
+            again and the original failure is raised. Closing the cursor or its connection
+            from another thread during the delay is refused like any close during an execute.
 
             ``Connection.execute()`` runs on a new cursor with no policy, so it never
             retries, and bulk copy does not go through ``execute()``. ``executemany()`` and
@@ -2432,7 +2428,7 @@ class Cursor:
 
         # Statement retry wraps only the native call and its error check; everything above ran
         # once. Without a policy this is a single attempt through the same calls as before
-        # retry_policy existed, with no extra diagnostic read.
+        # retry_policy existed.
         max_attempts = policy.max_attempts if policy is not None else 1
         # The native type detector rewrites list slots in place, so a retried attempt binds a
         # fresh list built from the values as they were before the first attempt.
@@ -2444,10 +2440,6 @@ class Cursor:
                 # execute an unprepared statement; prepare again on the fresh handle.
                 bound_parameters = list(pristine)
                 effective_use_prepare = True
-            sqlstate: Optional[str] = None
-            # An error the native layer raises, rather than returns, is never retried and
-            # keeps its own type.
-            returned = False
             self._executing = True
             try:
                 with perf_phase("py::execute::cpp_call"):
@@ -2473,8 +2465,6 @@ class Cursor:
                         )
                     else:
                         ret = ddbc_bindings.DDBCSQLExecDirect(self.hstmt, operation)
-                returned = True
-                sqlstate = self._statement_sqlstate(ret) if max_attempts > 1 else None
                 # Check for errors but don't raise exceptions for info/warning messages
                 check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
             except BaseException as e:  # Reset even when a TVP iterator raises KeyboardInterrupt.
@@ -2487,19 +2477,10 @@ class Cursor:
                     # original error instead of replacing it with an allocation error.
                     logger.warning("Cursor recovery failed: %s", cleanup_error)
                     recovered = False
-                if not returned or not isinstance(e, Exception):
-                    # After a retry the attempt that gave up is still logged.
-                    if attempt > 1:
-                        logger.warning(
-                            "Statement failed on attempt %d of %d with SQLSTATE none; "
-                            "not retrying because the native call raised %s",
-                            attempt,
-                            max_attempts,
-                            type(e).__name__,
-                        )
-                    raise
+                # The SQLSTATE is read from the raised error, whether the native execute raised
+                # it, as it does for most parameterized failures, or check_error did.
                 if not recovered or not self._wait_to_retry_statement(
-                    policy, attempt, max_attempts, sqlstate
+                    policy, attempt, max_attempts, e
                 ):
                     raise
                 continue

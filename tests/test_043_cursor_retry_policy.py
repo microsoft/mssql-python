@@ -5,9 +5,11 @@ https://github.com/microsoft/mssql-python/issues/682.
 No test here needs a server. A bare Cursor is built the way test_004_cursor.py builds one, on a
 fake connection that hands out fake statement handles, and the native execute and diagnostic
 functions on mssql_python.cursor.ddbc_bindings are replaced with fakes that fail a chosen number
-of times with a chosen SQLSTATE. The retry module's sleep and random seams are replaced so
-nothing sleeps and every delay sequence is asserted exactly. Neither the db_connection nor the
-cursor fixture is requested, so the file runs with DB_CONNECTION_STRING unset.
+of times with a chosen SQLSTATE: the direct entry point returns SQL_ERROR for check_error to
+raise, and the prepared one raises the mapped error itself, as the native execute does. The
+retry module's sleep and random seams are replaced so nothing sleeps and every delay sequence
+is asserted exactly. Neither the db_connection nor the cursor fixture is requested, so the file
+runs with DB_CONNECTION_STRING unset.
 """
 
 import decimal
@@ -23,10 +25,16 @@ import mssql_python.cursor
 import mssql_python.logging
 import mssql_python.retry
 from mssql_python import RetryPolicy
+from mssql_python._query_operation import QueryConnectionState, QuerySlot
 from mssql_python.connection import Connection
 from mssql_python.constants import ConstantsDDBC
 from mssql_python.cursor import MAX_INLINE_CHAR, Cursor
-from mssql_python.exceptions import OperationalError, ProgrammingError
+from mssql_python.exceptions import (
+    DatabaseError,
+    OperationalError,
+    ProgrammingError,
+    raise_exception,
+)
 from mssql_python.retry import DEFAULT_RETRIABLE_SQLSTATES
 
 DRIVER_PREFIX = "[Microsoft][ODBC Driver 18 for SQL Server]"
@@ -41,7 +49,9 @@ MESSAGES = {
     "and has been chosen as the deadlock victim. Rerun the transaction.",
     "40003": "Statement completion unknown",
     "42000": "Incorrect syntax near 'SELEC'.",
+    "": "General error",
 }
+NATIVE_ERRORS = {"40001": 1205, "42000": 102}
 
 
 class FakeHandle:
@@ -60,9 +70,12 @@ class FakeHandle:
 
 class FakeConnection:
     """Just enough of Connection for execute(): a native connection that hands out statement
-    handles, the autocommit property and the encoding settings execute() reads."""
+    handles, the query admission state, the autocommit property and the encoding settings
+    execute() reads. Its type is not Connection, so execute() takes the Python admission path."""
 
     def __init__(self, autocommit=True):
+        self.closed = False
+        self._query_state = QueryConnectionState()
         self.handles = []
         self._conn = SimpleNamespace(alloc_statement_handle=self._alloc)
         self._cursors = set()
@@ -96,24 +109,29 @@ class FakeConnection:
 class FakeNative:
     """Stand in for the native execute and diagnostic functions used by execute().
 
-    Both execute entry points fail ``failures`` times with ``sqlstate`` and then succeed. Every
-    call records the handle, the parameter list object, a snapshot of the values in it, the
-    input sizes, the is_stmt_prepared list object and the prepare flag, so a test can assert
-    exactly what each attempt was given. Like the native type detector, the fake rewrites the
-    Decimal and UUID slots of the list it was handed in place, so a list reused on a later
-    attempt would show up as str values in that attempt's snapshot. Like the native execute, it
-    refuses a statement that is neither prepared nor asked to be, and marks the statement
-    prepared before running it. A parameterless statement goes to the direct entry point, which
-    never prepares. The diagnostic fake records the handle of every read.
+    Both execute entry points fail ``failures`` times with ``sqlstate`` and then succeed. The
+    direct entry point returns SQL_ERROR, which check_error turns into the mapped error. The
+    prepared one reads the diagnostics and raises the mapped error itself, with the
+    "Executing parameters" prefix, as the native execute does; ``raised`` keeps those errors.
+    Every call records the handle, the parameter list object, a snapshot of the values in it,
+    the input sizes, the is_stmt_prepared list object and the prepare flag, so a test can
+    assert exactly what each attempt was given. Like the native type detector, the fake
+    rewrites the Decimal and UUID slots of the list it was handed in place, so a list reused on
+    a later attempt would show up as str values in that attempt's snapshot. Like the native
+    execute, it refuses a statement that is neither prepared nor asked to be, and marks the
+    statement prepared before running it. A parameterless statement goes to the direct entry
+    point, which never prepares. The diagnostic fake records the handle of every read.
     """
 
     def __init__(self, failures=0, sqlstate="40001"):
         self.failures = failures
         self.sqlstate = sqlstate
         self.calls = []
+        self.raised = []
         self.check_error_calls = 0
         self.check_error_handles = []
-        # Index, counting from 1, of the call that raises instead of returning; None for never.
+        # Index, counting from 1, of the call that raises a RuntimeError instead of failing
+        # with a SQLSTATE; None for never.
         self.raise_on_call = None
 
     def install(self, monkeypatch):
@@ -137,7 +155,18 @@ class FakeNative:
             if not use_prepare:
                 raise RuntimeError("Cannot execute unprepared statement")
             is_stmt_prepared[0] = True
-        return self._outcome()
+        if self._outcome() == SQL_ERROR:
+            info = self.check_error(ConstantsDDBC.SQL_HANDLE_STMT.value, hstmt, SQL_ERROR)
+            try:
+                raise_exception(
+                    info.sqlState,
+                    "Executing parameters: " + info.ddbcErrorMsg,
+                    native_error=info.nativeError,
+                )
+            except Exception as e:
+                self.raised.append(e)
+                raise
+        return SQL_SUCCESS
 
     def exec_direct(self, hstmt, operation):
         self._record(hstmt, [], None, None, None)
@@ -164,7 +193,9 @@ class FakeNative:
         self.check_error_calls += 1
         self.check_error_handles.append(handle)
         return SimpleNamespace(
-            sqlState=self.sqlstate, ddbcErrorMsg=DRIVER_PREFIX + MESSAGES[self.sqlstate]
+            sqlState=self.sqlstate,
+            ddbcErrorMsg=DRIVER_PREFIX + MESSAGES[self.sqlstate],
+            nativeError=NATIVE_ERRORS.get(self.sqlstate, 0),
         )
 
 
@@ -177,9 +208,14 @@ def make_cursor(connection=None, retry_policy=None):
     connection = FakeConnection() if connection is None else connection
     cur = Cursor.__new__(Cursor)
     cur.closed = False
+    cur._query_slot = QuerySlot()
     cur._connection = connection
     cur._timeout = 0
+    cur._executing = False
     cur._inputsizes = None
+    cur._json_output = "text"
+    cur._procedure_results = None
+    cur._procedure_rows = None
     cur.hstmt = connection._conn.alloc_statement_handle()
     cur.is_stmt_prepared = [False]
     cur.messages = []
@@ -196,6 +232,8 @@ def connection_stub():
     """A Connection shaped mock with the attributes cursor() and Cursor.__init__ read."""
     conn = MagicMock(spec=Connection)
     conn._closed = False
+    conn.closed = False
+    conn._query_state = QueryConnectionState()
     conn._timeout = 0
     conn._cursors = set()
     conn._native_uuid = None
@@ -231,6 +269,18 @@ def sleeps(monkeypatch):
 def steady_random(monkeypatch):
     """Pin the jitter source so no delay can depend on the random source."""
     monkeypatch.setattr(mssql_python.retry, "_random", lambda: 0.5)
+
+
+@pytest.fixture(autouse=True)
+def statement_operation(monkeypatch):
+    """Stand in for the native statement operation execute() runs under, as test_004 does.
+
+    The native one only accepts a real statement handle, and these tests use fake ones.
+    """
+    operation = MagicMock()
+    operation.return_value.finish.return_value = False
+    monkeypatch.setattr(mssql_python.cursor.ddbc_bindings, "_StatementOperation", operation)
+    return operation
 
 
 @pytest.fixture
@@ -281,7 +331,7 @@ def test_no_policy_makes_a_single_attempt_and_raises_as_before(native, sleeps, d
     with pytest.raises(OperationalError) as exc_info:
         cur.execute("SELECT 1")
     assert len(native.calls) == 1
-    # Only check_error reads the diagnostics; without a policy there is no second read.
+    # Only check_error reads the diagnostics.
     assert native.check_error_calls == 1
     assert type(exc_info.value) is OperationalError
     assert exc_info.value.driver_error == "Timeout expired"
@@ -480,27 +530,30 @@ def test_policy_does_not_retry_a_code_it_does_not_list(native, sleeps, driver_lo
     assert retry_lines(driver_log) == []
 
 
-def test_exhaustion_raises_the_mapped_type_after_the_last_attempt(native, sleeps, driver_log):
+@pytest.mark.parametrize(
+    "sql, parameters",
+    [pytest.param("SELECT 1", (), id="direct"), pytest.param("SELECT ?", (1,), id="prepared")],
+)
+def test_exhaustion_raises_the_mapped_type_after_the_last_attempt(
+    native, sleeps, driver_log, raised, sql, parameters
+):
     native.failures = 3
     cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
     with pytest.raises(OperationalError) as exc_info:
-        cur.execute("SELECT 1")
+        cur.execute(sql, *parameters)
     assert len(native.calls) == 3
     assert sleeps == [1.0, 2.0]
+    # The last attempt's own error, unchanged, whichever call raised it.
+    assert exc_info.value is (raised if not parameters else native.raised)[-1]
     assert type(exc_info.value) is OperationalError
     assert exc_info.value.driver_error == "Serialization failure"
+    assert exc_info.value.sqlstate == "40001"
+    assert exc_info.value.native_error == 1205
     assert "deadlock victim" in exc_info.value.ddbc_error
-    # Each failure is read twice: once for the SQLSTATE, once by check_error as before, both
-    # on the handle that failed and before _reset_cursor replaces it.
+    assert ("Executing parameters" in exc_info.value.ddbc_error) is bool(parameters)
+    # Each failure is read once, on the handle that failed, before _reset_cursor replaces it.
     handles = cur._connection.handles
-    assert native.check_error_handles == [
-        handles[0],
-        handles[0],
-        handles[1],
-        handles[1],
-        handles[2],
-        handles[2],
-    ]
+    assert native.check_error_handles == handles[:3]
     warnings = retry_lines(driver_log, logging.WARNING)
     assert len(warnings) == 3
     assert "attempt 1 of 3" in warnings[0] and "1.00 seconds" in warnings[0]
@@ -555,30 +608,49 @@ def test_native_error_on_the_first_attempt_is_raised_as_before(native, sleeps, d
     assert len(native.calls) == 1
     assert sleeps == []
     assert retry_lines(driver_log) == []
-    # Not routed through check_error, so the handle is kept, exactly as without a policy.
-    assert cur.hstmt is cur._connection.handles[0]
+    # Reset like any failed execute, exactly as without a policy.
+    assert cur._connection.handles[0].freed
+    assert cur.hstmt is cur._connection.handles[1]
 
 
-def test_failed_sqlstate_read_is_not_retried(native, sleeps, raised, monkeypatch):
+@pytest.mark.parametrize(
+    "sql, parameters",
+    [pytest.param("SELECT 1", (), id="direct"), pytest.param("SELECT ?", (1,), id="prepared")],
+)
+def test_driver_error_without_a_sqlstate_is_not_retried(
+    native, sleeps, driver_log, raised, sql, parameters
+):
     native.failures = 1
-    reads = []
-
-    def first_read_fails(handle_type, handle, ret):
-        reads.append(handle)
-        if len(reads) == 1:
-            raise RuntimeError("diagnostics unavailable")
-        return native.check_error(handle_type, handle, ret)
-
-    monkeypatch.setattr(mssql_python.cursor.ddbc_bindings, "DDBCSQLCheckError", first_read_fails)
-    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
-    with pytest.raises(OperationalError) as exc_info:
-        cur.execute("SELECT 1")
-    # The statement's own error, read by check_error as before, is what surfaces.
-    assert exc_info.value is raised[0]
-    assert exc_info.value.driver_error == "Serialization failure"
+    native.sqlstate = ""
+    connection = FakeConnection()
+    cur = make_cursor(connection, RetryPolicy(max_attempts=3, jitter=False))
+    with pytest.raises(DatabaseError) as exc_info:
+        cur.execute(sql, *parameters)
+    assert exc_info.value is (raised if not parameters else native.raised)[0]
+    assert exc_info.value.sqlstate is None
     assert len(native.calls) == 1
-    assert len(reads) == 2
     assert sleeps == []
+    assert connection.autocommit_reads == 0
+    assert retry_lines(driver_log) == []
+
+
+def test_parameterized_failure_is_retried_on_a_fresh_prepared_handle(native, sleeps, driver_log):
+    # The native execute raises the mapped error for a parameterized statement and releases
+    # the handle itself; the retry reads the SQLSTATE from that error.
+    native.failures = 1
+    native.sqlstate = "HYT00"
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=2, jitter=False))
+    cur.execute("SELECT * FROM t WHERE id = ?", 7)
+    assert len(native.calls) == 2
+    assert sleeps == [1.0]
+    handles = cur._connection.handles
+    assert [call.hstmt for call in native.calls] == handles[:2]
+    assert handles[0].freed and cur.hstmt is handles[1]
+    assert [call.use_prepare for call in native.calls] == [True, True]
+    assert cur.is_stmt_prepared == [True]
+    assert native.check_error_handles == [handles[0]]
+    warnings = retry_lines(driver_log, logging.WARNING)
+    assert len(warnings) == 1 and "attempt 1 of 2 failed with SQLSTATE HYT00" in warnings[0]
 
 
 def test_jittered_delays_are_used_when_retrying(native, sleeps, monkeypatch):
@@ -589,22 +661,47 @@ def test_jittered_delays_are_used_when_retrying(native, sleeps, monkeypatch):
     assert sleeps == [0.25, 0.5]
 
 
+def test_close_during_the_delay_is_refused_and_the_retry_runs(native, sleeps, monkeypatch):
+    native.failures = 1
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
+    refused = []
+
+    def close_while_sleeping(delay):
+        sleeps.append(delay)
+        with pytest.raises(ProgrammingError) as exc_info:
+            cur.close()
+        refused.append(exc_info.value)
+
+    monkeypatch.setattr(mssql_python.retry, "_sleep", close_while_sleeping)
+    cur.execute("SELECT 1")
+    # The execute is still in flight during the delay, so close() is refused like any close
+    # during an execute, and the retry goes ahead.
+    assert len(refused) == 1
+    assert len(native.calls) == 2
+    assert sleeps == [1.0]
+    assert not cur.closed
+    cur.close()
+    assert cur.closed
+
+
 def test_cursor_closed_during_the_delay_stops_the_loop(
     native, sleeps, driver_log, raised, monkeypatch
 ):
     native.failures = 1
     cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
 
-    def close_while_sleeping(delay):
+    def mark_closed_while_sleeping(delay):
         sleeps.append(delay)
-        cur.close()
+        # close() is refused during an execute, but the driver marks every cursor closed when
+        # it discards a connection, which the check after the delay still has to honour.
+        cur.closed = True
 
-    monkeypatch.setattr(mssql_python.retry, "_sleep", close_while_sleeping)
+    monkeypatch.setattr(mssql_python.retry, "_sleep", mark_closed_while_sleeping)
     with pytest.raises(OperationalError) as exc_info:
         cur.execute("SELECT 1")
     assert len(native.calls) == 1
     assert sleeps == [1.0]
-    assert cur.closed and cur.hstmt is None
+    assert cur.closed
     assert exc_info.value is raised[0]
     # The retry was announced, so the refusal after the delay is a warning too.
     warnings = retry_lines(driver_log, logging.WARNING)
@@ -637,7 +734,7 @@ def test_autocommit_turned_off_during_the_delay_stops_the_loop(
     assert "autocommit is off" in warnings[1] and "after the delay" in warnings[1]
 
 
-def test_reset_cursor_failure_after_a_failed_attempt_propagates_unwrapped(
+def test_reset_failure_on_the_first_attempt_raises_the_statement_error(
     native, sleeps, driver_log, raised
 ):
     native.failures = 1
@@ -646,15 +743,16 @@ def test_reset_cursor_failure_after_a_failed_attempt_propagates_unwrapped(
     # before the retry decision, and here that allocation fails as it would on a dead link.
     connection.fail_alloc_at = 2
     cur = make_cursor(connection, RetryPolicy(max_attempts=3, jitter=False))
-    with pytest.raises(RuntimeError) as exc_info:
+    with pytest.raises(OperationalError) as exc_info:
         cur.execute("SELECT 1")
-    assert "Communication link failure" in str(exc_info.value)
-    # Raised while the statement's own failure was being handled, not wrapped in it.
-    assert exc_info.value.__context__ is raised[0]
+    # The statement's own error, not the allocation error, as without a policy.
+    assert exc_info.value is raised[0]
     assert len(native.calls) == 1
     assert sleeps == []
     assert connection.autocommit_reads == 0
     assert retry_lines(driver_log) == []
+    messages = [r.getMessage() for r in driver_log.records if r.levelno == logging.WARNING]
+    assert sum("Cursor recovery failed" in m for m in messages) == 1
     assert connection.handles[0].freed and cur.hstmt is None
 
 
