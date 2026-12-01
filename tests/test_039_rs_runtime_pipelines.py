@@ -503,6 +503,33 @@ def test_validation_retries_pytest_cases_not_suites():
                 assert "--maxfail=1" in command
 
 
+def test_macos_compiler_cache_is_restored_before_build_and_validates_compiler():
+    pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
+    job = next(job for job in pr["jobs"] if job["job"] == "PytestOnMacOS")
+    steps = job["steps"]
+    cache = next(
+        step for step in steps if step.get("displayName") == "Cache macOS compiler objects"
+    )
+    build = next(step for step in steps if "ccache --zero-stats" in step.get("script", ""))
+    assert steps.index(cache) < steps.index(build)
+    assert "$(pythonVersion)" in cache["inputs"]["key"]
+    assert "$(Build.SourceVersion)" in cache["inputs"]["key"]
+    assert cache["inputs"]["path"] == build["env"]["CCACHE_DIR"]
+    assert build["env"]["CCACHE_COMPILERCHECK"] == "content"
+    assert build["env"]["CMAKE_C_COMPILER_LAUNCHER"] == "ccache"
+    assert build["env"]["CMAKE_CXX_COMPILER_LAUNCHER"] == "ccache"
+    assert "ccache --show-stats" in build["script"]
+    assert any(
+        "brew install cmake docker colima ccache" in step.get("script", "") for step in steps
+    )
+    tests = next(step for step in steps if step.get("displayName") == "Run pytest with coverage")
+    assert tests["env"]["COVERAGE_CORE"] == "sysmon"
+    assert all(
+        tuple(map(int, leg["pythonVersion"].split("."))) >= (3, 12)
+        for leg in job["strategy"]["matrix"].values()
+    )
+
+
 def test_arm64_caches_are_mounted_and_used_by_dependency_and_native_builds():
     pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
     cache_jobs = {

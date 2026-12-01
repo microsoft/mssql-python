@@ -115,6 +115,17 @@ Cold caches still require a full build. No test files, matrix legs, retries,
 or coverage are removed. Compare cold and warm pipeline runs before claiming
 a runtime improvement.
 
+macOS PR-validation jobs also persist compiler objects per Python version.
+Compiler-content and header checks remain enabled, and builds still produce both
+universal2 slices and run dylib configuration and codesigning. Warm-cache gains
+must be measured separately from cold builds and Colima/SQL startup time.
+All current macOS validation interpreters support `sys.monitoring`, so these
+jobs explicitly select that lower-overhead coverage engine without changing
+measured sources or reports.
+During macOS SQL readiness, a fatal startup banner triggers the existing bounded
+container recreation even if the crash collector keeps the container running.
+This shortens crash recovery; it does not fix the upstream SQL Server crash.
+
 ARM64 test runs use `-n 2 --dist loadgroup --validation-groups`: reviewed
 source/synthetic-fixture contracts run in one worker while all database and
 native tests remain serial in the other. Every test runs, both groups must

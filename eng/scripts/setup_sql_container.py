@@ -25,6 +25,8 @@ the pipeline also enforces outer task limits.
 Readiness polls for 120/180 seconds (Linux/macOS), then performs one final
 state/query check bounded at 45 seconds, for at most 165/225 seconds total.
 Both are clamped to the remaining attempt/global budget, preserving cleanup.
+On macOS, recognize SQL Server's fatal startup banner even while its crash
+collector keeps the container running, and proceed to the existing SQL retry.
 
 Docker diagnostics request only the last 30 minutes and at most 5000 lines,
 within 20 seconds. Redacted output retains 32768-character head/tail excerpts
@@ -678,6 +680,20 @@ class SqlSetup:
                 f"SQL container exited before readiness (status={current.status}, "
                 f"exit={current.exit_code}, OOMKilled={current.oom_killed})"
             )
+        if self.args.colima:
+            startup = self.docker_command(
+                "logs",
+                "--tail",
+                "5000",
+                current.identifier,
+                timeout=10,
+                deadline=deadline,
+            )
+            fatal = "This program has encountered a fatal error and cannot continue running"
+            if fatal in startup.output:
+                raise SetupFailure(
+                    "SQL Server crashed during startup; crash collector is still running"
+                )
         probe = self.sql("SELECT 1", deadline=deadline)
         if probe.returncode in (126, 127):
             raise SetupFailure("Required sqlcmd executable is unavailable", retryable=False)
