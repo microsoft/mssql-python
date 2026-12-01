@@ -105,6 +105,7 @@ class AsyncCoreConnection(Protocol):
 
 class PyCoreModule(Protocol):
     __name__: str
+    BulkCopyJson: Callable[[str], object]
     PyCoreConnection: type[CoreConnection]
     PyCoreCursor: type[CoreCursor]
     PyAsyncConnection: type[AsyncCoreConnection]

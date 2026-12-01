@@ -76,6 +76,91 @@ def _run_arrow_budget_script(conn_str, script, *args):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("column_size", [0, 1, 4000])
+@pytest.mark.parametrize("method", ["arrow", "arrow_batch", "arrow_reader"])
+def test_native_json_arrow_streams_text_with_small_metadata(conn_str, column_size, method):
+    """Interpose JSON metadata over real wide-text SQLGetData in an isolated process."""
+    _require_arrow_interposition()
+    _run_arrow_budget_script(
+        conn_str,
+        r"""
+        import ctypes
+        import json
+        import pyarrow as pa
+        from mssql_python import SQL_SS_JSON, ddbc_bindings as ddbc
+
+        column_size, method = int(sys.argv[1]), sys.argv[2]
+        callback = ctypes.WINFUNCTYPE if os.name == "nt" else ctypes.CFUNCTYPE
+        short_pointer = ctypes.POINTER(ctypes.c_short)
+        describe_type = callback(
+            ctypes.c_short, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_void_p,
+            ctypes.c_short, short_pointer, short_pointer,
+            ctypes.POINTER(ctypes.c_size_t), short_pointer, short_pointer,
+        )
+        data_type = callback(
+            ctypes.c_short, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_short,
+            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(ctypes.c_ssize_t),
+        )
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            conn.setdecoding(mssql_python.SQL_CHAR, encoding="utf-8", ctype=mssql_python.SQL_CHAR)
+            addresses = ddbc.module._arrow_test_pointer_addresses
+            describe_pointer = ctypes.c_void_p.from_address(addresses["SQLDescribeCol_ptr"])
+            data_pointer = ctypes.c_void_p.from_address(addresses["SQLGetData_ptr"])
+            original_describe, original_data = describe_pointer.value, data_pointer.value
+            describe, get_data = describe_type(original_describe), data_type(original_data)
+            ctypes_seen = []
+
+            @describe_type
+            def describe_json(stmt, ordinal, name, size, name_length, sql_type, width, scale, nullable):
+                result = describe(stmt, ordinal, name, size, name_length, sql_type, width, scale, nullable)
+                if result in (0, 1) and ordinal == 1:
+                    sql_type[0] = SQL_SS_JSON
+                    width[0] = column_size
+                return result
+
+            @data_type
+            def read_json(stmt, ordinal, ctype, buffer, length, indicator):
+                if ordinal == 1:
+                    ctypes_seen.append(ctype)
+                return get_data(stmt, ordinal, ctype, buffer, length, indicator)
+
+            text = json.dumps({"text": "\u03bb\U0001f600" * 6000, "escaped": "\0"}, ensure_ascii=False)
+            try:
+                describe_pointer.value = ctypes.cast(describe_json, ctypes.c_void_p).value
+                data_pointer.value = ctypes.cast(read_json, ctypes.c_void_p).value
+                with conn.cursor() as cur:
+                    cur.json_output = "objects"
+                    cur.execute(
+                        "SELECT CAST(? AS NVARCHAR(MAX)) AS doc, 0 AS id "
+                        "UNION ALL SELECT NULL, 1 UNION ALL SELECT N'[]', 2 ORDER BY id", text
+                    )
+                    assert cur._column_sql_types[0] == SQL_SS_JSON
+                    schema_only = cur.arrow_batch(0)
+                    assert schema_only.num_rows == 0
+                    assert schema_only.schema.field("doc").type == pa.large_string()
+                    if method == "arrow":
+                        result = cur.arrow(batch_size=2)
+                    elif method == "arrow_reader":
+                        with cur.arrow_reader(batch_size=2) as reader:
+                            result = reader.read_all()
+                    else:
+                        batches = [cur.arrow_batch(2), cur.arrow_batch(2)]
+                        result = pa.Table.from_batches(batches)
+                    assert result.column("doc").to_pylist() == [text, None, "[]"]
+                    assert result.column("id").to_pylist() == [0, 1, 2]
+                    assert ctypes_seen and set(ctypes_seen) == {-8}, ctypes_seen
+                    cur.execute("SELECT CAST(NULL AS NVARCHAR(MAX)) AS doc WHERE 1=0")
+                    empty = cur.arrow()
+                    assert empty.num_rows == 0
+                    assert empty.schema.field("doc").type == pa.large_string()
+            finally:
+                describe_pointer.value, data_pointer.value = original_describe, original_data
+        """,
+        str(column_size),
+        method,
+    )
+
+
 def test_wide_lob_probe_respects_native_budget(conn_str):
     from mssql_python import ddbc_bindings as ddbc
 

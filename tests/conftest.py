@@ -82,3 +82,28 @@ def cursor(db_connection):
     cursor = db_connection.cursor()
     yield cursor
     cursor.close()
+
+
+@pytest.fixture
+def qualified_bulk_runtime():
+    from mssql_python import cursor as cursor_module
+
+    if not cursor_module._BULKCOPY_JSON_RUNTIME_QUALIFIED:
+        pytest.skip("Requires a runtime qualified for JSON bulk and fail-fast source handling")
+
+
+@pytest.fixture
+def json_bulk_connection(qualified_bulk_runtime, conn_str):
+    from mssql_python import ProgrammingError
+
+    if not conn_str:
+        pytest.skip("DB_CONNECTION_STRING not set")
+    with connect(conn_str, autocommit=True) as connection:
+        with connection.cursor() as cursor:
+            try:
+                cursor.execute("SELECT CAST(N'{}' AS JSON) OPTION (RECOMPILE)")
+            except ProgrammingError as error:
+                if "Type JSON is not a defined system type" not in str(error):
+                    raise
+                pytest.skip("The test server does not support native JSON")
+        yield connection
