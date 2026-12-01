@@ -9,7 +9,8 @@ of times with a chosen SQLSTATE: the direct entry point returns SQL_ERROR for ch
 raise, and the prepared one raises the mapped error itself, as the native execute does. The
 retry module's sleep and random seams are replaced so nothing sleeps and every delay sequence
 is asserted exactly. Neither the db_connection nor the cursor fixture is requested, so the file
-runs with DB_CONNECTION_STRING unset.
+runs with DB_CONNECTION_STRING unset. test_043_cursor_retry_live.py covers a real query timeout,
+the second prepare on a fresh handle and autocommit off against a server.
 """
 
 import decimal
