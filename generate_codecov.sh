@@ -64,6 +64,9 @@ python -m pytest -v "$@" \
 # Convert Python coverage to LCOV format (restrict to repo only)
 echo "[ACTION] Converting Python coverage to LCOV"
 coverage lcov -o python-coverage.info --include="mssql_python/*"
+# coverage.py 7.18 can place FN on a docstring with no DA entry. LCOV 2.4
+# cannot categorize that location; use the first executable line in the range.
+python eng/scripts/normalize_python_lcov.py python-coverage.info
 
 echo "==================================="
 echo "[STEP 3] Processing C++ coverage (Clang/LLVM)"

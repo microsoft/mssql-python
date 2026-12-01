@@ -39,9 +39,13 @@ from uuid import UUID
 import mssql_python
 import pyarrow.compute as pc
 
-def wide_query(sql_type, columns, count=8192, identifiers=False, extra=""):
+# Three-byte UTF-8 characters cross the Arrow byte budget with fewer ODBC rows.
+ROW_COUNT = 2560
+PAYLOAD = "\\u0800" * 4000
+
+def wide_query(sql_type, columns, count=ROW_COUNT, identifiers=False, extra=""):
     payload = ", ".join(
-        f"CAST(REPLICATE(N'A', 4000) AS {sql_type}) AS c{i}" for i in range(columns)
+        f"CAST(REPLICATE(NCHAR(2048), 4000) AS {sql_type}) AS c{i}" for i in range(columns)
     )
     return f'''
         WITH digits(d) AS (
@@ -57,7 +61,7 @@ def wide_query(sql_type, columns, count=8192, identifiers=False, extra=""):
 
 def check_payload(value, columns, offset=0):
     for column in range(offset, offset + columns):
-        assert pc.all(pc.equal(value.column(column), "A" * 4000)).as_py()
+        assert pc.all(pc.equal(value.column(column), PAYLOAD)).as_py()
 
 """
 
@@ -141,10 +145,10 @@ def test_arrow_native_budget_lossless_batches(conn_str, sql_type, method, column
                 cur.execute(wide_query(sql_type, columns))
                 if method == "arrow":
                     value = cur.arrow()
-                    assert value.num_rows == 8192
+                    assert value.num_rows == ROW_COUNT
                     check_payload(value, columns)
                     if columns == 7:
-                        assert value.nbytes == 229841920
+                        assert value.nbytes == 215185600, value.nbytes
                     else:
                         assert value.nbytes > 256 * 1024 * 1024
                         assert len(value.column(0).chunks) > 1
@@ -154,10 +158,10 @@ def test_arrow_native_budget_lossless_batches(conn_str, sql_type, method, column
                     total_bytes = 0
                     first = True
                     while True:
-                        value = cur.arrow_batch(8192)
+                        value = cur.arrow_batch(ROW_COUNT)
                         count = value.num_rows
                         if first:
-                            assert count == 8192 if columns == 7 else 0 < count < 8192
+                            assert count == ROW_COUNT if columns == 7 else 0 < count < ROW_COUNT
                             first = False
                         if not count:
                             break
@@ -167,9 +171,9 @@ def test_arrow_native_budget_lossless_batches(conn_str, sql_type, method, column
                         assert value.nbytes <= 256 * 1024 * 1024
                         assert cur.rownumber == total - 1
                         del value
-                    assert total == 8192
+                    assert total == ROW_COUNT
                     if columns == 7:
-                        assert total_bytes == 229841920
+                        assert total_bytes == 215185600, total_bytes
                     else:
                         assert total_bytes > 256 * 1024 * 1024
                 assert cur.fetchone() is None
@@ -189,7 +193,7 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
         """
         sql_type = sys.argv[1]
         remaining = sys.argv[2]
-        row_count = 8192
+        row_count = ROW_COUNT
         extra = '''
             , CAST('123.45' AS DECIMAL(10,2)) amount
             , CAST('2025-01-02' AS DATE) day
@@ -200,7 +204,7 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
         '''
         def check_row(row, expected):
             assert row[0] == expected
-            assert all(value == "A" * 4000 for value in row[1:10])
+            assert all(value == PAYLOAD for value in row[1:10])
             assert row[10] == Decimal("123.45")
             assert row[11] == date(2025, 1, 2)
             assert row[12] == UUID("58185E0D-3A91-44D8-BC46-7107217E0A6D")
@@ -213,7 +217,7 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
                 cur.execute(
                     wide_query(sql_type, 9, count=row_count, identifiers=True, extra=extra)
                 )
-                first = cur.arrow_batch(8192)
+                first = cur.arrow_batch(ROW_COUNT)
                 n = first.num_rows
                 assert 0 < n < row_count
                 assert first.column(0).to_pylist() == list(range(1, n + 1))
@@ -287,7 +291,7 @@ def test_arrow_native_budget_pending_scroll_skip(conn_str, sql_type):
                 cur.execute(wide_query(sql_type, 9, identifiers=True))
                 first = cur.arrow_batch(8192)
                 position = first.num_rows
-                assert 0 < position < 8192
+                assert 0 < position < ROW_COUNT
                 del first
                 cur.scroll(0)
                 cur.skip(0)
@@ -319,8 +323,8 @@ def test_arrow_native_budget_pending_scroll_skip(conn_str, sql_type):
                 position += 2
                 del rows
                 assert cur.rownumber == position - 1
-                cur.skip(8192 - position)
-                assert cur.rownumber == 8191
+                cur.skip(ROW_COUNT - position)
+                assert cur.rownumber == ROW_COUNT - 1
                 assert cur.fetchone() is None
                 try:
                     cur.scroll(1)
@@ -344,7 +348,7 @@ def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
         from mssql_python import ddbc_bindings as ddbc
         from mssql_python.constants import ConstantsDDBC as C
         sql_type = sys.argv[1]
-        row_count = 8192
+        row_count = ROW_COUNT
         unsupported = (
             (C.SQL_FETCH_RELATIVE.value, 0), (C.SQL_FETCH_RELATIVE.value, 1),
             (C.SQL_FETCH_RELATIVE.value, 67), (C.SQL_FETCH_RELATIVE.value, -1),
@@ -396,7 +400,7 @@ def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
                 assert ddbc.DDBCSQLSetStmtAttr(
                     cur.hstmt, C.SQL_ATTR_QUERY_TIMEOUT.value, 0
                 ) in (0, 1)
-                assert get_data(cur, 3) == [position, "A" * 4000, "A" * 4000]
+                assert get_data(cur, 3) == [position, PAYLOAD, PAYLOAD]
                 try:
                     get_data(cur, 11)
                 except RuntimeError as exc:
@@ -405,7 +409,7 @@ def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
                     raise AssertionError("Invalid prefix count was accepted")
                 row = get_data(cur, 10)
                 assert row[0] == position
-                assert row[1:] == ["A" * 4000] * 9
+                assert row[1:] == [PAYLOAD] * 9
                 del row
                 row = []
                 assert ddbc.DDBCSQLFetchScroll(
@@ -413,7 +417,7 @@ def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
                 ) in (0, 1)
                 position += 1
                 assert row[0] == position
-                assert row[1:] == ["A" * 4000] * 9
+                assert row[1:] == [PAYLOAD] * 9
                 del row
                 assert cur.fetchone()[0] == position + 1
                 position += 1
@@ -437,7 +441,7 @@ def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
                 ) in (0, 1)
                 position += 1
                 assert row[0] == position
-                assert row[1:] == ["A" * 4000] * 9
+                assert row[1:] == [PAYLOAD] * 9
                 del row
                 # NEXT ignores its offset, and a nonempty output suppresses materialization.
                 for offset in (0, 1, 67, -1, 123):
@@ -481,7 +485,7 @@ def test_arrow_native_budget_pending_fetchall_after_raw_fetch(conn_str, sql_type
         from mssql_python import ddbc_bindings as ddbc
         from mssql_python.constants import ConstantsDDBC as C
         sql_type = sys.argv[1]
-        row_count = 8192
+        row_count = ROW_COUNT
         with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
             with conn.cursor() as cur:
                 cur.execute(wide_query(sql_type, 9, count=row_count, identifiers=True))
@@ -498,7 +502,7 @@ def test_arrow_native_budget_pending_fetchall_after_raw_fetch(conn_str, sql_type
                 assert row == [position]
                 rows = cur.fetchall()
                 assert [row[0] for row in rows] == list(range(position + 1, row_count + 1))
-                assert all(all(value == "A" * 4000 for value in row[1:]) for row in rows)
+                assert all(all(value == PAYLOAD for value in row[1:]) for row in rows)
                 del rows
                 assert cur.fetchone() is None
         """,
@@ -553,17 +557,17 @@ def test_arrow_native_budget_resumes_partial_lob(conn_str, recovery):
         conn_str,
         """
         recovery = sys.argv[1]
-        query = wide_query("nvarchar(max)", 7, count=6002, identifiers=True)
+        query = wide_query("nvarchar(max)", 7, count=2002, identifiers=True)
         query = query.replace(
-            "CAST(REPLICATE(N'A', 4000) AS nvarchar(max)) AS c0",
-            "CASE WHEN id = 6001 THEN REPLICATE(CAST(N'A' AS nvarchar(max)), "
-            "40 * 1024 * 1024) ELSE CAST(REPLICATE(N'A', 4000) AS nvarchar(max)) END AS c0"
+            "CAST(REPLICATE(NCHAR(2048), 4000) AS nvarchar(max)) AS c0",
+            "CASE WHEN id = 2001 THEN REPLICATE(CAST(N'A' AS nvarchar(max)), "
+            "40 * 1024 * 1024) ELSE CAST(REPLICATE(NCHAR(2048), 4000) AS nvarchar(max)) END AS c0"
         )
         with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
             with conn.cursor() as cur:
                 cur.execute(query)
                 first = cur.arrow_batch(8192)
-                assert first.num_rows == 6000
+                assert first.num_rows == 2000
                 del first
                 if recovery != "arrow_batch":
                     if recovery == "raw_fetch":
@@ -574,22 +578,22 @@ def test_arrow_native_budget_resumes_partial_lob(conn_str, recovery):
                         assert ddbc.DDBCSQLGetData(
                             cur.hstmt, 1, prefix, "utf-16le", "utf-16le", C.SQL_WCHAR.value
                         ) in (0, 1)
-                        assert prefix == [6001]
+                        assert prefix == [2001]
                         row = []
                         assert ddbc.DDBCSQLGetData(
                             cur.hstmt, 8, row, "utf-16le", "utf-16le", C.SQL_WCHAR.value
                         ) in (0, 1)
                     else:
                         row = cur.fetchone()
-                    assert row[0] == 6001
+                    assert row[0] == 2001
                     assert len(row[1]) == 40 * 1024 * 1024
                     assert row[1].count("A") == len(row[1])
-                    assert all(value == "A" * 4000 for value in row[2:])
+                    assert all(value == PAYLOAD for value in row[2:])
                     del row
-                    assert cur.fetchone()[0] == 6002
+                    assert cur.fetchone()[0] == 2002
                 else:
                     batch = cur.arrow_batch(8192)
-                    assert batch.column(0).to_pylist() == [6001, 6002]
+                    assert batch.column(0).to_pylist() == [2001, 2002]
                     value = batch.column(1)[0].as_py()
                     assert len(value) == 40 * 1024 * 1024
                     assert value.count("A") == len(value)
@@ -660,7 +664,7 @@ def test_arrow_native_budget_pending_reset_cleanup(conn_str, sql_type, operation
         """
         sql_type = sys.argv[1]
         operation = sys.argv[2]
-        row_count = 8192
+        row_count = ROW_COUNT
         with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
             with conn.cursor() as cur:
                 cur.execute(wide_query(sql_type, 9, count=row_count) + "; SELECT 42 AS answer")
@@ -707,7 +711,7 @@ def test_arrow_native_budget_pending_set_attr_autocommit(conn_str, sql_type, aut
                 with conn.cursor() as cur:
                     cur.execute(wide_query(sql_type, 9, identifiers=True))
                     first = cur.arrow_batch(8192)
-                    assert 0 < first.num_rows < 8192
+                    assert 0 < first.num_rows < ROW_COUNT
                     del first
                     if generic:
                         conn._conn.set_attr(
@@ -749,7 +753,7 @@ def test_arrow_native_budget_idempotent_autocommit_preserves_rows(conn_str, auto
                 cur.execute(wide_query("nvarchar(4000)", 9, identifiers=True))
                 first = cur.arrow_batch(8192)
                 count = first.num_rows
-                assert 0 < count < 8192
+                assert 0 < count < ROW_COUNT
                 assert first.column(0).to_pylist() == list(range(1, count + 1))
                 del first
 
@@ -762,7 +766,7 @@ def test_arrow_native_budget_idempotent_autocommit_preserves_rows(conn_str, auto
                 while rows := cur.fetchmany(64):
                     assert [row[0] for row in rows] == list(range(next_id, next_id + len(rows)))
                     next_id += len(rows)
-                assert next_id == 8193
+                assert next_id == ROW_COUNT + 1
         """,
         str(autocommit),
     )

@@ -26,6 +26,42 @@ ARTIFACT = {
 }
 
 
+def test_python_lcov_function_docstrings_render(tmp_path):
+    if not shutil.which("genhtml"):
+        pytest.skip("requires genhtml")
+    source = tmp_path / "example.py"
+    source.write_text(
+        'def covered():\n    """Covered function."""\n    return 42\n\n'
+        'def uncovered():\n    """Uncovered function."""\n    return 0\n\ncovered()\n',
+        encoding="utf-8",
+    )
+    for args in (
+        ["coverage", "run", "--rcfile=/dev/null", str(source)],
+        ["coverage", "lcov", "--rcfile=/dev/null", "-o", "python.info"],
+    ):
+        subprocess.run([sys.executable, "-m", *args], cwd=tmp_path, check=True, capture_output=True)
+    report = (tmp_path / "python.info").read_text(encoding="utf-8")
+    for record in ("LF:5", "LH:4", "FNF:2", "FNH:1"):
+        assert record in report.splitlines()
+    normalizer = WORKFLOW.parents[2] / "eng" / "scripts" / "normalize_python_lcov.py"
+    subprocess.run(
+        [sys.executable, str(normalizer), str(tmp_path / "python.info")],
+        check=True,
+        capture_output=True,
+    )
+    normalized = (tmp_path / "python.info").read_text(encoding="utf-8")
+    assert [line for line in report.splitlines() if not line.startswith("FN:")] == [
+        line for line in normalized.splitlines() if not line.startswith("FN:")
+    ]
+    subprocess.run(
+        ["genhtml", "python.info", "--output-directory", "html", "--quiet"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    assert (tmp_path / "html" / "index.html").is_file()
+
+
 def _build(build_id=174262, sha=SHA, pr="779", branch="refs/pull/779/merge", definition=2128):
     return {
         "id": build_id,
