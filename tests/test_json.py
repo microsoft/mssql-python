@@ -1487,6 +1487,13 @@ def test_bulk_json_native_snapshots_and_mutable_legacy_cells(json_bulk_connectio
     snapshot = Json(original)
     original["value"] = 99
     mutable = {"value": 0}
+    original_dumps = json.dumps
+
+    def serialize_legacy(value, *args, **kwargs):
+        assert value is mutable
+        return original_dumps(value, *args, **kwargs)
+
+    legacy_dumps = Mock(side_effect=serialize_legacy)
 
     def rows():
         for index in range(3):
@@ -1498,7 +1505,7 @@ def test_bulk_json_native_snapshots_and_mutable_legacy_cells(json_bulk_connectio
         try:
             with monkeypatch.context() as patch:
                 patch.setattr(json, "loads", Mock(side_effect=AssertionError("No parse")))
-                patch.setattr(json, "dumps", Mock(side_effect=AssertionError("No reserialization")))
+                patch.setattr(json, "dumps", legacy_dumps)
                 result = cursor.bulkcopy(
                     table,
                     rows(),
@@ -1507,6 +1514,7 @@ def test_bulk_json_native_snapshots_and_mutable_legacy_cells(json_bulk_connectio
                     use_internal_transaction=True,
                 )
             assert result["rows_copied"] == 3
+            assert legacy_dumps.call_count == 3
             cursor.execute(
                 f"SELECT id, JSON_VALUE(doc, '$.value'), JSON_VALUE(legacy, '$.value') "
                 f"FROM {table} ORDER BY id"
