@@ -663,6 +663,41 @@ before releasing its buffers. `executemany()` and `setinputsizes()` overrides
 for statements containing TVPs are not supported. The `mssql-odbc` provider does
 not currently support this ODBC TVP path.
 
+### Native JSON columns in synchronous TVPs
+
+Declare a JSON column with `SQL_JSON` and pass `Json(...)` snapshots or `None`
+for its cells. The server table type must already exist, for example
+`CREATE TYPE dbo.DocumentBatch AS TABLE (id int, doc json)`:
+
+```python
+from mssql_python import Json, TableValuedParameter, SQL_INTEGER, SQL_JSON
+
+documents = TableValuedParameter(
+    "dbo.DocumentBatch",
+    [("id", SQL_INTEGER), ("doc", SQL_JSON)],
+    [(1, Json({"tags": ["new"], "optional": None})), (2, Json('{"ready":true}')), (3, None)],
+)
+cursor.execute("SELECT id, doc FROM ?", documents)
+```
+
+This uses **native JSON ODBC child-column binding**, not an NVARCHAR fallback.
+It requires a JSON-TVP-capable `msodbcsql18` provider and a server with native JSON
+support. The bundled released provider does not currently support this binding;
+unsupported-driver errors retain their ODBC diagnostics. Successful scalar JSON
+binding alone does not establish a provider's JSON TVP capability.
+
+JSON size and scale must be omitted or zero. Bare dictionaries, lists and strings
+are rejected for JSON cells: use `Json(...)` explicitly. `Json(dict/list)` is
+serialized once at construction; `Json(str)` is already serialized and is not
+parsed or serialized again. Only bare `None` represents SQL NULL. The server
+validates serialized JSON, including the object/array root requirement.
+
+The existing lazy-row and large-cell streaming rules apply. Caller rows and
+snapshots are not modified. Native JSON results use the existing execution-scoped
+`cursor.json_output` policy (text by default, objects opt-in) and converter
+precedence. This does not add async TVP support or `callproc()` TVP parameters;
+invoke procedures with `execute("EXEC ...", documents)` instead.
+
 ## Cancelling a synchronous query
 
 `cursor.cancel()` requests cancellation of that cursor's active synchronous

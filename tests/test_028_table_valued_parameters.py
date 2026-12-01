@@ -1,6 +1,7 @@
 """Live SQL Server coverage for explicit TVPs and synchronous ODBC streaming."""
 
 import datetime
+import json
 import os
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import uuid
 import weakref
 from collections import UserList
 from decimal import Decimal, localcontext
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,6 +19,7 @@ from mssql_python import (
     OperationalError,
     NotSupportedError,
     TableValuedParameter,
+    Json,
     connect,
     SQL_INTEGER,
     SQL_CHAR,
@@ -33,6 +36,7 @@ from mssql_python import (
     SQL_TYPE_TIME,
     SQL_TYPE_TIMESTAMP,
     SQL_GUID,
+    SQL_JSON,
 )
 from mssql_python.constants import ConstantsDDBC
 from test_023_ssh_tunnel_gil_release import (
@@ -425,6 +429,193 @@ def test_column_sequences_match_public_contract(container):
     value = TableValuedParameter("Items", columns, [])
     assert value.columns == (("id", SQL_INTEGER, 10, 0), ("label", SQL_WVARCHAR, 100, 0))
     assert columns == container([("id", SQL_INTEGER), ("label", SQL_WVARCHAR, 100)])
+
+
+def test_json_column_contract():
+    snapshot = Json({"v": [None, True]})
+    row = [snapshot]
+    for column in (("doc", SQL_JSON), ("doc", SQL_JSON, 0), ("doc", SQL_JSON, 0, 0)):
+        value = TableValuedParameter("Documents", [column], [row])
+        assert value._validate_row(row, 0) is row
+        assert row[0] is snapshot
+        assert value._validate_row((None,), 1) == (None,)
+        for invalid in ("{}", {}, [], b"{}", 244):
+            with pytest.raises(TypeError, match="row 2, column doc"):
+                value._validate_row((invalid,), 2)
+    for column in (("doc", SQL_JSON, 1), ("doc", SQL_JSON, 0, 1)):
+        with pytest.raises(ValueError, match="size and scale"):
+            TableValuedParameter("Documents", [column], [])
+    text = TableValuedParameter("Documents", [("doc", SQL_WVARCHAR, 0)], [])
+    with pytest.raises(TypeError, match="incompatible Python value"):
+        text._validate_row((snapshot,), 0)
+
+
+@pytest.fixture
+def json_tvp_schema(request):
+    if os.environ.get("MSSQL_TEST_NATIVE_JSON") != "1":
+        pytest.skip("Set MSSQL_TEST_NATIVE_JSON=1 with a qualified JSON provider and server")
+    cursor = request.getfixturevalue("cursor")
+    cursor.execute("SELECT CAST(N'{}' AS JSON) OPTION (RECOMPILE)")
+    assert cursor._column_sql_types == [SQL_JSON], "Provider must report native JSON"
+    schema = request.getfixturevalue("tvp_schema")
+    connection = request.getfixturevalue("db_connection")
+    cursor.execute(f"CREATE TYPE [{schema}].Documents AS TABLE (id int, doc json)")
+    cursor.execute(f"""
+        CREATE PROCEDURE [{schema}].EchoJson @items [{schema}].Documents READONLY
+        AS BEGIN
+            SET NOCOUNT ON;
+            INSERT INTO [{schema}].Calls VALUES (1);
+            SELECT id, doc FROM @items ORDER BY id;
+            SELECT COUNT_BIG(*) FROM @items;
+        END
+        """)
+    connection.commit()
+    try:
+        yield schema
+    finally:
+        cursor.execute(f"DROP PROCEDURE [{schema}].EchoJson")
+        cursor.execute(f"DROP TYPE [{schema}].Documents")
+        connection.commit()
+
+
+def json_items(schema, rows):
+    return TableValuedParameter(
+        "Documents", [("id", SQL_INTEGER), ("doc", SQL_JSON)], rows, schema=schema
+    )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("mode", ["text", "objects"])
+def test_json_tvp_snapshots_null_lob_results_and_reuse(
+    json_tvp_schema, cursor, monkeypatch, empty, mode
+):
+    source = {"v": [None, True, "\U0001f600" * 17000]}
+    snapshot = Json(source)
+    source["v"].append("not in snapshot")
+    rows = (
+        []
+        if empty
+        else [
+            [1, snapshot],
+            [2, None],
+            [3, Json("[]")],
+            [4, Json(' \n{"key":1,"escaped":"\\u0000\\u03bb"}\t')],
+        ]
+    )
+    value = json_items(json_tvp_schema, rows)
+    for _ in range(2):
+        cursor.json_output = mode
+        dumps, loads = Mock(wraps=json.dumps), Mock(wraps=json.loads)
+        with monkeypatch.context() as patch:
+            patch.setattr(json, "dumps", dumps)
+            patch.setattr(json, "loads", loads)
+            cursor.execute(f"EXEC [{json_tvp_schema}].EchoJson %(items)s", {"items": value})
+            cursor.json_output = "objects" if mode == "text" else "text"
+            assert cursor._column_sql_types == [SQL_INTEGER, SQL_JSON]
+            result = cursor.fetchall()
+            dumps.assert_not_called()
+            assert loads.call_count == (3 if mode == "objects" and not empty else 0)
+            assert cursor.nextset()
+            assert cursor.fetchval() == len(rows)
+            assert cursor.nextset() is False
+        expected = [None if row[1] is None else json.loads(row[1]._text) for row in rows]
+        actual = [
+            json.loads(row[1]) if mode == "text" and row[1] is not None else row[1]
+            for row in result
+        ]
+        assert actual == expected
+        if not empty:
+            assert rows[0][1] is snapshot
+            assert rows[3][1]._text.startswith(" \n")
+    cursor.json_output = "text"
+    assert cursor.execute(f"SELECT COUNT(*) FROM [{json_tvp_schema}].Calls").fetchval() == 2
+
+
+def test_json_tvp_generator_bounded_and_mixed_parameters(json_tvp_schema, cursor):
+    live = weakref.WeakSet()
+    seen = []
+
+    class LiveRow(list):
+        __hash__ = object.__hash__
+
+    def rows():
+        for i in range(1000):
+            row = LiveRow((i, Json({"n": i})))
+            live.add(row)
+            assert len(live) <= 2, "The driver retained earlier JSON rows"
+            seen.append(i)
+            yield row
+
+    value = json_items(json_tvp_schema, rows())
+    assert seen == []
+    cursor.execute(f"EXEC [{json_tvp_schema}].EchoJson ?", value)
+    assert [json.loads(row[1])["n"] for row in cursor.fetchall()] == list(range(1000))
+    assert cursor.nextset()
+    assert cursor.fetchval() == 1000
+    assert cursor.nextset() is False
+    assert len(seen) == 1000 and not live
+    assert cursor.execute(f"SELECT COUNT(*) FROM [{json_tvp_schema}].Calls").fetchval() == 1
+    scalar = Json({"large": "\U0001f600" * 5000})
+    cursor.execute(
+        "SELECT a.doc, b.doc, ? FROM ? AS a CROSS JOIN ? AS b",
+        scalar,
+        json_items(json_tvp_schema, [(1, Json({}))]),
+        json_items(json_tvp_schema, [(2, None)]),
+    )
+    row = cursor.fetchone()
+    assert cursor._column_sql_types == [SQL_JSON, SQL_JSON, SQL_JSON]
+    assert json.loads(row[0]) == {} and row[1] is None
+    assert json.loads(row[2]) == json.loads(scalar._text)
+
+
+@pytest.mark.parametrize("failure", ["source", "cell", "syntax", "null-root"])
+def test_json_tvp_failure_preserves_error_and_recovers(json_tvp_schema, cursor, failure):
+    error = ValueError("JSON row source failed")
+
+    def rows():
+        yield 1, Json({})
+        if failure == "source":
+            raise error
+        yield 2, {"cell": {}, "syntax": Json("{"), "null-root": Json("null")}[failure]
+
+    expected_error = {"source": ValueError, "cell": TypeError}.get(failure, DatabaseError)
+    with pytest.raises(expected_error) as caught:
+        cursor.execute(f"EXEC [{json_tvp_schema}].EchoJson ?", json_items(json_tvp_schema, rows()))
+    if failure == "source":
+        assert caught.value is error
+    assert cursor.execute("SELECT 42").fetchval() == 42
+    assert cursor.execute(f"SELECT COUNT(*) FROM [{json_tvp_schema}].Calls").fetchval() == 0
+    cursor.execute("SELECT doc FROM ?", json_items(json_tvp_schema, [(3, Json([]))]))
+    assert cursor.fetchval() == "[]"
+
+
+@pytest.mark.skipif(
+    os.environ.get("MSSQL_TEST_NATIVE_JSON") == "1",
+    reason="Unsupported JSON TVP binding requires the shipped driver, not the preview",
+)
+def test_json_tvp_unsupported_bind_does_not_consume_or_fallback(cursor, tvp_schema):
+    from mssql_python import get_native_provider_info
+
+    if get_native_provider_info()["id"] != "msodbcsql18":
+        pytest.skip("Tests classic driver's native JSON binding, not alternate-provider guard")
+    seen = []
+
+    def rows():
+        seen.append(1)
+        yield 1, Json({})
+
+    value = TableValuedParameter(
+        "Items", [("id", SQL_INTEGER), ("label", SQL_JSON)], rows(), schema=tvp_schema
+    )
+    with pytest.raises(NotSupportedError) as caught:
+        cursor.execute(f"EXEC [{tvp_schema}].CountRows ?", value)
+    assert caught.value.sqlstate == "HY004"
+    assert "does not support native JSON binding" in str(caught.value)
+    assert caught.value.ddbc_error
+    assert seen == []
+    assert cursor.execute(f"SELECT COUNT(*) FROM [{tvp_schema}].Calls").fetchval() == 0
+    cursor.execute(f"EXEC [{tvp_schema}].CountRows ?", items(tvp_schema, [(1, "recovered")]))
+    assert tuple(cursor.fetchone()) == (1, 1)
 
 
 def test_row_sequences_match_public_contract(cursor, tvp_schema):

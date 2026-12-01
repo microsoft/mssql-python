@@ -7,6 +7,7 @@ from typing import Any, ClassVar, TypeAlias, cast
 from uuid import UUID
 
 from .constants import ConstantsDDBC as SQL
+from .json import Json
 
 _TVPColumn: TypeAlias = tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int]
 _TVPRow: TypeAlias = list[Any] | tuple[Any, ...]
@@ -21,6 +22,7 @@ class TableValuedParameter:
     Columns are ``(name, sql_type[, size_or_precision[, scale]])`` tuples.
     Variable-length columns require a size (0 means MAX); DECIMAL/NUMERIC
     require precision and scale. Temporal scale defaults to 7.
+    JSON columns accept ``Json`` or ``None``; size and scale must be omitted or zero.
     ``type_name`` accepts an unquoted ``schema.Type`` or a type name with the
     separate ``schema`` keyword (default ``dbo``). Binding is positional.
     """
@@ -81,6 +83,8 @@ class TableValuedParameter:
                 raise TypeError(f"TVP column {name}: size and scale must be integers")
             if not 0 <= size <= 2147483647 or scale < 0:
                 raise ValueError(f"TVP column {name}: invalid size or scale")
+            if sql_type == SQL.SQL_JSON.value and (size or scale):
+                raise ValueError(f"TVP column {name}: JSON size and scale must be zero")
             if numeric and not (1 <= size <= 38 and 0 <= scale <= size):
                 raise ValueError(
                     f"TVP column {name}: require 1 <= precision <= 38 and scale <= precision"
@@ -166,6 +170,7 @@ class TableValuedParameter:
         93: datetime,
         -155: datetime,
         -11: UUID,
+        SQL.SQL_JSON.value: Json,
     }
     _sizes: ClassVar[dict[int, int]] = {
         -7: 1,
