@@ -78,6 +78,9 @@ def test_checked_fetch_buffer_preconditions(item_size, terminator):
         "repeat-cleanup",
         "lob",
         "compact-wide",
+        "compact-large",
+        "compact-boundary",
+        "compact-partial",
         "compact-medium",
         "compact-small-dense",
         "compact-warning",
@@ -165,6 +168,10 @@ def _run_case(case):
         count = 1207
     if case == "compact-small-dense":
         count = 1
+    if case == "compact-large":
+        count = 5000
+    if case in ("compact-boundary", "compact-partial"):
+        count = 8 if case == "compact-boundary" else 7
 
     def install(name, args, handler):
         pointer = pointers[name]
@@ -336,7 +343,7 @@ def _run_case(case):
         elif case == "lob":
             columns += ["CAST(REPLICATE(CAST(N'y' AS nvarchar(max)), 12000) AS nvarchar(max))"]
             expected += ["y" * 12000]
-        elif case == "compact-wide":
+        elif case in ("compact-wide", "compact-large", "compact-boundary", "compact-partial"):
             columns = ["CAST('x' AS varchar(8000))"] * 8
             expected = ["x"] * 8
         elif case == "compact-medium":
@@ -486,7 +493,14 @@ def _run_case(case):
                         assert tuple(sibling.fetchone()) == (42,)
                 return
 
-            if case.startswith("compact-") or case in (
+            if case in (
+                "compact-wide",
+                "compact-large",
+                "compact-boundary",
+                "compact-partial",
+                "compact-medium",
+                "compact-small-dense",
+                "compact-warning",
                 "wide",
                 "narrow",
                 "unicode",
@@ -513,30 +527,39 @@ def _run_case(case):
                 initial = max(1, min(100, 1024 * 1024 // row_bytes))
                 assert rowsets[0] == initial
                 assert initial * row_bytes <= 1024 * 1024 or initial == 1
-                sparse_narrow = case == "narrow" and sys.platform != "win32"
-                if case in (
-                    "compact-wide",
-                    "compact-small-dense",
-                    "compact-warning",
-                    "mixed",
-                    "oversized-row",
-                ) or (sparse_narrow):
-                    assert all(size == initial for size in fetches)
-                    assert len(fetches) == (count + initial - 1) // initial + 2
-                    assert len(bindings) == 2 * ncols  # Only the two fetchall invocations.
-                elif case in ("wide", "narrow", "unicode", "compact-medium"):
-                    target_budget = 1024 * 1024 if case == "compact-medium" else budget
-                    target = max(1, min(1000, target_budget // row_bytes))
-                    assert fetches[0] == initial
-                    assert all(size == target for size in fetches[1:-1])
-                    assert fetches[-1] == initial  # Exhausted second fetchall.
-                    assert rowsets[1] == target
+                target = max(1, min(1000, budget // row_bytes))
+                expected_fetches = []
+                expected_bindings = [initial]
+                remaining = count
+                size = initial
+                while True:
+                    expected_fetches.append(size)
+                    fetched = min(remaining, size)
+                    remaining -= fetched
+                    if not fetched:
+                        break
+                    if fetched == size and size < target:
+                        size = target
+                        expected_bindings.append(size)
+                expected_fetches.append(initial)  # Exhausted second fetchall.
+                assert fetches == expected_fetches
+                assert len(bindings) == (len(expected_bindings) + 1) * ncols
+                for index in range(len(expected_bindings) + 1):
+                    assert bindings[index * ncols : (index + 1) * ncols] == first
+                if len(expected_bindings) > 1:
+                    assert rowsets[: len(expected_bindings)] == expected_bindings
                     first_fetch = events.index("fetch")
                     second_bind = events.index("bind", first_fetch + 1)
                     assert "unbind" in events[first_fetch + 1 : second_bind]
-                    assert bindings[ncols : 2 * ncols] == first
+                if case == "compact-large":
+                    # Ordinary 8 MiB batching needs 78 calls for this shape.
+                    # Small startup adds one, not the previous 548 extra calls.
+                    assert len(fetches) - 1 == 79
+                assert all(size * row_bytes <= budget or size == 1 for size in fetches)
             elif (
-                not case.startswith("overflow-") and case != "lob" and not case.endswith("-failure")
+                not case.startswith(("overflow-", "compact-"))
+                and case != "lob"
+                and not case.endswith("-failure")
             ):
                 ncols = len(columns) + 1
                 first = bindings[:ncols]

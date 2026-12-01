@@ -6428,8 +6428,8 @@ struct FetchStateGuard {
     }
 };
 
-// Decode complete cells directly from a small reusable rowset. Python results
-// own actual-length values; no truncated binding or SQLGetData recovery is needed.
+// Start with a small rowset, then use normal batching after the first complete batch.
+// Full-width bindings preserve values without SQLGetData recovery or cursor changes.
 static SQLRETURN FetchReusableTextRows(const SqlHandlePtr& handle, SQLUSMALLINT numCols,
                                        py::list& rows, size_t limit,
                                        const std::string& charEncoding,
@@ -6444,12 +6444,14 @@ static SQLRETURN FetchReusableTextRows(const SqlHandlePtr& handle, SQLUSMALLINT 
         ThrowStdException("Column metadata count does not match result column count");
     const auto& columns = metadata->columns;
     constexpr size_t maximumRows = 1000;
-    constexpr size_t denseBudget = size_t{8} * 1024 * 1024;
-    constexpr size_t bindingBudget = size_t{1} * 1024 * 1024;
+    constexpr size_t maximumBudget = size_t{8} * 1024 * 1024;
+    constexpr size_t initialBudget = size_t{1} * 1024 * 1024;
     const size_t boundBytes = BoundRowBufferBytes(columns, numCols, charCtype);
-    const size_t sparseRows =
-        std::min(limit, std::clamp<size_t>(bindingBudget / boundBytes, 1, maximumRows));
-    size_t boundRows = std::min(sparseRows, size_t{100});
+    const size_t maximumBatchRows =
+        std::clamp<size_t>(maximumBudget / boundBytes, 1, maximumRows);
+    const size_t initialBatchRows =
+        std::clamp<size_t>(initialBudget / boundBytes, 1, maximumBatchRows);
+    size_t boundRows = std::min({limit, size_t{100}, initialBatchRows});
     FetchStateGuard guard(handle, messages, numCols, static_cast<int>(boundRows));
     SQLHSTMT statement = handle->get();
     size_t reservedBytes = 0;
@@ -6462,7 +6464,6 @@ static SQLRETURN FetchReusableTextRows(const SqlHandlePtr& handle, SQLUSMALLINT 
     // Strides and conversion settings stay fixed across complete-cell rebindings.
     // Keep this plan local to the call; it owns no pointers into bound storage.
     BufferedRowConversion conversion;
-    bool dense = false;
     for (size_t count = 0; count < limit;) {
         const size_t rowArray = std::min(boundRows, limit - count);
         if (rowArray != configuredRows) {
@@ -6479,20 +6480,8 @@ static SQLRETURN FetchReusableTextRows(const SqlHandlePtr& handle, SQLUSMALLINT 
             return ret;
         const size_t fetched = guard.storage->rowsFetched;
         count += fetched;
-        if (!dense && count < limit && fetched == rowArray) {
-            const size_t denseBytes =
-                CheckedMultiplySize(fetched, boundBytes / 2, "Fetch density size is too large");
-            size_t bytes = 0;
-            for (size_t column = 0; column < numCols && bytes < denseBytes; ++column)
-                for (size_t row = 0; row < fetched && bytes < denseBytes; ++row)
-                    if (guard.storage->columns.indicators[column][row] >= 0)
-                        bytes +=
-                            static_cast<size_t>(guard.storage->columns.indicators[column][row]);
-            dense = bytes >= denseBytes;
-            // Dense values benefit from the regular larger rowset budget.
-            const size_t targetRows =
-                dense ? std::clamp<size_t>(denseBudget / boundBytes, 1, maximumRows) : sparseRows;
-            const size_t batchRows = std::min(limit - count, targetRows);
+        if (count < limit && fetched == rowArray && boundRows < maximumBatchRows) {
+            const size_t batchRows = std::min(limit - count, maximumBatchRows);
             if (batchRows <= boundRows)
                 continue;
             guard.observe(SQLFreeStmt_ptr(statement, SQL_UNBIND));

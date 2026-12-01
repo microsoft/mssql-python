@@ -558,22 +558,27 @@ and `fetchmany()` when a text column is wider than 256 declared characters.
 Each bound cell still reserves its complete declared width. Temporary memory
 is reduced by binding fewer rows simultaneously and reusing those buffers,
 not by allocating actual-length native cells.
-Bound storage targets 1 MiB including indicators, with at least one complete row
-and at most 1,000 rows (at most 100 initially). Values are decoded directly into
-actual-length Python results, without a second native copy or per-cell length probes.
-When observed payload occupies at least half the declared row width, storage
-can grow once to the ordinary 8 MiB rowset budget. Every driver fetch retains
+Initial bound storage targets 1 MiB including indicators, with at least one
+complete row and at most 100 rows. After the first full batch the row capacity
+can grow once to the ordinary 8 MiB target and 1,000 rows. Partial batches do not
+trigger growth, and `fetchmany()` never grows beyond its remaining requested rows.
+Values are decoded directly into actual-length Python results, without a second
+native copy or per-cell length probes. Every driver fetch retains
 cancellation and diagnostic handling; rebinding preserves cleanup lifetimes.
 Fixed-width and short-text result sets retain rowset batching. Wide-text result
-sets trade smaller rowsets and additional driver calls for lower temporary
-buffer use, not demonstrated throughput improvement. Conversion metadata and
-processor dispatch are prepared once per native reusable-rowset call, including
-across buffer growth. Density scans only inspect full batches that can grow and
-stop once the dense threshold is reached; sparse batches may still require scans.
-For a historical Windows observation of 5,000 rows with an integer ID and eight
-short values declared `VARCHAR(8000)`, bound data plus indicators fell from about
-7.94 MiB to 0.98 MiB, while driver fetch calls rose from 78 to 626.
-These are driver-call counts, not measured network round trips; they do not
+sets save temporary storage at startup and for short results, not throughout
+large sparse `fetchall()` results: sustained fetching grows to the normal 8 MiB
+target rather than imposing a persistently higher driver-call count.
+For `fetchmany()`, that target can still save storage compared with binding the
+entire requested row count, but can require multiple driver fetches.
+Conversion metadata and processor dispatch are prepared once per native
+reusable-rowset call, including
+across buffer growth. No per-cell density scan is needed.
+The earlier fixed-small-rowset experiment used 0.98 MiB instead of 7.94 MiB for
+5,000 rows with an integer ID and eight short values declared `VARCHAR(8000)`,
+but increased fetch calls from 78 to 626. The growth policy intentionally gives
+up that sustained memory reduction to restore useful batching.
+Driver-call counts are not measured network round trips; they do not
 establish production latency on the current revision. Profiling-enabled CI
 reports are attribution evidence, and a "no signal" result does not rule out
 smaller slowdowns. Repeated, matched, profiling-disabled measurements are needed
