@@ -1,12 +1,13 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Source-only contracts for runtime selection and the pre-ESRP release gates."""
+"""Source-only contracts for runtime selection, build dependencies and pre-ESRP gates."""
 
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -120,6 +121,39 @@ def test_modified_pipeline_yaml_parses():
     for folder in (ROOT / "eng/pipelines", PIPELINES):
         for path in folder.rglob("*.yml"):
             assert isinstance(yaml.safe_load(path.read_text(encoding="utf-8")), dict), path
+
+
+@pytest.mark.skipif(
+    not shutil.which("bash") or not shutil.which("genhtml"),
+    reason="Requires Bash and LCOV, as on the unified coverage runner",
+)
+@pytest.mark.parametrize("hits", [0, 1])
+def test_unified_coverage_html_handles_function_without_line_record(tmp_path, hits):
+    """Python LCOV can locate a function on a line without a DA record."""
+    (tmp_path / "example.py").write_text("def example():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "total.info").write_text(
+        "TN:\nSF:example.py\n"
+        f"FN:1,2,example\nFNDA:{hits},example\nFNF:1\nFNH:{hits}\n"
+        f"DA:2,{hits}\nLF:1\nLH:{hits}\nend_of_record\n",
+        encoding="utf-8",
+    )
+    source = (ROOT / "generate_codecov.sh").read_text(encoding="utf-8")
+    render = source.split('echo "[ACTION] Generating HTML coverage report"\n', 1)[1]
+    render = render.split("# Generate Cobertura XML", 1)[0]
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", render],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    html = (tmp_path / "unified-coverage" / "index.html").read_text(encoding="utf-8")
+    for metric in ("Lines", "Functions"):
+        row = re.search(rf"{metric}:</td>(.*?)</tr>", html, re.DOTALL)
+        assert row is not None, html
+        counts = re.findall(r'<td class="headerCovTableEntry">(\d+)</td>', row[1])
+        assert counts == ["1", str(hits)], (metric, row[1])
 
 
 def test_conda_pipeline_no_longer_passes_removed_transport_provenance():
@@ -451,7 +485,8 @@ def test_runtime_is_verified_after_dependency_setup_before_testing():
     ]
     assert test_commands
     typing_command = (
-        "python -m pytest tests/test_typing.py -m typing -v --junitxml=typing-test-results.xml"
+        "python -m pytest tests/test_typing.py -m typing -v $(pytestRetryArgs) "
+        "--junitxml=typing-test-results.xml"
     )
     assert sum(line.strip() == typing_command for line in test_commands) == 1
     runtime_test_commands = [line for line in test_commands if line.strip() != typing_command]
@@ -476,6 +511,29 @@ def test_runtime_is_verified_after_dependency_setup_before_testing():
         assert verify < source.index("python -m pytest -v")
     stress = (PIPELINES / "stress-test-pipeline.yml").read_text(encoding="utf-8")
     assert stress.count("python eng/scripts/mssql_python_rs.py --verify") == 2
+
+
+def test_validation_retries_pytest_cases_not_suites():
+    pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
+    flags = pr["variables"]["pytestRetryArgs"]
+    assert shlex.split(flags) == ["--reruns", "3", "-rfER"]
+    for job in pr["jobs"]:
+        for step in job["steps"]:
+            script = step.get("script", "")
+            for line in script.splitlines():
+                command = line.strip()
+                if "python -m pytest " in command or command.startswith("./generate_codecov.sh"):
+                    assert "$(pytestRetryArgs)" in command, (job["job"], command)
+                    assert "retryCountOnTaskFailure" not in step, job["job"]
+
+    for platform, count in (("linux", 2), ("windows", 1), ("macos", 1)):
+        path = PIPELINES / f"stages/build-{platform}-single-stage.yml"
+        commands = [line for line in path.read_text().splitlines() if " -m pytest " in line]
+        assert len(commands) == count
+        for command in commands:
+            assert flags in command
+            if platform == "linux":
+                assert "--maxfail=1" in command
 
 
 @pytest.mark.parametrize("platform", ("windows", "macos", "linux"))
@@ -631,3 +689,242 @@ def test_wheel_metadata_must_match_effective_staged_version(workspace, dependenc
         check=False,
     )
     assert (result.returncode == 0) == (dependency == "0.3.1.dev123"), result.stderr
+
+
+def test_release_contracts_skip_missing_sources_without_skipping_runtime_contracts(tmp_path):
+    shutil.copytree(PIPELINES, tmp_path / "OneBranchPipelines")
+    for relative in SOURCE_PREREQUISITES[1:]:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    copied_test = tmp_path / "tests" / Path(__file__).name
+    copied_test.parent.mkdir()
+    shutil.copy2(__file__, copied_test)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--noconftest",
+            "-q",
+            "-rs",
+            f"{copied_test}::test_official_entry_points_keep_stable_defaults_without_nightly_resolution",
+            f"{copied_test}::TestReleaseBuildDependencies::test_lock_generation_preserves_python_markers",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed, 1 skipped" in result.stdout
+
+
+class TestReleaseBuildDependencies:
+    @pytest.fixture(autouse=True)
+    def _source_checkout(self):
+        self.workflow = ROOT / ".github/workflows/refresh-build-dependencies.yml"
+        required = (
+            self.workflow,
+            ROOT / "eng/requirements-build-windows.txt",
+            ROOT / "eng/requirements-build-macos.txt",
+            ROOT / "eng/requirements-test-linux.txt",
+        )
+        if not all(path.is_file() for path in required):
+            pytest.skip("Release dependency contracts require workflow and lock sources")
+
+    @staticmethod
+    def _compile_command(workflow, output):
+        commands = [
+            line.strip()
+            for line in workflow.splitlines()
+            if "uv pip compile" in line and output in line
+        ]
+        assert (
+            len(commands) == 1
+        ), f"Expected exactly one compile command for {output}, found {len(commands)}: {commands}"
+        return commands[0]
+
+    @staticmethod
+    def _platform_matrix_item(workflow, name):
+        compile_platform = workflow.split("  compile-platform:", maxsplit=1)[1]
+        matrix = compile_platform.split("\n    steps:", maxsplit=1)[0]
+        marker = f"          - name: {name}\n"
+        items = matrix.split(marker)
+        assert len(items) == 2, f"Expected exactly one {name} matrix item"
+        return items[1].split("\n          - name:", maxsplit=1)[0]
+
+    def test_lock_generation_preserves_python_markers(self):
+        workflow = self.workflow.read_text(encoding="utf-8")
+        for output in ("eng/requirements-build-linux.txt", "eng/requirements-test-linux.txt"):
+            assert "--universal" in self._compile_command(workflow, output)
+        for name, universal in (
+            ("macos", "--universal"),
+            ("windows", "--universal"),
+            ("odbc", '""'),
+        ):
+            item = self._platform_matrix_item(workflow, name)
+            values = [line.strip() for line in item.splitlines() if "universal:" in line]
+            assert values == [f"universal: {universal}"]
+        assert "${{ matrix.universal }}" in self._compile_command(workflow, "matrix.output")
+
+    def test_asyncio_backport_is_only_installed_below_python_311(self):
+        for lock_name in (
+            "requirements-build-windows.txt",
+            "requirements-build-macos.txt",
+            "requirements-test-linux.txt",
+        ):
+            lock = (ROOT / "eng" / lock_name).read_text(encoding="utf-8")
+            requirement = next(
+                line for line in lock.splitlines() if line.startswith("backports-asyncio-runner==")
+            )
+            assert re.fullmatch(
+                r"backports-asyncio-runner==[^ ;]+ ; python_(?:full_)?version < ['\"]3\.11['\"] \\",
+                requirement,
+            )
+
+    def test_release_test_locks_include_performance_and_windows_timezone_dependencies(self):
+        for lock_name in (
+            "requirements-build-windows.txt",
+            "requirements-build-macos.txt",
+            "requirements-test-linux.txt",
+        ):
+            lock = (ROOT / "eng" / lock_name).read_text(encoding="utf-8")
+            for requirement in (r"pyperf==\S+", r"""tzdata==\S+ ; sys_platform == ['"]win32['"]"""):
+                assert re.search(rf"^{requirement} \\\n +--hash=sha256:", lock, re.M), lock_name
+
+    def test_python_315_source_builds_preserve_stable_binary_only_matrix(self):
+        workflow = yaml.safe_load(self.workflow.read_text(encoding="utf-8"))
+        job = workflow["jobs"]["validate-locks"]
+        matrix = {item["name"]: item for item in job["strategy"]["matrix"]["include"]}
+        for name in ("Linux build", "Linux test", "macOS", "Windows build host"):
+            stable = matrix[name]
+            assert stable["versions"].split() == ["3.10", "3.11", "3.12", "3.13", "3.14"]
+            assert stable.get("allowSourceBuilds", False) is False
+            preview = matrix[f"{name} Python 3.15"]
+            assert preview["versions"] == "3.15"
+            assert preview["allowSourceBuilds"] is True
+            for field in ("artifact", "lock", "platforms"):
+                assert preview[field] == stable[field]
+        step = next(step for step in job["steps"] if "ALLOW_SOURCE_BUILDS" in step.get("env", {}))
+        assert step["env"]["ALLOW_SOURCE_BUILDS"] == "${{ matrix.allowSourceBuilds || false }}"
+        assert "binary_args=(--only-binary :all:)" in step["run"]
+        assert 'if [ "$ALLOW_SOURCE_BUILDS" = true ]; then binary_args=(); fi' in step["run"]
+        assert '"${binary_args[@]}"' in step["run"]
+        assert "--require-hashes" in step["run"]
+
+    @pytest.mark.parametrize("mirror", [False, True], ids=["public", "mirror"])
+    def test_copy_release_perf_fixture(self, tmp_path, mirror):
+        shell = shutil.which("sh")
+        if not shell:
+            pytest.skip("Linux release fixture requires a POSIX shell")
+        source = tmp_path / "source tree"
+        fixture = tmp_path / "wheel fixture"
+        (source / "OneBranchPipelines").mkdir(parents=True)
+        (fixture / "eng").mkdir(parents=True)
+        assets = (
+            "performance/nested/workload.py",
+            ".gitattributes",
+            "eng/requirements-perf.in",
+            "eng/requirements-perf.txt",
+            "eng/requirements-perf-data.in",
+            "eng/requirements-perf-data.txt",
+        )
+        if mirror:
+            (source / "OneBranchPipelines/ado-only-paths.txt").touch()
+            for name in assets:
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name, encoding="utf-8")
+        script = ROOT / "eng/scripts/copy-release-perf-fixture.sh"
+        # Feed LF text to sh even when Git checks out CRLF on Windows.
+        subprocess.run(
+            [shell, "-s", "--", source.name, fixture.name],
+            input=script.read_text(encoding="utf-8").encode(),
+            cwd=tmp_path,
+            check=True,
+            timeout=30,
+        )
+        copied = {
+            path.relative_to(fixture).as_posix(): path.read_text(encoding="utf-8")
+            for path in fixture.rglob("*")
+            if path.is_file()
+        }
+        assert copied == ({name: name for name in assets} if mirror else {})
+
+    @pytest.mark.parametrize("fixture_index", [0, 1], ids=["manylinux", "musllinux"])
+    def test_relocated_linux_fixture_runs_public_contracts(self, tmp_path_factory, fixture_index):
+        tmp_path = tmp_path_factory.mktemp("lf")
+        pipeline = (PIPELINES / "stages/build-linux-single-stage.yml").read_text(encoding="utf-8")
+        fixtures = pipeline.split("# Step 7: Setup test environment")[1:]
+        assert len(fixtures) == 2
+        fixture = fixtures[fixture_index].split("# Step 8:", maxsplit=1)[0]
+        assert 'sh /workspace/eng/scripts/copy-release-perf-fixture.sh /workspace "$TEST_DIR";' in {
+            line.strip() for line in fixture.splitlines()
+        }
+        for line in fixture.splitlines():
+            if not line.strip().startswith("cp "):
+                continue
+            arguments = shlex.split(line.strip().split(" ||", maxsplit=1)[0].rstrip(";"))
+            sources = arguments[2:-1] if arguments[1] == "-r" else arguments[1:-1]
+            destination = arguments[-1]
+            assert destination.startswith("$TEST_DIR/")
+            target = tmp_path / destination.removeprefix("$TEST_DIR/")
+            target.mkdir(parents=True, exist_ok=True)
+            for source in sources:
+                assert source.startswith("/workspace/")
+                path = ROOT / source.removeprefix("/workspace/")
+                if path.is_dir():
+                    directory = target if source.endswith("/.") else target / path.name
+                    shutil.copytree(
+                        path,
+                        directory,
+                        dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__"),
+                    )
+                else:
+                    shutil.copy2(path, target / path.name)
+        for package in ("mssql_python", "mssql_python_odbc", "mssql_py_core"):
+            assert not (tmp_path / package).exists(), f"Fixture shadows the installed {package}"
+        provider_init = ROOT / "mssql_python_odbc/__init__.py"
+        if provider_init.is_file():
+            provider = provider_init.read_text(encoding="utf-8")
+            version = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', provider).group(1)
+        else:
+            from importlib.metadata import version as distribution_version
+
+            version = distribution_version("mssql-python-odbc")
+        metadata = tmp_path / f"mssql_python_odbc-{version}.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: mssql-python-odbc\nVersion: {version}\n",
+            encoding="utf-8",
+        )
+        contracts = (
+            "tests/test_027_conda_release_metadata.py",
+            "tests/test_029_bundled_binary_audit.py",
+            "tests/test_030_pe_machine_assert.py",
+            "tests/test_034_conda_verify_cwd.py",
+            "tests/test_036_conda_provenance.py",
+            "tests/test_040_rs_runtime_selection.py",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                "-v",
+                "--basetemp",
+                str(tmp_path / "p"),
+                "--tb=short",
+                *contracts,
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        executed = result.stdout.replace("\\", "/")
+        assert all(f"{contract}::" in executed for contract in contracts), executed

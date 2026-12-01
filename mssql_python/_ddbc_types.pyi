@@ -11,6 +11,7 @@ __all__ = [
     "ARCHITECTURE",
     "Connection",
     "DDBCSQLCheckError",
+    "DDBCCallProc",
     "DDBCSQLColumns",
     "DDBCSQLDescribeCol",
     "DDBCSQLExecDirect",
@@ -40,6 +41,7 @@ __all__ = [
     "ErrorInfo",
     "GetDriverPathCpp",
     "NumericData",
+    "NativeDatabaseError",
     "ParamInfo",
     "SQLExecuteMany",
     "SQL_NO_TOTAL",
@@ -59,12 +61,43 @@ class EncodingSettings(TypedDict):
     encoding: str
     ctype: int
 
+def _batch_text_metadata(column: list[Any]) -> tuple[bool, int]: ...
+
+class _QueryAdmission:
+    busy: bool
+    def __init__(self) -> None: ...
+    def reserve(self) -> bool: ...
+    def reserve_for(self, owner: object) -> bool: ...
+    def release_for(self, owner: object) -> None: ...
+
+class _QueryOperationSlot:
+    active: _StatementOperation | None
+    def __init__(self) -> None: ...
+
+class _QueryPolicyCache:
+    def __init__(self) -> None: ...
+
+def _query_policy_eligible(runtime: tuple[object, ...]) -> bool: ...
+def _run_query_operation(
+    receiver: object,
+    method: Callable[..., Any],
+    args: tuple[Any, ...],
+    keywords: dict[str, Any],
+    runtime: tuple[object, ...],
+    fallback: Callable[..., Any],
+    cancellable: bool,
+    connection_operation: bool,
+) -> Any: ...
+def _watch_query_policy(observer: object, dicts: tuple[object, ...]) -> None: ...
+
 class ColumnMetadata(TypedDict):
     ColumnName: str
     DataType: int
     ColumnSize: int
     DecimalDigits: int
     Nullable: int
+
+ProcedureResult = tuple[list[ColumnMetadata], list[list[Any]], int]
 
 class InfoResult(TypedDict):
     data: bytes
@@ -73,6 +106,7 @@ class InfoResult(TypedDict):
 
 class SqlHandle:
     def free(self) -> None: ...
+    def _free_checked(self) -> None: ...
     def _close_cursor(self) -> None: ...
     def _cancel(self) -> None: ...
 
@@ -81,6 +115,16 @@ class _ArrowReaderState:
     @property
     def closed(self) -> bool: ...
     def request_close(self) -> None: ...
+
+class _StatementOperation:
+    def __init__(self, statement: SqlHandle | None) -> None: ...
+    def bind(self, statement: SqlHandle | None) -> None: ...
+    def cancel(self) -> None: ...
+    def finish(self) -> bool: ...
+    @property
+    def failed(self) -> bool: ...
+    @property
+    def native(self) -> _StatementOperation: ...
 
 class Connection:
     def __init__(
@@ -93,6 +137,7 @@ class Connection:
     ) -> None: ...
     def alloc_statement_handle(self) -> SqlHandle: ...
     def close(self, rollback_before_disconnect: bool = False) -> None: ...
+    def discard(self) -> None: ...
     def commit(self) -> None: ...
     def rollback(self) -> None: ...
     def get_autocommit(self) -> bool: ...
@@ -105,6 +150,7 @@ class ParamInfo:
     paramCType: int
     paramSQLType: int
     columnSize: int
+    arrayBufferSize: int
     decimalDigits: int
     strLenOrInd: int
     dataPtr: object
@@ -124,6 +170,13 @@ class NumericData:
 class ErrorInfo:
     sqlState: str
     ddbcErrorMsg: str
+    nativeError: int | None
+
+class NativeDatabaseError(RuntimeError):
+    sqlstate: str | None
+    native_error: int | None
+    ddbc_error: str
+    map_sqlstate: bool
 
 class _RowMappingBase:
     _row: Row
@@ -197,11 +250,25 @@ def DDBCSetDecimalSeparator(separator: str) -> None: ...
 def DDBCSQLCheckError(handle_type: int, handle: SqlHandle | None, ret: int) -> ErrorInfo: ...
 def DDBCSQLGetAllDiagRecords(handle: SqlHandle | None) -> list[tuple[str, str]]: ...
 def DDBCSQLExecDirect(handle: SqlHandle | None, query: str) -> int: ...
+def _vector_buffer_size(dimensions: int) -> int: ...
+def _detect_param_types(
+    params: list[Any], sizes: list[tuple[int, int, int, int]] | None = None
+) -> list[ParamInfo]: ...
+def DDBCCallProc(
+    statement: SqlHandle | None,
+    query: str,
+    parameters: list[Any],
+    encodingSettings: EncodingSettings,
+    messages: list[tuple[str, str]],
+    charEncoding: str,
+    wcharEncoding: str,
+    charCtype: int,
+) -> tuple[list[Any], list[ProcedureResult]]: ...
 def DDBCSQLExecute(
     statementHandle: SqlHandle | None,
     query: str,
     params: list[Any],
-    inputSizes: list[tuple[int, int, int, int]] | None,
+    inputSizes: list[tuple[int, int, int, int] | None] | None,
     isStmtPrepared: list[bool],
     usePrepare: bool,
     encodingSettings: EncodingSettings,

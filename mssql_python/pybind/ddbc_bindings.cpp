@@ -26,6 +26,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <utility>  // std::forward
 #include <datetime.h>  // CPython datetime API (PyDateTime_IMPORT, PyDateTime_GET_*, etc.)
 
@@ -328,10 +329,316 @@ ParamType* AllocateParamBuffer(std::vector<std::shared_ptr<void>>& paramBuffers,
 template <typename ParamType>
 ParamType* AllocateParamBufferArray(std::vector<std::shared_ptr<void>>& paramBuffers,
                                     size_t count) {
+    if (count > std::numeric_limits<size_t>::max() / sizeof(ParamType)) {
+        ThrowStdException("Parameter buffer size is too large");
+    }
     std::shared_ptr<ParamType> buffer(new ParamType[count], std::default_delete<ParamType[]>());
     ParamType* raw = buffer.get();
     paramBuffers.push_back(buffer);
     return raw;
+}
+
+size_t CheckedAddSize(size_t left, size_t right, const char* errorMessage) {
+    if (left > std::numeric_limits<size_t>::max() - right) {
+        ThrowStdException(errorMessage);
+    }
+    return left + right;
+}
+
+size_t CheckedMultiplySize(size_t left, size_t right, const char* errorMessage) {
+    if (left != 0 && right > std::numeric_limits<size_t>::max() / left) {
+        ThrowStdException(errorMessage);
+    }
+    return left * right;
+}
+
+void ValidateDecimalDataLength(SQLLEN dataLength) {
+    if (dataLength < 0) {
+        ThrowStdException("Unexpected negative data length");
+    }
+    if (dataLength == 0 || static_cast<uint64_t>(dataLength) >= MAX_DIGITS_IN_NUMERIC) {
+        ThrowStdException("Decimal data exceeds the allocated fetch buffer");
+    }
+}
+
+size_t CheckedFetchColumnSize(SQLULEN columnSize) {
+    const size_t result = static_cast<size_t>(columnSize);
+    if (static_cast<SQLULEN>(result) != columnSize) {
+        ThrowStdException("Column size is too large");
+    }
+    return result;
+}
+
+SQLLEN CheckedFetchBufferLength(size_t elementCount, size_t elementSize) {
+    const size_t byteCount =
+        CheckedMultiplySize(elementCount, elementSize, "Column fetch stride is too large");
+    if (byteCount > static_cast<size_t>(std::numeric_limits<SQLLEN>::max())) {
+        ThrowStdException("Column fetch stride is too large");
+    }
+    return static_cast<SQLLEN>(byteCount);
+}
+
+template <typename ElementType>
+size_t CheckedArrowSourceOffset(const std::vector<ElementType>& buffer, size_t rowIndex,
+                                size_t stride, size_t dataBytes) {
+    const size_t offset =
+        CheckedMultiplySize(rowIndex, stride, "Arrow source offset is too large");
+    if (offset > buffer.size() || stride > buffer.size() - offset) {
+        ThrowStdException("Driver data length exceeds the allocated fetch buffer");
+    }
+    const size_t availableBytes =
+        CheckedMultiplySize(stride, sizeof(ElementType), "Arrow source size is too large");
+    if (dataBytes > availableBytes) {
+        ThrowStdException("Driver data length exceeds the allocated fetch buffer");
+    }
+    return offset;
+}
+
+template <typename ElementType>
+void ValidateArrowTextPayloadLength(size_t stride, size_t dataBytes) {
+    if (stride == 0) {
+        ThrowStdException("Arrow text fetch buffer has no terminator storage");
+    }
+    const size_t payloadBytes = CheckedMultiplySize(
+        stride - 1, sizeof(ElementType), "Arrow text source size is too large");
+    if (dataBytes > payloadBytes) {
+        ThrowStdException("Driver data length exceeds the Arrow text payload capacity");
+    }
+}
+
+size_t FixedFetchValueSize(SQLSMALLINT dataType) {
+    switch (dataType) {
+        case SQL_INTEGER:
+            return sizeof(SQLINTEGER);
+        case SQL_SMALLINT:
+            return sizeof(SQLSMALLINT);
+        case SQL_TINYINT:
+        case SQL_BIT:
+            return sizeof(SQLCHAR);
+        case SQL_REAL:
+            return sizeof(SQLREAL);
+        case SQL_FLOAT:
+        case SQL_DOUBLE:
+            return sizeof(SQLDOUBLE);
+        case SQL_BIGINT:
+            return sizeof(SQLBIGINT);
+        case SQL_TIMESTAMP:
+        case SQL_TYPE_TIMESTAMP:
+        case SQL_DATETIME:
+            return sizeof(SQL_TIMESTAMP_STRUCT);
+        case SQL_TYPE_DATE:
+            return sizeof(SQL_DATE_STRUCT);
+        case SQL_TYPE_TIME:
+        case SQL_SS_TIME2:
+            return sizeof(SQL_SS_TIME2_STRUCT);
+        case SQL_GUID:
+            return sizeof(SQLGUID);
+        case SQL_SS_TIMESTAMPOFFSET:
+            return sizeof(DateTimeOffset);
+        default:
+            return 0;
+    }
+}
+
+void ValidateFixedFetchDataLength(SQLSMALLINT dataType, uint64_t dataLength) {
+    const size_t expectedSize = FixedFetchValueSize(dataType);
+    if (expectedSize != 0 && dataLength != expectedSize) {
+        ThrowStdException("Fixed-width data indicator does not match the bound buffer size");
+    }
+}
+
+void ValidateDirectFetchDataLength(SQLRETURN ret, SQLSMALLINT dataType, SQLLEN indicator) {
+    if (SQL_SUCCEEDED(ret) && indicator != SQL_NULL_DATA) {
+        if (indicator < 0) {
+            ThrowStdException("Unexpected negative data length");
+        }
+        ValidateFixedFetchDataLength(dataType, static_cast<uint64_t>(indicator));
+    }
+}
+
+constexpr int MAX_NATIVE_ROW_COUNT = 1000000;
+constexpr size_t MAX_NATIVE_FETCH_BYTES = 256ULL * 1024 * 1024;
+constexpr size_t MAX_NATIVE_PARAMETER_BYTES = 256ULL * 1024 * 1024;
+
+class NativeFetchLimit : public std::runtime_error {
+  public:
+    NativeFetchLimit()
+        : std::runtime_error("Native fetch buffers exceed the 256 MiB allocation limit") {}
+};
+
+void ValidateNativeRowCount(int value, const char* name, bool allowZero) {
+    const int minimum = allowZero ? 0 : 1;
+    if (value < minimum || value > MAX_NATIVE_ROW_COUNT) {
+        ThrowStdException(std::string(name) + " must be between " + std::to_string(minimum) +
+                          " and " + std::to_string(MAX_NATIVE_ROW_COUNT));
+    }
+}
+
+int ValidateNativeRowCountArgument(py::handle value, const char* name, bool allowZero) {
+    if (PyBool_Check(value.ptr())) {
+        ThrowStdException(std::string(name) + " must be an integer, not bool");
+    }
+    const int converted = value.cast<int>();
+    ValidateNativeRowCount(converted, name, allowZero);
+    return converted;
+}
+
+void ReserveNativeParameterBytes(size_t& reservedBytes, size_t count, size_t elementSize) {
+    const size_t allocationBytes =
+        CheckedMultiplySize(count, elementSize, "Parameter buffer size is too large");
+    reservedBytes =
+        CheckedAddSize(reservedBytes, allocationBytes, "Parameter buffer size is too large");
+    if (reservedBytes > MAX_NATIVE_PARAMETER_BYTES) {
+        ThrowStdException("Parameter buffers exceed the 256 MiB allocation limit");
+    }
+}
+
+size_t ParameterArrayElementSize(const ParamInfo& info) {
+    const SQLULEN bufferSize = std::max(info.columnSize, info.arrayBufferSize);
+    switch (info.paramCType) {
+        case SQL_C_SS_VECTOR:
+            return info.columnSize;
+        case SQL_C_LONG:
+            return sizeof(int);
+        case SQL_C_DOUBLE:
+            return sizeof(double);
+        case SQL_C_WCHAR:
+            return CheckedMultiplySize(
+                CheckedAddSize(bufferSize, 1, "Wide-character parameter size is too large"),
+                sizeof(SQLWCHAR), "Wide-character parameter size is too large");
+        case SQL_C_TINYINT:
+        case SQL_C_UTINYINT:
+            return sizeof(unsigned char);
+        case SQL_C_SHORT:
+            return sizeof(short);
+        case SQL_C_CHAR:
+        case SQL_C_BINARY:
+            return CheckedAddSize(bufferSize, 1, "Character parameter size is too large");
+        case SQL_C_BIT:
+            return sizeof(char);
+        case SQL_C_STINYINT:
+        case SQL_C_USHORT:
+            return sizeof(unsigned short);
+        case SQL_C_SBIGINT:
+        case SQL_C_SLONG:
+        case SQL_C_UBIGINT:
+        case SQL_C_ULONG:
+            return sizeof(int64_t);
+        case SQL_C_FLOAT:
+            return sizeof(float);
+        case SQL_C_TYPE_DATE:
+            return sizeof(SQL_DATE_STRUCT);
+        case SQL_C_TYPE_TIME:
+            return sizeof(SQL_TIME_STRUCT);
+        case SQL_C_TYPE_TIMESTAMP:
+            return sizeof(SQL_TIMESTAMP_STRUCT);
+        case SQL_C_SS_TIMESTAMPOFFSET:
+            return sizeof(DateTimeOffset);
+        case SQL_C_NUMERIC:
+            return sizeof(SQL_NUMERIC_STRUCT);
+        case SQL_C_GUID:
+            return sizeof(SQLGUID);
+        case SQL_C_DEFAULT:
+            return sizeof(char);
+        default:
+            ThrowStdException("Unsupported C type for parameter array allocation");
+    }
+    return 0;
+}
+
+template <typename ElementType>
+std::unique_ptr<ElementType[]> AllocateUniqueArray(size_t count, const char* errorMessage) {
+    if (count > std::numeric_limits<size_t>::max() / sizeof(ElementType)) {
+        ThrowStdException(errorMessage);
+    }
+    return std::make_unique<ElementType[]>(count);
+}
+
+void ReserveNativeFetchBytes(size_t& reservedBytes, size_t count, size_t elementSize) {
+    const size_t allocationBytes =
+        CheckedMultiplySize(count, elementSize, "Native fetch buffer size is too large");
+    const size_t totalBytes =
+        CheckedAddSize(reservedBytes, allocationBytes, "Native fetch buffer size is too large");
+    if (totalBytes > MAX_NATIVE_FETCH_BYTES) {
+        throw NativeFetchLimit();
+    }
+    reservedBytes = totalBytes;
+}
+
+template <typename ElementType>
+void ResizeNativeFetchBuffer(std::vector<ElementType>& buffer, size_t count,
+                             size_t& reservedBytes) {
+    if (buffer.size() >= count) {
+        return;
+    }
+
+    const size_t oldBytes = CheckedMultiplySize(
+        buffer.size(), sizeof(ElementType), "Native fetch buffer size is too large");
+    size_t newReservedBytes = reservedBytes;
+    ReserveNativeFetchBytes(newReservedBytes, count, sizeof(ElementType));
+    {
+        std::vector<ElementType> resizedBuffer(count);
+        std::copy(buffer.begin(), buffer.end(), resizedBuffer.begin());
+        buffer.swap(resizedBuffer);
+    }
+    reservedBytes = newReservedBytes - oldBytes;
+}
+
+template <typename ElementType>
+void EnsureNativeFetchBufferSize(std::vector<ElementType>& buffer, size_t requiredSize,
+                                 size_t& reservedBytes) {
+    if (buffer.size() >= requiredSize) {
+        return;
+    }
+    size_t newSize = std::max<size_t>(buffer.size(), 1);
+    while (newSize < requiredSize) {
+        newSize = CheckedMultiplySize(newSize, 2, "Native fetch buffer size is too large");
+    }
+    const size_t available = (MAX_NATIVE_FETCH_BYTES - reservedBytes) / sizeof(ElementType);
+    newSize = std::min(newSize, available);
+    if (newSize < requiredSize) {
+        throw NativeFetchLimit();
+    }
+    ResizeNativeFetchBuffer(buffer, newSize, reservedBytes);
+}
+
+size_t ExtendNativeFetchBuffer(std::vector<char>& buffer, size_t currentSize, size_t appendSize,
+                               size_t& reservedBytes) {
+    const size_t requiredSize =
+        CheckedAddSize(currentSize, appendSize, "Native fetch buffer size is too large");
+    EnsureNativeFetchBufferSize(buffer, requiredSize, reservedBytes);
+    return requiredSize;
+}
+
+py::tuple TestLobBufferGrowth(py::handle chunkCountArg, py::handle chunkSizeArg) {
+    const size_t chunkCount = static_cast<size_t>(
+        ValidateNativeRowCountArgument(chunkCountArg, "LOB growth chunk count", false));
+    if (!PyLong_Check(chunkSizeArg.ptr()) || PyBool_Check(chunkSizeArg.ptr())) {
+        ThrowStdException("LOB growth chunk size must be a positive integer");
+    }
+    const size_t chunkSize = chunkSizeArg.cast<size_t>();
+    if (chunkSize == 0 || chunkSize > MAX_NATIVE_FETCH_BYTES) {
+        ThrowStdException("LOB growth chunk size must be between 1 and 256 MiB");
+    }
+    std::vector<char> buffer;
+    size_t dataSize = 0;
+    size_t reservedBytes = 0;
+    size_t growthCount = 0;
+    for (size_t chunk = 0; chunk < chunkCount; ++chunk) {
+        const size_t previousAllocation = buffer.size();
+        dataSize = ExtendNativeFetchBuffer(buffer, dataSize, chunkSize, reservedBytes);
+        if (buffer.size() != previousAllocation) {
+            ++growthCount;
+        }
+    }
+    return py::make_tuple(growthCount, dataSize, buffer.size(), reservedBytes);
+}
+
+template <typename ElementType>
+std::unique_ptr<ElementType[]> AllocateArrowArray(size_t count, size_t& reservedBytes,
+                                                  const char* errorMessage) {
+    ReserveNativeFetchBytes(reservedBytes, count, sizeof(ElementType));
+    return AllocateUniqueArray<ElementType>(count, errorMessage);
 }
 
 std::string DescribeChar(unsigned char ch) {
@@ -350,6 +657,7 @@ std::string DescribeChar(unsigned char ch) {
 template<typename PutDataFn>
 // The callable hides whether the caller wraps SQLPutData with GIL management; chunk sizing stays shared.
 static SQLRETURN stream_dae_chunks(const void* data, size_t total_bytes, PutDataFn put_data_fn) {
+    if (total_bytes == 0) return put_data_fn(const_cast<void*>(data), 0);
     const char* bytes = static_cast<const char*>(data);
     for (size_t offset = 0; offset < total_bytes; offset += DAE_CHUNK_SIZE) {
         size_t len = std::min(static_cast<size_t>(DAE_CHUNK_SIZE), total_bytes - offset);
@@ -360,9 +668,93 @@ static SQLRETURN stream_dae_chunks(const void* data, size_t total_bytes, PutData
     return SQL_SUCCESS;
 }
 
+template <typename PutDataFn>
+static SQLRETURN stream_unicode_dae_chunks(PyObject* value, const std::string& encoding,
+                                           PutDataFn put_data_fn) {
+    py::object encoderFactory =
+        py::module_::import("codecs").attr("getincrementalencoder")(encoding);
+    py::object encoder = encoderFactory("strict");
+    const Py_ssize_t length = PyUnicode_GET_LENGTH(value);
+    constexpr Py_ssize_t chunkSize = 4096;
+    for (Py_ssize_t offset = 0; offset < length; offset += chunkSize) {
+        const Py_ssize_t end = std::min(offset + chunkSize, length);
+        py::object chunk = steal(PyUnicode_Substring(value, offset, end));
+        if (!chunk) throw py::error_already_set();
+        py::object encoded = encoder.attr("encode")(chunk, end == length);
+        char* data = nullptr;
+        Py_ssize_t size = 0;
+        if (PyBytes_AsStringAndSize(encoded.ptr(), &data, &size) != 0) {
+            throw py::error_already_set();
+        }
+        if (size > 0) {
+            SQLRETURN rc = put_data_fn(data, static_cast<SQLLEN>(size));
+            if (!SQL_SUCCEEDED(rc)) return rc;
+        }
+    }
+    if (length == 0) {
+        py::object encoded = encoder.attr("encode")(py::str(), true);
+        char* data = nullptr;
+        Py_ssize_t size = 0;
+        if (PyBytes_AsStringAndSize(encoded.ptr(), &data, &size) != 0) {
+            throw py::error_already_set();
+        }
+        return put_data_fn(data, static_cast<SQLLEN>(size));
+    }
+    return SQL_SUCCESS;
+}
+
+static py::object EncodeUnicodeValue(PyObject* value, const std::string& encoding) {
+    PyObject* encoded = PyUnicode_AsEncodedString(value, encoding.c_str(), "strict");
+    if (!encoded) throw py::error_already_set();
+    return steal(encoded);
+}
+
+template <typename PutDataFn>
+static SQLRETURN StreamDAEParameter(const ParamInfo& info,
+                                    const std::string& charEncoding, PutDataFn putImmutableData) {
+    PyObject* value = info.dataPtr.ptr();
+    if (!value || value == Py_None) {
+        return putImmutableData(nullptr, 0);
+    }
+
+    if (PyUnicode_Check(value)) {
+        if (info.paramCType == SQL_C_WCHAR) {
+            return stream_unicode_dae_chunks(value, "utf-16-le", putImmutableData);
+        }
+        if (info.paramCType == SQL_C_CHAR) {
+            return stream_unicode_dae_chunks(value, charEncoding, putImmutableData);
+        }
+        ThrowStdException("DAE only supports text C types for str values");
+    }
+    if (PyBytes_Check(value)) {
+        return stream_dae_chunks(PyBytes_AS_STRING(value),
+                                 static_cast<size_t>(PyBytes_GET_SIZE(value)),
+                                 putImmutableData);
+    }
+    if (PyByteArray_Check(value)) {
+        const size_t totalBytes = static_cast<size_t>(PyByteArray_GET_SIZE(value));
+        if (totalBytes == 0) return putImmutableData(PyByteArray_AS_STRING(value), 0);
+        std::vector<char> chunk(std::min(static_cast<size_t>(DAE_CHUNK_SIZE), totalBytes));
+        for (size_t offset = 0; offset < totalBytes; offset += chunk.size()) {
+            const size_t currentSize = static_cast<size_t>(PyByteArray_GET_SIZE(value));
+            const size_t length = std::min(chunk.size(), totalBytes - offset);
+            if (currentSize < offset + length) {
+                ThrowStdException("bytearray changed size during DAE streaming");
+            }
+            std::copy_n(PyByteArray_AS_STRING(value) + offset, length, chunk.data());
+            SQLRETURN rc = putImmutableData(chunk.data(), static_cast<SQLLEN>(length));
+            if (!SQL_SUCCEEDED(rc)) return rc;
+        }
+        return SQL_SUCCESS;
+    }
+    ThrowStdException("DAE only supports str, bytes, or bytearray values");
+    return SQL_ERROR;
+}
+
 // Clears every parameter binding on the statement (SQL_RESET_PARAMS) and the
-// handle's record of them. Drivers drop their prepared handle after this, so
-// the next execution of a prepared statement re-prepares it.
+// handle's record of them. The ODBC statement remains prepared, so callers
+// keep their SQLPrepare state; after rebinding, drivers may transparently
+// replace the server-side prepared handle during SQLExecute.
 static SQLRETURN ResetParamBindings(SqlHandle& handle, SQLHANDLE hStmt) {
     handle.boundParamSignature.clear();
     SQLRETURN rc = SQLFreeStmt_ptr(hStmt, SQL_RESET_PARAMS);
@@ -408,12 +800,11 @@ static DescribedParamInfo ResolveNullParamType(SqlHandle& handle, SQLHANDLE hStm
     // (sp_describe_undeclared_parameters). Release the GIL around it so
     // in-process Python TCP forwarders can run (issue #565 family).
     RETCODE rc;
-    {
-        py::gil_scoped_release release;
-        rc = SQLDescribeParam_ptr(
+    rc = CancellableCall(hStmt, [&] {
+        return SQLDescribeParam_ptr(
             hStmt, static_cast<SQLUSMALLINT>(paramIndex + 1),
             &type, &size, &digits, &nullable);
-    }
+    });
 
     DescribedParamInfo info;
     if (SQL_SUCCEEDED(rc)) {
@@ -489,8 +880,43 @@ static SQLRETURN PreResolveUnknownNullTypes(SqlHandle& handle, SQLHANDLE hStmt,
         paramInfo.paramSQLType = resolved.sqlType;
         paramInfo.columnSize = resolved.columnSize;
         paramInfo.decimalDigits = resolved.decimalDigits;
+        if (resolved.sqlType == SQL_SS_VECTOR) {
+            if (resolved.columnSize < sizeof(SQL_SS_VECTOR_STRUCT) ||
+                (resolved.columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) % sizeof(float) != 0)
+                throw py::value_error("ODBC returned invalid vector parameter metadata");
+            size_t dimensions =
+                (resolved.columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) / sizeof(float);
+            paramInfo.vectorBinding =
+                std::make_shared<VectorBinding>(dimensions, resolved.decimalDigits);
+            paramInfo.paramCType = SQL_C_SS_VECTOR;
+        }
     }
     return SQL_SUCCESS;
+}
+
+static void CheckJsonBindError(SQLHANDLE hStmt, SQLRETURN rc) {
+    const ErrorInfo error = SQLReadError(SQL_HANDLE_STMT, hStmt, rc);
+    if (error.sqlState == "HY004") {
+        py::object exceptionType =
+            py::module_::import("mssql_python.exceptions").attr("NotSupportedError");
+        py::object exception = exceptionType(
+            "The selected ODBC driver does not support native JSON binding; "
+            "use a qualified JSON-capable driver",
+            error.ddbcErrorMsg, py::arg("sqlstate") = error.sqlState,
+            py::arg("native_error") = error.nativeError);
+        PyErr_SetObject(exceptionType.ptr(), exception.ptr());
+        throw py::error_already_set();
+    }
+}
+
+[[noreturn]] static void ThrowParameterError(const SqlHandlePtr& statementHandle, SQLRETURN rc,
+                                        const std::string& operation) {
+    ErrorInfo error = SQLCheckError_Wrap(SQL_HANDLE_STMT, statementHandle, rc);
+    py::object raiseException =
+        py::module_::import("mssql_python.exceptions").attr("raise_exception");
+    raiseException(error.sqlState, operation + ": " + error.ddbcErrorMsg,
+                   "native_error"_a = error.nativeError);
+    throw std::runtime_error(operation);
 }
 
 static SQLRETURN PreResolveUdtTypes(SqlHandle& handle, SQLHANDLE hStmt,
@@ -515,11 +941,10 @@ static SQLRETURN PreResolveUdtTypes(SqlHandle& handle, SQLHANDLE hStmt,
         if (paramInfos[i].paramSQLType != SQL_SS_UDT) continue;
         SQLSMALLINT type, digits, nullable;
         SQLULEN size;
-        {
-            py::gil_scoped_release release;
-            rc = SQLDescribeParam_ptr(hStmt, static_cast<SQLUSMALLINT>(i + 1),
+        rc = CancellableCall(hStmt, [&] {
+            return SQLDescribeParam_ptr(hStmt, static_cast<SQLUSMALLINT>(i + 1),
                                       &type, &size, &digits, &nullable);
-        }
+        });
         if (!SQL_SUCCEEDED(rc)) {
             LOG("PreResolveUdtTypes: SQLDescribeParam failed for param[%zu], rc=%d", i, rc);
             return rc;
@@ -533,62 +958,26 @@ static SQLRETURN PreResolveUdtTypes(SqlHandle& handle, SQLHANDLE hStmt,
     return SQL_SUCCESS;
 }
 
-// Given a list of parameters and their ParamInfo, calls SQLBindParameter on
-// each of them with appropriate arguments.
-//
-// reuseMatchingBindings (execute() only): when the statement still holds the
-// previous execute()'s bindings and every parameter definition is unchanged,
-// rebind over those records instead of issuing SQL_RESET_PARAMS first. An
-// unchanged IPD lets msodbcsql and mssql-odbc keep their prepared handle and
-// send sp_execute; any difference resets first, as before.
-SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& params,
-                         std::vector<ParamInfo>& paramInfos,
-                         std::vector<std::shared_ptr<void>>& paramBuffers,
-                         const std::string& charEncoding = "utf-8",
-                         bool reuseMatchingBindings = false) {
-    PERF_TIMER("BindParameters");
-    LOG("BindParameters: Starting parameter binding for statement handle %p "
-        "with %zu parameters",
-        (void*)hStmt, params.size());
-
-    SQLRETURN describeRc = PreResolveUdtTypes(handle, hStmt, paramInfos);
-    if (!SQL_SUCCEEDED(describeRc)) return describeRc;
-    // GH-627: resolve unknown NULL param SQL types before binding any param.
-    describeRc = PreResolveUnknownNullTypes(handle, hStmt, paramInfos, &params);
-    if (!SQL_SUCCEEDED(describeRc))
-        return describeRc;
-
-    std::vector<ParamBindSignature> signature;
-    if (reuseMatchingBindings) {
-        signature.reserve(paramInfos.size());
-        for (const ParamInfo& info : paramInfos) {
-            signature.push_back({info.inputOutputType, info.paramCType, info.paramSQLType,
-                                 info.columnSize, info.decimalDigits, info.isDAE});
-        }
-        if (handle.paramsBound && (signature.empty() || signature != handle.boundParamSignature)) {
-            SQLRETURN resetRc = ResetParamBindings(handle, hStmt);
-            if (!SQL_SUCCEEDED(resetRc))
-                return resetRc;
-        }
-    }
-    // Until this binding completes, the statement's records are not reusable.
-    handle.boundParamSignature.clear();
-    handle.paramsBound = true;
-
-    for (int paramIndex = 0; paramIndex < params.size(); paramIndex++) {
-        const auto& param = params[paramIndex];
-        ParamInfo& paramInfo = paramInfos[paramIndex];
-        LOG("BindParameters: Processing param[%d] - C_Type=%d, SQL_Type=%d, "
-            "ColumnSize=%lu, DecimalDigits=%d, InputOutputType=%d",
-            paramIndex, paramInfo.paramCType, paramInfo.paramSQLType,
-            (unsigned long)paramInfo.columnSize, paramInfo.decimalDigits,
-            paramInfo.inputOutputType);
-        void* dataPtr = nullptr;
-        SQLLEN bufferLength = 0;
-        SQLLEN* strLenOrIndPtr = nullptr;
-
+static void PrepareParamBuffer(const py::handle& param, ParamInfo& paramInfo,
+                               std::vector<std::shared_ptr<void>>& paramBuffers,
+                               const std::string& charEncoding, int paramIndex,
+                               void*& dataPtr, SQLLEN& bufferLength, SQLLEN*& strLenOrIndPtr,
+                               bool tableCell = false) {
         // TODO: Add more data types like money, guid, interval, TVPs etc.
         switch (paramInfo.paramCType) {
+            case SQL_C_SS_VECTOR: {
+                if (!paramInfo.vectorBinding) {
+                    if (param.is_none())
+                        throw std::logic_error("Internal error: missing binding for a typed NULL vector parameter");
+                    paramInfo.vectorBinding = std::make_shared<VectorBinding>(param);
+                }
+                auto binding = paramInfo.vectorBinding;
+                paramBuffers.push_back(binding);
+                dataPtr = &binding->value;
+                bufferLength = static_cast<SQLLEN>(VectorBufferSize(binding->elements.size()));
+                strLenOrIndPtr = &binding->indicator;
+                break;
+            }
             case SQL_C_CHAR: {
                 if (!py::isinstance<py::str>(param) && !py::isinstance<py::bytearray>(param) &&
                     !py::isinstance<py::bytes>(param)) {
@@ -599,7 +988,7 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
                         "(Data-At-Execution) for large string streaming",
                         paramIndex);
                     dataPtr =
-                        const_cast<void*>(reinterpret_cast<const void*>(&paramInfos[paramIndex]));
+                        const_cast<void*>(reinterpret_cast<const void*>(&paramInfo));
                     strLenOrIndPtr = AllocateParamBuffer<SQLLEN>(paramBuffers);
                     *strLenOrIndPtr = SQL_LEN_DATA_AT_EXEC(0);
                     bufferLength = 0;
@@ -610,7 +999,8 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
                     if (py::isinstance<py::str>(param)) {
                         // Encode Unicode string using the specified encoding
                         try {
-                            py::object encoded = param.attr("encode")(charEncoding, "strict");
+                            py::object encoded =
+                                EncodeUnicodeValue(param.ptr(), charEncoding);
                             encodedStr = encoded.cast<std::string>();
                             LOG("BindParameters: param[%d] SQL_C_CHAR - Encoded with '%s', "
                                 "size=%zu bytes",
@@ -650,8 +1040,7 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
                 break;
             }
             case SQL_C_BINARY: {
-                if (!py::isinstance<py::str>(param) && !py::isinstance<py::bytearray>(param) &&
-                    !py::isinstance<py::bytes>(param)) {
+                if (!py::isinstance<py::bytearray>(param) && !py::isinstance<py::bytes>(param)) {
                     ThrowStdException(MakeParamMismatchErrorStr(paramInfo.paramCType, paramIndex));
                 }
                 if (paramInfo.isDAE) {
@@ -660,7 +1049,7 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
                         "for VARBINARY(MAX) streaming",
                         paramIndex);
                     dataPtr =
-                        const_cast<void*>(reinterpret_cast<const void*>(&paramInfos[paramIndex]));
+                        const_cast<void*>(reinterpret_cast<const void*>(&paramInfo));
                     strLenOrIndPtr = AllocateParamBuffer<SQLLEN>(paramBuffers);
                     *strLenOrIndPtr = SQL_LEN_DATA_AT_EXEC(0);
                     bufferLength = 0;
@@ -685,8 +1074,14 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
                 break;
             }
             case SQL_C_WCHAR: {
-                if (!py::isinstance<py::str>(param) && !py::isinstance<py::bytearray>(param) &&
-                    !py::isinstance<py::bytes>(param)) {
+                if (param.is_none() && paramInfo.paramSQLType == SQL_SS_JSON) {
+                    dataPtr = nullptr;
+                    strLenOrIndPtr = AllocateParamBuffer<SQLLEN>(paramBuffers);
+                    *strLenOrIndPtr = SQL_NULL_DATA;
+                    bufferLength = 0;
+                    break;
+                }
+                if (!py::isinstance<py::str>(param)) {
                     ThrowStdException(MakeParamMismatchErrorStr(paramInfo.paramCType, paramIndex));
                 }
                 if (paramInfo.isDAE) {
@@ -695,7 +1090,7 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
                         "NVARCHAR(MAX) streaming",
                         paramIndex);
                     dataPtr =
-                        const_cast<void*>(reinterpret_cast<const void*>(&paramInfos[paramIndex]));
+                        const_cast<void*>(reinterpret_cast<const void*>(&paramInfo));
                     strLenOrIndPtr = AllocateParamBuffer<SQLLEN>(paramBuffers);
                     *strLenOrIndPtr = SQL_LEN_DATA_AT_EXEC(0);
                     bufferLength = 0;
@@ -813,9 +1208,10 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
                     ThrowStdException(MakeParamMismatchErrorStr(paramInfo.paramCType, paramIndex));
                 }
                 int year = param.attr("year").cast<int>();
-                if (year < 1753 || year > 9999) {
+                const int minimumYear = tableCell ? 1 : 1753;
+                if (year < minimumYear || year > 9999) {
                     ThrowStdException("Date out of range for SQL Server "
-                                      "(1753-9999) at paramIndex " +
+                                      "(" + std::to_string(minimumYear) + "-9999) at paramIndex " +
                                       std::to_string(paramIndex));
                 }
                 // TODO: can be moved to python by registering SQL_DATE_STRUCT
@@ -973,6 +1369,81 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
                 ThrowStdException(errorString.str());
             }
         }
+}
+
+}  // namespace
+
+#include "tvp.hpp"
+
+namespace {
+
+// Given a list of parameters and their ParamInfo, calls SQLBindParameter on
+// each of them with appropriate arguments
+SQLRETURN BindParameters(const SqlHandlePtr& statementHandle, SQLHANDLE hStmt, const py::list& params,
+                         std::vector<ParamInfo>& paramInfos,
+                         std::vector<std::shared_ptr<void>>& paramBuffers,
+                         const std::string& charEncoding = "utf-8",
+                         bool reuseMatchingBindings = false) {
+    PERF_TIMER("BindParameters");
+    SqlHandle& handle = *statementHandle;
+    LOG("BindParameters: Starting parameter binding for statement handle %p "
+        "with %zu parameters",
+        (void*)hStmt, params.size());
+
+    if (params.size() != paramInfos.size()) {
+        ThrowStdException("Parameter count does not match parameter metadata count");
+    }
+
+    SQLRETURN describeRc = PreResolveUdtTypes(handle, hStmt, paramInfos);
+    if (!SQL_SUCCEEDED(describeRc)) return describeRc;
+    // GH-627: resolve unknown NULL param SQL types before binding any param.
+    describeRc = PreResolveUnknownNullTypes(handle, hStmt, paramInfos, &params);
+    if (!SQL_SUCCEEDED(describeRc)) return describeRc;
+
+    std::vector<ParamBindSignature> signature;
+    if (reuseMatchingBindings) {
+        signature.reserve(paramInfos.size());
+        for (const ParamInfo& info : paramInfos) {
+            signature.push_back({info.inputOutputType, info.paramCType, info.paramSQLType,
+                                 info.columnSize, info.decimalDigits, info.isDAE});
+        }
+    }
+    const bool hasTvp = std::any_of(paramInfos.begin(), paramInfos.end(),
+                                   [](const ParamInfo& info) { return info.isTVP; });
+    if (handle.paramsBound &&
+        (hasTvp || (reuseMatchingBindings &&
+                    (signature.empty() || signature != handle.boundParamSignature)))) {
+        SQLRETURN resetRc = ResetParamBindings(handle, hStmt);
+        if (!SQL_SUCCEEDED(resetRc)) return resetRc;
+    }
+    handle.boundParamSignature.clear();
+    handle.paramsBound = true;
+
+    for (int paramIndex = 0; paramIndex < params.size(); paramIndex++) {
+        const auto& param = params[paramIndex];
+        ParamInfo& paramInfo = paramInfos[paramIndex];
+        if (paramInfo.isDAE) {
+            paramInfo.dataPtr = py::reinterpret_borrow<py::object>(param);
+        }
+        LOG("BindParameters: Processing param[%d] - C_Type=%d, SQL_Type=%d, "
+            "ColumnSize=%lu, DecimalDigits=%d, InputOutputType=%d",
+            paramIndex, paramInfo.paramCType, paramInfo.paramSQLType,
+            (unsigned long)paramInfo.columnSize, paramInfo.decimalDigits,
+            paramInfo.inputOutputType);
+        void* dataPtr = nullptr;
+        SQLLEN bufferLength = 0;
+        SQLLEN* strLenOrIndPtr = nullptr;
+
+        if (paramInfo.isTVP) {
+            RETCODE rc = BindTableValuedParameter(statementHandle, paramIndex, param, paramInfo);
+            if (!SQL_SUCCEEDED(rc)) {
+                return rc;
+            }
+            continue;
+        }
+
+        PrepareParamBuffer(param, paramInfo, paramBuffers, charEncoding, paramIndex,
+                           dataPtr, bufferLength, strLenOrIndPtr);
         assert(SQLBindParameter_ptr && SQLGetStmtAttr_ptr && SQLSetDescField_ptr);
         RETCODE rc;
         {
@@ -988,6 +1459,7 @@ SQLRETURN BindParameters(SqlHandle& handle, SQLHANDLE hStmt, const py::list& par
             LOG("BindParameters: SQLBindParameter failed for param[%d] - "
                 "SQLRETURN=%d, C_Type=%d, SQL_Type=%d",
                 paramIndex, rc, paramInfo.paramCType, paramInfo.paramSQLType);
+            if (paramInfo.paramSQLType == SQL_SS_JSON) CheckJsonBindError(hStmt, rc);
             return rc;
         }
         // Special handling for Numeric type -
@@ -1597,17 +2069,17 @@ DriverHandle LoadDriverOrThrowException() {
 
     SQLDescribeParam_ptr = GetFunctionPointer<SQLDescribeParamFunc>(handle, "SQLDescribeParam");
 
-    bool success = SQLAllocHandle_ptr && SQLSetEnvAttr_ptr && SQLSetConnectAttr_ptr &&
-                   SQLSetStmtAttr_ptr && SQLGetConnectAttr_ptr && SQLDriverConnect_ptr &&
-                   SQLExecDirect_ptr && SQLPrepare_ptr && SQLBindParameter_ptr && SQLExecute_ptr &&
-                   SQLRowCount_ptr && SQLGetStmtAttr_ptr && SQLSetDescField_ptr && SQLFetch_ptr &&
-                   SQLFetchScroll_ptr && SQLGetData_ptr && SQLNumResultCols_ptr && SQLBindCol_ptr &&
-                   SQLDescribeCol_ptr && SQLMoreResults_ptr && SQLColAttribute_ptr &&
-                   SQLEndTran_ptr && SQLDisconnect_ptr && SQLFreeHandle_ptr && SQLFreeStmt_ptr &&
-                   SQLGetDiagRec_ptr && SQLGetInfo_ptr && SQLParamData_ptr && SQLPutData_ptr &&
-                   SQLTables_ptr && SQLDescribeParam_ptr && SQLGetTypeInfo_ptr &&
-                   SQLProcedures_ptr && SQLForeignKeys_ptr && SQLPrimaryKeys_ptr &&
-                   SQLSpecialColumns_ptr && SQLStatistics_ptr && SQLColumns_ptr;
+    bool success =
+        SQLAllocHandle_ptr && SQLSetEnvAttr_ptr && SQLSetConnectAttr_ptr && SQLSetStmtAttr_ptr &&
+        SQLGetConnectAttr_ptr && SQLDriverConnect_ptr && SQLExecDirect_ptr && SQLPrepare_ptr &&
+        SQLBindParameter_ptr && SQLExecute_ptr && SQLRowCount_ptr && SQLGetStmtAttr_ptr &&
+        SQLSetDescField_ptr && SQLFetch_ptr && SQLFetchScroll_ptr &&
+        SQLGetData_ptr && SQLNumResultCols_ptr && SQLBindCol_ptr && SQLDescribeCol_ptr &&
+        SQLMoreResults_ptr && SQLColAttribute_ptr && SQLEndTran_ptr && SQLDisconnect_ptr &&
+        SQLFreeHandle_ptr && SQLFreeStmt_ptr && SQLGetDiagRec_ptr && SQLGetInfo_ptr &&
+        SQLParamData_ptr && SQLPutData_ptr && SQLTables_ptr && SQLDescribeParam_ptr &&
+        SQLGetTypeInfo_ptr && SQLProcedures_ptr && SQLForeignKeys_ptr && SQLPrimaryKeys_ptr &&
+        SQLSpecialColumns_ptr && SQLStatistics_ptr && SQLColumns_ptr;
 
     if (!success) {
         ThrowStdException("Failed to load required function pointers from driver.");
@@ -1659,7 +2131,190 @@ void DriverLoader::loadDriver() {
     }
 }
 
+FailedBindingBuffers::FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers)
+    : _buffers(std::make_unique<std::vector<std::shared_ptr<void>>>(std::move(buffers))) {}
+
+FailedBindingBuffers::~FailedBindingBuffers() {
+    if (_buffers) {
+        // If even parent teardown failed, the driver may still use these addresses.
+        // Abandon native storage to process teardown rather than free bound buffers.
+        std::fputs("mssql-python: retaining binding storage after failed native teardown\n", stderr);
+        _buffers.release();
+    }
+}
+
 // SqlHandle definition
+static thread_local StatementOperation* activeStatementOperation = nullptr;
+
+class RetiredStatementError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+
+static void RaiseStatementError(const std::string& state, const std::string& message) {
+    py::module_::import("mssql_python.exceptions").attr("raise_exception")(state, message);
+}
+
+StatementOperation::StatementOperation(SqlHandlePtr statement, bool cancellable)
+    : handle(std::move(statement)), previous(activeStatementOperation), cancellable(cancellable) {
+    activeStatementOperation = this;
+}
+
+StatementOperation::~StatementOperation() {
+    if (activeStatementOperation == this)
+        activeStatementOperation = previous;
+}
+
+void StatementOperation::restartUnreferenced(bool allowCancellation) {
+    // The idle cache is the sole shared owner: no captured request can still
+    // target this token. Do not restart a token retained by a canceller.
+    previous = activeStatementOperation;
+    running.store(false, std::memory_order_relaxed);
+    requested.store(false, std::memory_order_relaxed);
+    finished.store(false, std::memory_order_relaxed);
+    cancelFailed = false;
+    cancellable = allowCancellation;
+    activeStatementOperation = this;
+}
+
+StatementOperation* StatementOperation::current(SQLHSTMT statement) {
+    auto* operation = activeStatementOperation;
+    return operation && operation->cancellable &&
+                   !operation->finished.load(std::memory_order_relaxed) && operation->handle &&
+                   operation->handle->get() == statement
+               ? operation : nullptr;
+}
+
+void StatementOperation::bind(SqlHandlePtr statement) {
+    // Called only by the owner, between native calls. cancel() may still
+    // hold the fence while the owner is reacquiring the GIL.
+    py::gil_scoped_release release;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!finished)
+        handle = std::move(statement);
+}
+
+bool StatementOperation::beginCall() {
+    if (requested)
+        return false;
+    running = true;
+    // A request that saw running=false must prevent entry. If it saw true,
+    // endCall joins SQLCancel before diagnostics or the next phase.
+    if (requested) {
+        endCall();
+        return false;
+    }
+    return true;
+}
+
+void StatementOperation::endCall() {
+    running = false;
+    // Sequentially consistent publication pairs with cancel's requested=true
+    // before it reads running: either no SQLCancel starts, or we join it.
+    if (requested) {
+        std::lock_guard<std::mutex> lock(mutex);
+    }
+}
+
+void StatementOperation::cancel() {
+    bool unsupported = false;
+    bool unsupportedOperation = false;
+    bool failedRequest = false;
+    {
+        py::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (finished || requested)
+            return;
+        if (!cancellable) {
+            unsupportedOperation = true;
+        } else if (!SQLCancel_ptr) {
+            unsupported = true;
+        } else {
+            requested = true;
+            if (running) {
+                try {
+                    handle->cancel();
+                } catch (const std::exception&) {
+                    cancelFailed = true;
+                    failedRequest = true;
+                }
+            }
+        }
+    }
+    if (unsupportedOperation)
+        RaiseStatementError("HYC00", "Cancellation is not supported for this operation");
+    if (unsupported)
+        RaiseStatementError("HYC00", "The selected ODBC provider does not support cancellation");
+    if (failedRequest)
+        RaiseStatementError("HY000", "SQLCancel failed; wait for the worker before closing");
+}
+
+bool StatementOperation::finish() {
+    bool result;
+    {
+        std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+        if (lock.owns_lock()) {
+            finished = true;
+            result = requested;
+        } else {
+            py::gil_scoped_release release;
+            std::lock_guard<std::mutex> wait(mutex);
+            finished = true;
+            result = requested;
+        }
+    }
+    if (activeStatementOperation == this)
+        activeStatementOperation = previous;
+    return result;
+}
+
+bool StatementOperation::finishUncaptured() {
+    // Called with the GIL held and only the slot/cache/scoped owner retaining
+    // this token. Capturing it for cancel() adds a shared owner before releasing
+    // the GIL, so no canceller can be holding or entering its completion fence.
+    finished.store(true, std::memory_order_relaxed);
+    if (activeStatementOperation == this)
+        activeStatementOperation = previous;
+    return requested.load(std::memory_order_relaxed);
+}
+
+SQLRETURN StatementOperation::checkResult(SQLHSTMT statement, SQLRETURN result, bool attempted) {
+    // endCall already joined cancellation. Later requests can only latch the
+    // logical operation; they cannot issue another SQLCancel against this call.
+    if (!requested)
+        return result;
+    if (attempted && result == SQL_INVALID_HANDLE) {
+        cancelFailed = true;
+        RaiseStatementError("HY000", "Invalid statement handle during cancellation");
+    }
+    ErrorInfo cancellation;
+    ErrorInfo failure;
+    if (attempted && (result == SQL_ERROR || result == SQL_SUCCESS_WITH_INFO)) {
+        for (SQLSMALLINT record = 1; record < 32767; ++record) {
+            auto error = SQLReadError(SQL_HANDLE_STMT, statement, SQL_ERROR, record);
+            if (error.sqlState.empty())
+                break;
+            // SQLCancel can win just before entry and close the cursor.
+            if (error.sqlState == "HY008" || error.sqlState == "HY007" ||
+                error.sqlState == "HY010" || error.sqlState == "24000") {
+                cancellation = std::move(error);
+            } else if (error.sqlState.substr(0, 2) != "01" &&
+                       error.sqlState != "00000") {
+                if (error.sqlState.substr(0, 2) == "08")
+                    cancelFailed = true;
+                if (failure.sqlState.empty())
+                    failure = std::move(error);
+            }
+        }
+    }
+    if (!failure.sqlState.empty())
+        RaiseStatementError(failure.sqlState, failure.ddbcErrorMsg);
+    RaiseStatementError("HY008", cancellation.ddbcErrorMsg.empty()
+                                    ? "Cancellation requested for the active operation"
+                                    : cancellation.ddbcErrorMsg);
+    return SQL_ERROR;
+}
+
 SqlHandle::SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle,
                      std::shared_ptr<ConnectionCleanupState> cleanupState)
     : _type(type), _handle(rawHandle), _cleanupState(std::move(cleanupState)) {
@@ -1685,7 +2340,26 @@ std::unique_lock<std::mutex> SqlHandle::lockForCleanup() const {
 }
 
 SQLHANDLE SqlHandle::get() const {
+    if (_failedBindingBuffers) {
+        throw RetiredStatementError(
+            "Statement is unavailable after failed binding cleanup; close the cursor");
+    }
     return _handle;
+}
+
+void SqlHandle::retainFailedParameters(std::vector<std::shared_ptr<void>> buffers) {
+    retainFailedBindings(std::make_shared<FailedBindingBuffers>(std::move(buffers)));
+}
+
+void SqlHandle::retainFailedBindings(std::shared_ptr<FailedBindingBuffers> buffers) {
+    _failedBindingBuffers = std::move(buffers);
+    py::gil_scoped_release release;
+    auto cleanupLock = lockForCleanup();
+    if (!_handle || _implicitly_freed || (_cleanupState && _cleanupState->disconnected)) {
+        _failedBindingBuffers->release();
+    } else if (_cleanupState) {
+        _cleanupState->failedBindingBuffers.push_back(_failedBindingBuffers);
+    }
 }
 
 SQLSMALLINT SqlHandle::type() const {
@@ -1705,8 +2379,12 @@ void SqlHandle::markImplicitlyFreed() {
                   _type);
         return;  // Refuse to mark - let normal free() handle it
     }
-    resultMetadata.clear();
+    clearResult();
     _implicitly_freed = true;
+    retainedDaeBindings.reset();
+    paramsBound = false;
+    boundParamSignature.clear();
+    boundParamBuffers.clear();
 }
 
 /*
@@ -1720,9 +2398,18 @@ void SqlHandle::free() {
     freeHandle();
 }
 
-SQLRETURN SqlHandle::freeHandle() {
+void SqlHandle::freeChecked() {
+    ErrorInfo error;
+    SQLRETURN result = freeHandle(&error);
+    if (!SQL_SUCCEEDED(result)) {
+        py::module_::import("mssql_python.exceptions").attr("raise_exception")(
+            error.sqlState.empty() ? "HY000" : error.sqlState, error.ddbcErrorMsg);
+    }
+}
+
+SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
     PERF_TIMER("SqlHandle::free");
-    resultMetadata.clear();
+    clearResult();
     bool pythonShuttingDown = is_python_finalizing();
     bool skipDuringShutdown = _type == SQL_HANDLE_STMT || _type == SQL_HANDLE_DBC;
 #ifdef _WIN32
@@ -1737,21 +2424,30 @@ SQLRETURN SqlHandle::freeHandle() {
         return SQL_SUCCESS;
     }
 
-    auto freeNative = [this]() -> SQLRETURN {
+    auto freeNative = [this, error]() -> SQLRETURN {
         auto cleanupLock = lockForCleanup();
         if (!_handle) {
+            if (error) *error = SQLReadError(_type, nullptr, SQL_INVALID_HANDLE);
             return SQL_INVALID_HANDLE;
         }
-        describeCache.clear();
-        if (_implicitly_freed || (_cleanupState && _cleanupState->disconnected)) {
-            _handle = nullptr;
-            return SQL_SUCCESS;
+        clearDescribeCache();
+        SQLRETURN ret = SQL_SUCCESS;
+        if (!_implicitly_freed && !(_cleanupState && _cleanupState->disconnected)) {
+            ret = SQLFreeHandle_ptr ? SQLFreeHandle_ptr(_type, _handle) : SQL_INVALID_HANDLE;
         }
-        SQLRETURN ret = SQLFreeHandle_ptr ? SQLFreeHandle_ptr(_type, _handle) : SQL_INVALID_HANDLE;
         if (SQL_SUCCEEDED(ret)) {
             _handle = nullptr;
-        } else if (_type == SQL_HANDLE_STMT && _cleanupState) {
-            _cleanupState->childFreeFailed = true;
+            retainedDaeBindings.reset();
+            paramsBound = false;
+            boundParamSignature.clear();
+            boundParamBuffers.clear();
+            if (_failedBindingBuffers) _failedBindingBuffers->release();
+        } else {
+            if (_type == SQL_HANDLE_STMT && _cleanupState) {
+                _cleanupState->childFreeFailed = true;
+            }
+            // get() rejects retired statements; cleanup still owns their raw handle.
+            if (error) *error = SQLReadError(_type, _handle, ret);
         }
         return ret;
     };
@@ -1765,7 +2461,7 @@ SQLRETURN SqlHandle::freeHandle() {
 }
 
 void SqlHandle::close_cursor() {
-    resultMetadata.clear();
+    clearResult();
     if (is_python_finalizing()) {
         return;
     }
@@ -1793,7 +2489,7 @@ void SqlHandle::close_cursor() {
 }
 
 void SqlHandle::cancel() {
-    resultMetadata.clear();
+    clearResult();
     if (is_python_finalizing()) {
         return;
     }
@@ -1828,7 +2524,7 @@ SQLRETURN SQLResetStmt_wrap(SqlHandlePtr statementHandle) {
     if (statementHandle->isImplicitlyFreed()) {
         return SQL_INVALID_HANDLE;
     }
-    statementHandle->resultMetadata.clear();
+    statementHandle->clearResult();
     if (!SQLFreeStmt_ptr) {
         DriverLoader::getInstance().loadDriver();
     }
@@ -1849,7 +2545,7 @@ SQLRETURN SQLResetStmt_wrap(SqlHandlePtr statementHandle) {
 
 SQLRETURN SQLGetTypeInfo_Wrapper(SqlHandlePtr StatementHandle, SQLSMALLINT DataType) {
     PERF_TIMER("SQLGetTypeInfo_Wrapper");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     if (!SQLGetTypeInfo_ptr) {
         ThrowStdException("SQLGetTypeInfo function not loaded");
     }
@@ -1862,7 +2558,7 @@ SQLRETURN SQLGetTypeInfo_Wrapper(SqlHandlePtr StatementHandle, SQLSMALLINT DataT
 SQLRETURN SQLProcedures_wrap(SqlHandlePtr StatementHandle, const py::object& catalogObj,
                              const py::object& schemaObj, const py::object& procedureObj) {
     PERF_TIMER("SQLProcedures_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     if (!SQLProcedures_ptr) {
         ThrowStdException("SQLProcedures function not loaded");
     }
@@ -1887,7 +2583,7 @@ SQLRETURN SQLForeignKeys_wrap(SqlHandlePtr StatementHandle, const py::object& pk
                               const py::object& fkCatalogObj, const py::object& fkSchemaObj,
                               const py::object& fkTableObj) {
     PERF_TIMER("SQLForeignKeys_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     if (!SQLForeignKeys_ptr) {
         ThrowStdException("SQLForeignKeys function not loaded");
     }
@@ -1920,7 +2616,7 @@ SQLRETURN SQLForeignKeys_wrap(SqlHandlePtr StatementHandle, const py::object& pk
 SQLRETURN SQLPrimaryKeys_wrap(SqlHandlePtr StatementHandle, const py::object& catalogObj,
                               const py::object& schemaObj, const std::u16string& table) {
     PERF_TIMER("SQLPrimaryKeys_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     if (!SQLPrimaryKeys_ptr) {
         ThrowStdException("SQLPrimaryKeys function not loaded");
     }
@@ -1943,7 +2639,7 @@ SQLRETURN SQLStatistics_wrap(SqlHandlePtr StatementHandle, const py::object& cat
                              const py::object& schemaObj, const std::u16string& table,
                              SQLUSMALLINT unique, SQLUSMALLINT reserved) {
     PERF_TIMER("SQLStatistics_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     if (!SQLStatistics_ptr) {
         ThrowStdException("SQLStatistics function not loaded");
     }
@@ -1966,7 +2662,7 @@ SQLRETURN SQLColumns_wrap(SqlHandlePtr StatementHandle, const py::object& catalo
                           const py::object& schemaObj, const py::object& tableObj,
                           const py::object& columnObj) {
     PERF_TIMER("SQLColumns_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     if (!SQLColumns_ptr) {
         ThrowStdException("SQLColumns function not loaded");
     }
@@ -2028,13 +2724,15 @@ ErrorInfo SQLReadError(SQLSMALLINT handleType, SQLHANDLE rawHandle, SQLRETURN re
 
             errorInfo.sqlState = utf16LeToUtf8Alloc(std::move(sqlStateUtf16));
             errorInfo.ddbcErrorMsg = utf16LeToUtf8Alloc(std::move(messageUtf16));
+            errorInfo.nativeError = nativeError;
         }
     }
     return errorInfo;
 }
 
-static void AppendDiagRecords(SQLHANDLE rawHandle, SQLSMALLINT handleType, py::handle records,
-                              bool internalTruncation = false) {
+static std::optional<bool> AppendDiagRecords(SQLHANDLE rawHandle, SQLSMALLINT handleType,
+                                           py::handle records, bool internalTruncation = false) {
+    bool hasTruncation = false;
     // Iterate through all available diagnostic records
     for (SQLSMALLINT recNumber = 1;; recNumber++) {
         SQLWCHAR sqlState[6] = {0};
@@ -2050,8 +2748,10 @@ static void AppendDiagRecords(SQLHANDLE rawHandle, SQLSMALLINT handleType, py::h
             if (stateReturn == SQL_NO_DATA)
                 break;
             // Skip only this continuation record, without retrieving its message text.
-            if (stateReturn == SQL_SUCCESS && std::equal(sqlState, sqlState + 6, u"01004"))
+            if (stateReturn == SQL_SUCCESS && std::equal(sqlState, sqlState + 6, u"01004")) {
+                hasTruncation = true;
                 continue;
+            }
             if (stateReturn != SQL_SUCCESS)
                 LOG("AppendDiagRecords: SQLSTATE lookup returned %d; reading full record %d",
                     stateReturn, recNumber);
@@ -2067,13 +2767,18 @@ static void AppendDiagRecords(SQLHANDLE rawHandle, SQLSMALLINT handleType, py::h
                                            message, SQL_MAX_MESSAGE_LENGTH_SQLSERVER, &messageLen);
         }
 
-        if (diagReturn == SQL_NO_DATA || !SQL_SUCCEEDED(diagReturn))
+        if (diagReturn == SQL_NO_DATA)
             break;
+        if (!SQL_SUCCEEDED(diagReturn))
+            return std::nullopt;
 
         std::u16string sqlStateUtf16 = dupeSqlWCharAsUtf16Le(sqlState, 5);
         // A continuation/probe can also carry unrelated warnings; filter each record.
-        if (internalTruncation && sqlStateUtf16 == u"01004")
-            continue;
+        if (sqlStateUtf16 == u"01004") {
+            hasTruncation = true;
+            if (internalTruncation)
+                continue;
+        }
         std::u16string messageUtf16 = dupeSqlWCharAsUtf16Le(
             message, std::min(static_cast<size_t>(messageLen),
                               static_cast<size_t>(SQL_MAX_MESSAGE_LENGTH_SQLSERVER - 1)));
@@ -2089,6 +2794,7 @@ static void AppendDiagRecords(SQLHANDLE rawHandle, SQLSMALLINT handleType, py::h
         if (PyList_Append(records.ptr(), record.ptr()) < 0)
             throw py::error_already_set();
     }
+    return hasTruncation;
 }
 
 py::list SQLGetAllDiagRecords(SqlHandlePtr handle) {
@@ -2118,11 +2824,64 @@ static bool FetchDiagnosticsAreEmpty(SQLHSTMT hStmt) {
 }
 
 // Called only with the GIL held, immediately after the originating ODBC call.
-static void CaptureFetchDiagnostics(SQLHSTMT hStmt, SQLRETURN ret, py::handle messages,
-                                    bool internalTruncation = false) {
-    if ((ret == SQL_SUCCESS_WITH_INFO || ret == SQL_NO_DATA) && messages && !messages.is_none() &&
-        !FetchDiagnosticsAreEmpty(hStmt))
-        AppendDiagRecords(hStmt, SQL_HANDLE_STMT, messages, internalTruncation);
+static std::optional<bool> CaptureFetchDiagnostics(SQLHSTMT hStmt, SQLRETURN ret,
+                                                  py::handle messages,
+                                                  bool internalTruncation = false) {
+    if ((ret == SQL_SUCCESS_WITH_INFO || ret == SQL_NO_DATA) && messages && !messages.is_none()) {
+        if (FetchDiagnosticsAreEmpty(hStmt))
+            return false;
+        return AppendDiagRecords(hStmt, SQL_HANDLE_STMT, messages, internalTruncation);
+    }
+    return std::nullopt;
+}
+
+constexpr SQLLEN INVALID_FETCH_INDICATOR = std::numeric_limits<SQLLEN>::min();
+
+static bool HasDataTruncationDiagnosticWithReader(SQLHSTMT hStmt,
+                                                  SQLGetDiagRecFunc getDiagRec) {
+    SQLWCHAR state[6] = {};
+    SQLINTEGER nativeError = 0;
+    SQLWCHAR message[SQL_MAX_MESSAGE_LENGTH] = {};
+    SQLSMALLINT messageLength = 0;
+    for (SQLSMALLINT record = 1;; ++record) {
+        const SQLRETURN ret =
+            getDiagRec(SQL_HANDLE_STMT, hStmt, record, state, &nativeError, message,
+                       SQL_MAX_MESSAGE_LENGTH, &messageLength);
+        if (ret == SQL_NO_DATA) return false;
+        if (!SQL_SUCCEEDED(ret)) {
+            ThrowStdException("Failed to read truncation diagnostics");
+        }
+        if (state[0] == '0' && state[1] == '1' && state[2] == '0' && state[3] == '0' &&
+            state[4] == '4') {
+            return true;
+        }
+    }
+}
+
+static bool HasDataTruncationDiagnostic(SQLHSTMT hStmt) {
+    return HasDataTruncationDiagnosticWithReader(hStmt, SQLGetDiagRec_ptr);
+}
+
+inline void ValidateSqlVariantProbeIndicator(SQLLEN indicator) {
+    if (indicator == INVALID_FETCH_INDICATOR) {
+        ThrowStdException("Driver did not write the sql_variant probe indicator");
+    }
+}
+
+inline void ValidateBoundFetchIndicator(SQLLEN dataLen, size_t fixedValueSize) {
+    if (dataLen == SQL_NO_TOTAL) {
+        if (fixedValueSize != 0) {
+            ThrowStdException("Fixed-width data indicator cannot be SQL_NO_TOTAL");
+        }
+        return;
+    }
+    if (dataLen < 0 && dataLen != SQL_NULL_DATA) {
+        ThrowStdException("Unexpected negative data length");
+    }
+    if (fixedValueSize != 0 && dataLen != SQL_NULL_DATA &&
+        static_cast<uint64_t>(dataLen) != fixedValueSize) {
+        ThrowStdException("Fixed-width data indicator does not match the bound buffer size");
+    }
 }
 
 static void CheckFetchError(const SqlHandlePtr& handle, SQLRETURN ret) {
@@ -2134,7 +2893,7 @@ static void CheckFetchError(const SqlHandlePtr& handle, SQLRETURN ret) {
 // Wrap SQLExecDirect
 SQLRETURN SQLExecDirect_wrap(SqlHandlePtr StatementHandle, const std::u16string& Query) {
     PERF_TIMER("SQLExecDirect_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     LOG("SQLExecDirect: Executing query directly - statement_handle=%p, "
         "query_length=%zu chars",
         (void*)StatementHandle->get(), Query.length());
@@ -2156,13 +2915,9 @@ SQLRETURN SQLExecDirect_wrap(SqlHandlePtr StatementHandle, const std::u16string&
 
     SQLWCHAR* queryPtr = reinterpretU16stringAsSqlWChar(Query);
     SQLRETURN ret;
-    {
-        // Release the GIL during the blocking ODBC call so that other Python
-        // threads (e.g. asyncio event loop, heartbeat threads) can run while
-        // SQL Server executes the query. See issue #540.
-        py::gil_scoped_release release;
-        ret = SQLExecDirect_ptr(StatementHandle->get(), queryPtr, SQL_NTS);
-    }
+    ret = CancellableCall(StatementHandle->get(), [&] {
+        return SQLExecDirect_ptr(StatementHandle->get(), queryPtr, SQL_NTS);
+    });
     if (!SQL_SUCCEEDED(ret)) {
         LOG("SQLExecDirect: Query execution failed - SQLRETURN=%d", ret);
     }
@@ -2174,7 +2929,7 @@ SQLRETURN SQLTables_wrap(SqlHandlePtr StatementHandle, const std::u16string& cat
                          const std::u16string& schema, const std::u16string& table,
                          const std::u16string& tableType) {
     PERF_TIMER("SQLTables_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     if (!SQLTables_ptr) {
         LOG("SQLTables: Function pointer not initialized, loading driver");
         DriverLoader::getInstance().loadDriver();
@@ -2210,18 +2965,16 @@ SQLRETURN SQLTables_wrap(SqlHandlePtr StatementHandle, const std::u16string& cat
 // When false and not prepared, throws (matching slow path behavior).
 // ---------------------------------------------------------------------------
 SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
-                              const std::u16string& query,
-                              py::list params,
-                              const py::object& input_sizes,
-                              py::list is_stmt_prepared,
-                              bool use_prepare,
-                              const py::dict& encoding_settings) {
+                          const std::u16string& query,
+                          py::list params, const py::object& input_sizes, py::list is_stmt_prepared,
+                          bool use_prepare, const py::dict& encoding_settings) {
     PERF_TIMER("SQLExecute_wrap");
+    ValidateInputSizes(input_sizes.ptr());
     if (!statementHandle || !statementHandle->get()) {
         return SQL_INVALID_HANDLE;
     }
 
-    statementHandle->resultMetadata.clear();
+    statementHandle->clearResult();
     SQLHANDLE hStmt = statementHandle->get();
 
     // This codec only applies to parameters already typed as real SQL_C_CHAR (1).
@@ -2244,7 +2997,8 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
     // Run DetectParamTypes BEFORE SQLPrepare so that type-detection errors
     // (unsupported type, NaN Decimal, precision overflow) don't leave the
     // cursor in a half-prepared state.
-    std::vector<ParamInfo> paramInfos = DetectParamTypes(params.ptr(), input_sizes.ptr());
+    std::vector<ParamInfo> paramInfos =
+        DetectParamTypes(params.ptr(), input_sizes.ptr(), charEncoding);
 
     RETCODE rc;
     bool already_prepared = is_stmt_prepared[0].cast<bool>();
@@ -2263,10 +3017,9 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
             if (!SQL_SUCCEEDED(rc))
                 return rc;
             SQLWCHAR* queryPtr = reinterpretU16stringAsSqlWChar(query);
-            {
-                py::gil_scoped_release release;
-                rc = SQLPrepare_ptr(hStmt, queryPtr, SQL_NTS);
-            }
+            rc = CancellableCall(hStmt, [&] {
+                return SQLPrepare_ptr(hStmt, queryPtr, SQL_NTS);
+            });
             if (!SQL_SUCCEEDED(rc)) return rc;
             statementHandle->clearDescribeCache();
             is_stmt_prepared[0] = py::bool_(true);
@@ -2275,34 +3028,18 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
         }
     }
 
+    const bool hasTvp = std::any_of(paramInfos.begin(), paramInfos.end(),
+                                   [](const ParamInfo& info) { return info.isTVP; });
     std::vector<std::shared_ptr<void>> paramBuffers;
-    // If binding stops part-way, records bound so far point at paramBuffers and
-    // the rest still point at the previous buffers. Keep both alive until the
-    // next reset or handle free; resetting here would clear the diagnostics.
-    auto retainPartialBuffers = [&]() {
-        auto& owned = statementHandle->boundParamBuffers;
-        owned.insert(owned.end(), std::make_move_iterator(paramBuffers.begin()),
-                     std::make_move_iterator(paramBuffers.end()));
-    };
     try {
-        rc = BindParameters(*statementHandle, hStmt, params, paramInfos, paramBuffers, charEncoding,
-                            /*reuseMatchingBindings=*/true);
-    } catch (...) {
-        retainPartialBuffers();
-        throw;
-    }
-    if (!SQL_SUCCEEDED(rc)) {
-        retainPartialBuffers();
-        return rc;
-    }
+    rc = BindParameters(statementHandle, hStmt, params, paramInfos, paramBuffers, charEncoding,
+                        /*reuseMatchingBindings=*/!hasTvp);
+    if (!SQL_SUCCEEDED(rc)) ThrowParameterError(statementHandle, rc, "Binding parameters");
     // The APD now points only at paramBuffers. Keep them on the handle; the
     // previous execution's buffers are no longer referenced and are freed on return.
     statementHandle->boundParamBuffers.swap(paramBuffers);
 
-    {
-        py::gil_scoped_release release;
-        rc = SQLExecute_ptr(hStmt);
-    }
+    rc = CancellableCall(hStmt, [&] { return SQLExecute_ptr(hStmt); });
 
     // DAE (Data-At-Execution) loop: when BindParameters marks a param as DAE
     // (large str/bytes/binary), SQLExecute returns SQL_NEED_DATA. We must
@@ -2311,15 +3048,22 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
     if (rc == SQL_NEED_DATA) {
         SQLPOINTER paramToken = nullptr;
         auto putData = [&](SQLPOINTER data, SQLLEN len) {
-            py::gil_scoped_release release;
-            return SQLPutData_ptr(hStmt, data, len);
+            if (statementHandle->get() != hStmt || statementHandle->isImplicitlyFreed())
+                throw std::runtime_error("Statement closed while producing parameter data");
+            SQLRETURN result = CancellableCall(hStmt, [&] { return SQLPutData_ptr(hStmt, data, len); });
+            if (!SQL_SUCCEEDED(result))
+                ThrowParameterError(statementHandle, result,
+                                "Sending parameter data (length " + std::to_string(len) + ")");
+            return result;
         };
         while (true) {
-            {
-                py::gil_scoped_release release;
-                rc = SQLParamData_ptr(hStmt, &paramToken);
-            }
+            rc = CancellableCall(hStmt, [&] { return SQLParamData_ptr(hStmt, &paramToken); });
             if (rc != SQL_NEED_DATA) break;
+
+            if (SendTableData(paramToken, paramInfos, putData, rc)) {
+                if (!SQL_SUCCEEDED(rc)) ThrowParameterError(statementHandle, rc, "Sending TVP data");
+                continue;
+            }
 
             // The DAE token is the &paramInfos[i] we handed to SQLBindParameter as the
             // parameter value (see BindParameters), and paramInfos is sized up front and
@@ -2332,69 +3076,53 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
             if (matchedInfo < first || matchedInfo >= last) {
                 ThrowStdException("SQLExecute: unrecognized paramToken from SQLParamData");
             }
-            PyObject* pyObj = matchedInfo->dataPtr.ptr();
-            if (!pyObj || pyObj == Py_None) {
-                py::gil_scoped_release release;
-                SQLPutData_ptr(hStmt, nullptr, 0);
-                continue;
-            }
-
-            if (PyUnicode_Check(pyObj)) {
-                if (matchedInfo->paramCType == SQL_C_WCHAR) {
-                    std::u16string u16 =
-                        borrow<py::str>(pyObj).cast<std::u16string>();
-                    rc = stream_dae_chunks(
-                        reinterpretU16stringAsSqlWChar(u16),
-                        u16.size() * sizeof(SQLWCHAR),
-                        putData);
-                    if (!SQL_SUCCEEDED(rc)) return rc;
-                } else if (matchedInfo->paramCType == SQL_C_CHAR) {
-                    std::string encodedStr;
-                    py::object encoded = borrow(pyObj)
-                                             .attr("encode")(charEncoding, "strict");
-                    encodedStr = encoded.cast<std::string>();
-                    rc = stream_dae_chunks(encodedStr.data(), encodedStr.size(), putData);
-                    if (!SQL_SUCCEEDED(rc)) return rc;
-                } else {
-                    ThrowStdException("SQLExecute: unsupported C type for str in DAE");
-                }
-            } else if (PyBytes_Check(pyObj) || PyByteArray_Check(pyObj)) {
-                // matchedInfo->dataPtr holds a strong ref to pyObj for the whole loop.
-                const char* dataPtr = nullptr;
-                size_t totalBytes = 0;
-                std::string bytesStorage;  // only used for the bytearray copy below
-
-                if (PyBytes_Check(pyObj)) {
-                    // bytes is immutable and kept alive by the strong ref above, so stream
-                    // straight from its internal buffer with no copy. This is the large-blob
-                    // DAE path, so skipping a full payload copy is the whole point.
-                    dataPtr = PyBytes_AS_STRING(pyObj);
-                    totalBytes = static_cast<size_t>(PyBytes_GET_SIZE(pyObj));
-                } else {
-                    // bytearray is mutable and the GIL is released mid-stream, so copy to a
-                    // stable buffer before streaming.
-                    bytesStorage.assign(PyByteArray_AS_STRING(pyObj),
-                                        static_cast<size_t>(PyByteArray_GET_SIZE(pyObj)));
-                    dataPtr = bytesStorage.data();
-                    totalBytes = bytesStorage.size();
-                }
-
-                rc = stream_dae_chunks(dataPtr, totalBytes, putData);
-                if (!SQL_SUCCEEDED(rc)) return rc;
-            } else {
-                ThrowStdException("SQLExecute: DAE only supported for str or bytes");
-            }
+            rc = StreamDAEParameter(*matchedInfo, charEncoding, putData);
+            if (!SQL_SUCCEEDED(rc)) return rc;
         }
-        if (!SQL_SUCCEEDED(rc) && rc != SQL_NO_DATA) return rc;
+        if (!SQL_SUCCEEDED(rc) && rc != SQL_NO_DATA)
+            ThrowParameterError(statementHandle, rc, "Executing parameters");
     }
 
-    if (!SQL_SUCCEEDED(rc) && rc != SQL_NO_DATA) return rc;
+    if (!SQL_SUCCEEDED(rc) && rc != SQL_NO_DATA)
+        ThrowParameterError(statementHandle, rc, "Executing parameters");
 
-    // Parameters stay bound (buffers owned by statementHandle) so a re-execution
-    // with identical definitions reuses the driver's prepared handle. Data-at-
-    // execution records hold &paramInfos[i] only as an opaque SQLParamData token,
-    // which the driver never dereferences outside this call.
-    return rc;
+    SQLRETURN exec_rc = rc;
+    // TVP descriptors point at per-execution row state. Scalar bindings keep
+    // main's prepared-handle reuse; TVP bindings must be detached before return.
+    if (hasTvp) {
+        rc = ResetParamBindings(*statementHandle, hStmt);
+        if (!SQL_SUCCEEDED(rc)) ThrowParameterError(statementHandle, rc, "Resetting parameters");
+    }
+    return exec_rc;
+    } catch (...) {
+        // Convert diagnostics to the original Python exception before cleanup
+        // can overwrite them. Keep every buffer alive until NEED_DATA is left.
+        if (statementHandle->get() == hStmt && !statementHandle->isImplicitlyFreed()) {
+            SQLRETURN resetResult;
+            {
+                py::gil_scoped_release release;
+                if (SQLCancel_ptr) SQLCancel_ptr(hStmt);
+                resetResult = ResetParamBindings(*statementHandle, hStmt);
+            }
+            SQLRETURN freeResult = statementHandle->freeHandle();
+            if (!SQL_SUCCEEDED(resetResult) && !SQL_SUCCEEDED(freeResult)) {
+                auto retainedInfos = std::make_shared<std::vector<ParamInfo>>(std::move(paramInfos));
+                auto& bound = statementHandle->boundParamBuffers;
+                paramBuffers.insert(paramBuffers.end(), std::make_move_iterator(bound.begin()),
+                                    std::make_move_iterator(bound.end()));
+                bound.clear();
+                paramBuffers.push_back(retainedInfos);
+                statementHandle->retainFailedParameters(std::move(paramBuffers));
+                // Bound tokens/indicators are native storage. Drop Python owners
+                // with the GIL held, before retained storage can outlive Python.
+                for (auto& info : *retainedInfos) {
+                    info.dataPtr = py::object();
+                    if (info.table) info.table->releasePythonState();
+                }
+            }
+        }
+        throw;
+    }
 }
 
 SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list& columnwise_params,
@@ -2405,6 +3133,9 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
     LOG("BindParameterArray: Starting column-wise array binding - "
         "param_count=%zu, param_set_size=%zu",
         columnwise_params.size(), paramSetSize);
+    if (columnwise_params.size() != paramInfos.size()) {
+        ThrowStdException("Parameter count does not match parameter metadata count");
+    }
 
     std::vector<std::shared_ptr<void>> tempBuffers;
 
@@ -2415,12 +3146,19 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
         describeRc = PreResolveUnknownNullTypes(handle, hStmt, paramInfos);
         if (!SQL_SUCCEEDED(describeRc))
             return describeRc;
+        size_t reservedParameterBytes = 0;
+        for (const ParamInfo& info : paramInfos) {
+            ReserveNativeParameterBytes(reservedParameterBytes, paramSetSize,
+                                        ParameterArrayElementSize(info));
+            ReserveNativeParameterBytes(reservedParameterBytes, paramSetSize, sizeof(SQLLEN));
+        }
         // Array bindings are never reused by execute().
         handle.boundParamSignature.clear();
         handle.paramsBound = true;
         for (int paramIndex = 0; paramIndex < columnwise_params.size(); ++paramIndex) {
             const py::list& columnValues = columnwise_params[paramIndex].cast<py::list>();
             ParamInfo& info = paramInfos[paramIndex];
+            const SQLULEN bufferSize = std::max(info.columnSize, info.arrayBufferSize);
             LOG("BindParameterArray: Processing param_index=%d, C_type=%d, "
                 "SQL_type=%d, column_size=%zu, decimal_digits=%d",
                 paramIndex, info.paramCType, info.paramSQLType, info.columnSize,
@@ -2435,6 +3173,44 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
             SQLLEN* strLenOrIndArray = nullptr;
             SQLLEN bufferLength = 0;
             switch (info.paramCType) {
+                case SQL_C_SS_VECTOR: {
+                    size_t dimensions = 0;
+                    int subtype = info.decimalDigits;
+                    for (auto item : columnValues) {
+                        if (!item.is_none()) {
+                            dimensions = item.attr("dimensions").cast<size_t>();
+                            subtype = item.attr("base_type").cast<std::string>() == "float16" ? 1 : 0;
+                            break;
+                        }
+                    }
+                    if (dimensions == 0) {
+                        if (info.columnSize < sizeof(SQL_SS_VECTOR_STRUCT))
+                            throw std::logic_error("Internal error: missing metadata for an all-NULL vector array");
+                        dimensions = (info.columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) / sizeof(float);
+                    }
+                    ValidateVectorShape(dimensions, subtype);
+                    if (info.columnSize != VectorBufferSize(dimensions) ||
+                        info.decimalDigits != subtype)
+                        throw py::value_error("Vector array must match its declared dimensions and subtype");
+                    auto structs = AllocateParamBufferArray<SQL_SS_VECTOR_STRUCT>(
+                        tempBuffers, paramSetSize);
+                    strLenOrIndArray = AllocateParamBufferArray<SQLLEN>(tempBuffers, paramSetSize);
+                    for (size_t i = 0; i < paramSetSize; ++i) {
+                        auto binding = columnValues[i].is_none()
+                            ? std::make_shared<VectorBinding>(dimensions, subtype)
+                            : std::make_shared<VectorBinding>(columnValues[i]);
+                        if (binding->value.dimension != dimensions || binding->value.type != subtype)
+                            throw py::value_error("Vector array dimensions and subtype must agree");
+                        structs[i] = binding->value;
+                        strLenOrIndArray[i] = binding->indicator;
+                        tempBuffers.push_back(binding);
+                    }
+                    dataPtr = structs;
+                    bufferLength = static_cast<SQLLEN>(VectorBufferSize(dimensions));
+                    info.columnSize = static_cast<SQLULEN>(bufferLength);
+                    info.decimalDigits = static_cast<SQLSMALLINT>(subtype);
+                    break;
+                }
                 case SQL_C_LONG: {
                     LOG("BindParameterArray: Binding SQL_C_LONG array - "
                         "param_index=%d, count=%zu",
@@ -2479,33 +3255,55 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                     LOG("BindParameterArray: Binding SQL_C_WCHAR array - "
                         "param_index=%d, count=%zu, column_size=%zu",
                         paramIndex, paramSetSize, info.columnSize);
+                    const size_t elementWidth = CheckedAddSize(
+                        bufferSize, 1, "Wide-character parameter size is too large");
+                    const size_t bufferBytes = CheckedMultiplySize(
+                        elementWidth, sizeof(SQLWCHAR),
+                        "Wide-character parameter length is too large");
+                    if (bufferBytes > static_cast<size_t>(std::numeric_limits<SQLLEN>::max())) {
+                        ThrowStdException("Wide-character parameter length is too large");
+                    }
                     SQLWCHAR* wcharArray = AllocateParamBufferArray<SQLWCHAR>(
-                        tempBuffers, paramSetSize * (info.columnSize + 1));
+                        tempBuffers,
+                        CheckedMultiplySize(paramSetSize, elementWidth,
+                                            "Wide-character parameter buffer is too large"));
                     strLenOrIndArray = AllocateParamBufferArray<SQLLEN>(tempBuffers, paramSetSize);
                     for (size_t i = 0; i < paramSetSize; ++i) {
                         if (columnValues[i].is_none()) {
                             strLenOrIndArray[i] = SQL_NULL_DATA;
-                            std::memset(wcharArray + i * (info.columnSize + 1), 0,
-                                        (info.columnSize + 1) * sizeof(SQLWCHAR));
+                            std::memset(wcharArray + i * (bufferSize + 1), 0,
+                                        (bufferSize + 1) * sizeof(SQLWCHAR));
                         } else {
-                            std::u16string wstr = columnValues[i].cast<std::u16string>();
-                            // u16string is already UTF-16, so the
-                            // original check is sufficient
-                            if (wstr.length() > info.columnSize) {
+                            if (!py::isinstance<py::str>(columnValues[i])) {
+                                ThrowStdException(
+                                    MakeParamMismatchErrorStr(info.paramCType, paramIndex));
+                            }
+                            if (static_cast<size_t>(
+                                    PyUnicode_GET_LENGTH(columnValues[i].ptr())) >
+                                bufferSize) {
                                 ThrowStdException("Input string exceeds allowed column size "
                                                   "at parameter index " +
                                                   std::to_string(paramIndex));
                             }
-                            std::memcpy(wcharArray + i * (info.columnSize + 1), wstr.c_str(),
-                                        (wstr.length() + 1) * sizeof(SQLWCHAR));
-                            strLenOrIndArray[i] = SQL_NTS;
+                            std::u16string text = columnValues[i].cast<std::u16string>();
+                            const size_t wcharLength = text.size();
+                            if (wcharLength > bufferSize) {
+                                ThrowStdException("Input string exceeds allowed column size "
+                                                  "at parameter index " +
+                                                  std::to_string(paramIndex));
+                            }
+                            SQLWCHAR* destination = wcharArray + i * elementWidth;
+                            std::copy_n(text.data(), wcharLength, destination);
+                            destination[wcharLength] = 0;
+                            strLenOrIndArray[i] =
+                                static_cast<SQLLEN>(wcharLength * sizeof(SQLWCHAR));
                         }
                     }
                     LOG("BindParameterArray: SQL_C_WCHAR bound - "
                         "param_index=%d",
                         paramIndex);
                     dataPtr = wcharArray;
-                    bufferLength = (info.columnSize + 1) * sizeof(SQLWCHAR);
+                    bufferLength = static_cast<SQLLEN>(bufferBytes);
                     break;
                 }
                 case SQL_C_TINYINT:
@@ -2576,28 +3374,46 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                     LOG("BindParameterArray: Binding SQL_C_CHAR/BINARY array - "
                         "param_index=%d, count=%zu, column_size=%zu, encoding='%s'",
                         paramIndex, paramSetSize, info.columnSize, charEncoding.c_str());
+                    const size_t elementWidth = CheckedAddSize(
+                        bufferSize, 1, "Character parameter size is too large");
+                    if (elementWidth > static_cast<size_t>(std::numeric_limits<SQLLEN>::max())) {
+                        ThrowStdException("Character parameter length is too large");
+                    }
                     char* charArray = AllocateParamBufferArray<char>(
-                        tempBuffers, paramSetSize * (info.columnSize + 1));
+                        tempBuffers,
+                        CheckedMultiplySize(paramSetSize, elementWidth,
+                                            "Character parameter buffer is too large"));
                     strLenOrIndArray = AllocateParamBufferArray<SQLLEN>(tempBuffers, paramSetSize);
                     for (size_t i = 0; i < paramSetSize; ++i) {
                         if (columnValues[i].is_none()) {
                             strLenOrIndArray[i] = SQL_NULL_DATA;
-                            std::memset(charArray + i * (info.columnSize + 1), 0,
-                                        info.columnSize + 1);
+                            std::memset(charArray + i * (bufferSize + 1), 0,
+                                        bufferSize + 1);
                         } else {
-                            std::string encodedStr;
-
+                            if (info.paramCType == SQL_C_BINARY &&
+                                !py::isinstance<py::bytes>(columnValues[i]) &&
+                                !py::isinstance<py::bytearray>(columnValues[i])) {
+                                ThrowStdException(MakeParamMismatchErrorStr(info.paramCType,
+                                                                            paramIndex));
+                            }
+                            py::object encoded;
+                            char* encodedData = nullptr;
+                            Py_ssize_t encodedSize = 0;
                             if (py::isinstance<py::str>(columnValues[i])) {
                                 // Use Python's codec system to encode the string with specified
                                 // encoding
                                 try {
-                                    py::object encoded =
-                                        columnValues[i].attr("encode")(charEncoding, "strict");
-                                    encodedStr = encoded.cast<std::string>();
+                                    encoded =
+                                        EncodeUnicodeValue(columnValues[i].ptr(), charEncoding);
+                                    if (PyBytes_AsStringAndSize(encoded.ptr(), &encodedData,
+                                                                &encodedSize) != 0) {
+                                        throw py::error_already_set();
+                                    }
                                     LOG("BindParameterArray: param[%d] row[%zu] SQL_C_CHAR - "
                                         "Encoded with '%s', "
                                         "size=%zu bytes",
-                                        paramIndex, i, charEncoding.c_str(), encodedStr.size());
+                                        paramIndex, i, charEncoding.c_str(),
+                                        static_cast<size_t>(encodedSize));
                                 } catch (const py::error_already_set& e) {
                                     LOG_ERROR("BindParameterArray: param[%d] row[%zu] SQL_C_CHAR - "
                                               "Failed to encode "
@@ -2608,29 +3424,41 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                                         std::to_string(paramIndex) + " row " + std::to_string(i) +
                                         " with encoding '" + charEncoding + "': " + e.what());
                                 }
+                            } else if (py::isinstance<py::bytes>(columnValues[i])) {
+                                encoded = py::reinterpret_borrow<py::object>(columnValues[i]);
+                                if (PyBytes_AsStringAndSize(encoded.ptr(), &encodedData,
+                                                            &encodedSize) != 0) {
+                                    throw py::error_already_set();
+                                }
+                            } else if (py::isinstance<py::bytearray>(columnValues[i])) {
+                                encodedData = PyByteArray_AsString(columnValues[i].ptr());
+                                encodedSize = PyByteArray_Size(columnValues[i].ptr());
+                                if (encodedData == nullptr || encodedSize < 0) {
+                                    throw py::error_already_set();
+                                }
                             } else {
-                                // bytes/bytearray - use as-is (already encoded)
-                                encodedStr = columnValues[i].cast<std::string>();
+                                ThrowStdException(
+                                    MakeParamMismatchErrorStr(info.paramCType, paramIndex));
                             }
 
-                            if (encodedStr.size() > info.columnSize) {
+                            const size_t dataSize = static_cast<size_t>(encodedSize);
+                            if (dataSize > bufferSize) {
                                 LOG("BindParameterArray: String/binary too "
                                     "long - param_index=%d, row=%zu, size=%zu, "
                                     "max=%zu",
-                                    paramIndex, i, encodedStr.size(), info.columnSize);
+                                    paramIndex, i, dataSize, info.columnSize);
                                 ThrowStdException("Input exceeds column size at index " +
                                                   std::to_string(i));
                             }
-                            std::memcpy(charArray + i * (info.columnSize + 1), encodedStr.c_str(),
-                                        encodedStr.size());
-                            strLenOrIndArray[i] = static_cast<SQLLEN>(encodedStr.size());
+                            std::copy_n(encodedData, dataSize, charArray + i * elementWidth);
+                            strLenOrIndArray[i] = static_cast<SQLLEN>(dataSize);
                         }
                     }
                     LOG("BindParameterArray: SQL_C_CHAR/BINARY bound - "
                         "param_index=%d",
                         paramIndex);
                     dataPtr = charArray;
-                    bufferLength = info.columnSize + 1;
+                    bufferLength = static_cast<SQLLEN>(elementWidth);
                     break;
                 }
                 case SQL_C_BIT: {
@@ -3018,13 +3846,15 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                 rc = SQLBindParameter_ptr(hStmt, static_cast<SQLUSMALLINT>(paramIndex + 1),
                                          static_cast<SQLUSMALLINT>(info.inputOutputType),
                                          static_cast<SQLSMALLINT>(info.paramCType),
-                                         static_cast<SQLSMALLINT>(info.paramSQLType), info.columnSize,
+                                         static_cast<SQLSMALLINT>(info.paramSQLType),
+                                         info.paramSQLType == SQL_SS_JSON ? 0 : info.columnSize,
                                          info.decimalDigits, dataPtr, bufferLength, strLenOrIndArray);
             }
             if (!SQL_SUCCEEDED(rc)) {
                 LOG("BindParameterArray: SQLBindParameter failed - "
                     "param_index=%d, SQLRETURN=%d",
                     paramIndex, rc);
+                if (info.paramSQLType == SQL_SS_JSON) CheckJsonBindError(hStmt, rc);
                 return rc;
             }
         }
@@ -3040,12 +3870,74 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
     return SQL_SUCCESS;
 }
 
+struct DaeRowBindings {
+    std::vector<ParamInfo> infos;
+    std::vector<std::shared_ptr<void>> buffers;
+};
+
+class DaeRowBindingGuard {
+  public:
+    DaeRowBindingGuard(const SqlHandlePtr& handle, const std::vector<ParamInfo>& infos)
+        : bindings(std::make_shared<DaeRowBindings>()), handle(handle) {
+        if (handle->retainedDaeBindings) {
+            const SQLRETURN rc = SQLFreeStmt_ptr(handle->get(), SQL_RESET_PARAMS);
+            CheckFetchError(handle, rc);
+            handle->retainedDaeBindings.reset();
+        }
+        bindings->infos = infos;
+        handle->retainedDaeBindings = bindings;
+    }
+
+    ~DaeRowBindingGuard() noexcept {
+        if (!finished) {
+            SQLRETURN cancelRc = SQL_ERROR;
+            SQLRETURN resetRc;
+            {
+                py::gil_scoped_release release;
+                if (SQLCancel_ptr) cancelRc = SQLCancel_ptr(handle->get());
+                resetRc = SQLFreeStmt_ptr(handle->get(), SQL_RESET_PARAMS);
+            }
+            if (!SQL_SUCCEEDED(cancelRc)) {
+                std::fputs("mssql-python: failed to cancel abandoned DAE execution\n", stderr);
+            }
+            if (SQL_SUCCEEDED(resetRc)) {
+                handle->retainedDaeBindings.reset();
+            } else {
+                std::fputs("mssql-python: failed to reset DAE parameters; retaining binding storage\n",
+                           stderr);
+            }
+        }
+        // Retained storage may be released by GIL-less connection cleanup.
+        for (auto& info : bindings->infos) {
+            info.dataPtr = py::object();
+        }
+    }
+
+    void finish() {
+        const SQLRETURN rc = SQLFreeStmt_ptr(handle->get(), SQL_RESET_PARAMS);
+        CheckFetchError(handle, rc);
+        finished = true;
+        handle->retainedDaeBindings.reset();
+    }
+
+    std::shared_ptr<DaeRowBindings> bindings;
+
+  private:
+    SqlHandlePtr handle;
+    bool finished = false;
+};
+
 SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16string& query,
                               const py::list& columnwise_params,
-                              std::vector<ParamInfo>& paramInfos, size_t paramSetSize,
+                              std::vector<ParamInfo>& paramInfos, py::handle paramSetSizeArg,
                               const py::dict& encodingSettings) {
     PERF_TIMER("SQLExecuteMany_wrap");
-    statementHandle->resultMetadata.clear();
+    const size_t paramSetSize = static_cast<size_t>(
+        ValidateNativeRowCountArgument(paramSetSizeArg, "Parameter set size", false));
+    if (!statementHandle || !statementHandle->get()) {
+        return SQL_INVALID_HANDLE;
+    }
+    statementHandle->clearResult();
     // executemany() binds parameter arrays; execute() must not reuse them.
     statementHandle->boundParamSignature.clear();
     LOG("SQLExecuteMany: Starting batch execution - param_count=%zu, "
@@ -3055,11 +3947,7 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
     SQLWCHAR* queryPtr = reinterpretU16stringAsSqlWChar(query);
     LOG("SQLExecuteMany: Using wide string query directly");
     RETCODE rc;
-    {
-        // Release the GIL during the blocking SQLPrepare network call.
-        py::gil_scoped_release release;
-        rc = SQLPrepare_ptr(hStmt, queryPtr, SQL_NTS);
-    }
+    rc = CancellableCall(hStmt, [&] { return SQLPrepare_ptr(hStmt, queryPtr, SQL_NTS); });
     if (!SQL_SUCCEEDED(rc)) {
         LOG("SQLExecuteMany: SQLPrepare failed - rc=%d", rc);
         return rc;
@@ -3097,6 +3985,8 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
             LOG("SQLExecuteMany: BindParameterArray failed - rc=%d", rc);
             return rc;
         }
+        // Cancellation can unwind before Python resets the statement.
+        statementHandle->boundParamBuffers.swap(paramBuffers);
 
         rc = SQLSetStmtAttr_ptr(hStmt, SQL_ATTR_PARAMSET_SIZE, (SQLPOINTER)paramSetSize, 0);
         if (!SQL_SUCCEEDED(rc)) {
@@ -3105,44 +3995,58 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
         }
         LOG("SQLExecuteMany: PARAMSET_SIZE set to %zu", paramSetSize);
 
-        {
-            // Release the GIL during the blocking SQLExecute network call.
-            py::gil_scoped_release release;
-            rc = SQLExecute_ptr(hStmt);
-        }
+        rc = CancellableCall(hStmt, [&] { return SQLExecute_ptr(hStmt); });
         LOG("SQLExecuteMany: SQLExecute completed - rc=%d", rc);
         return rc;
     } else {
         LOG("SQLExecuteMany: Using DAE (data-at-execution) - row_count=%zu",
-            columnwise_params.size());
-        size_t rowCount = columnwise_params.size();
+            paramSetSize);
+        if (columnwise_params.size() != paramInfos.size()) {
+            ThrowStdException("Parameter count does not match parameter metadata count");
+        }
+        std::vector<py::sequence> columns;
+        columns.reserve(columnwise_params.size());
+        for (py::handle column : columnwise_params) {
+            py::sequence values = py::reinterpret_borrow<py::sequence>(column);
+            if (static_cast<size_t>(py::len(values)) != paramSetSize) {
+                ThrowStdException("Parameter column length does not match parameter set size");
+            }
+            columns.push_back(std::move(values));
+        }
+        rc = SQLSetStmtAttr_ptr(hStmt, SQL_ATTR_PARAMSET_SIZE, (SQLPOINTER)1, 0);
+        if (!SQL_SUCCEEDED(rc)) return rc;
+        size_t rowCount = paramSetSize;
         for (size_t rowIndex = 0; rowIndex < rowCount; ++rowIndex) {
             LOG("SQLExecuteMany: Processing DAE row %zu of %zu", rowIndex + 1, rowCount);
-            py::list rowParams = columnwise_params[rowIndex];
+            py::list rowParams;
+            for (const auto& values : columns) {
+                rowParams.append(values[rowIndex]);
+            }
 
-            std::vector<std::shared_ptr<void>> paramBuffers;
-            rc = BindParameters(*statementHandle, hStmt, rowParams, paramInfos,
-                                paramBuffers, charEncoding);
+            DaeRowBindingGuard rowBindings(statementHandle, paramInfos);
+            auto& rowParamInfos = rowBindings.bindings->infos;
+            for (size_t paramIndex = 0; paramIndex < rowParamInfos.size(); ++paramIndex) {
+                if (rowParams[paramIndex].is_none()) {
+                    rowParamInfos[paramIndex].paramCType = SQL_C_DEFAULT;
+                    rowParamInfos[paramIndex].isDAE = false;
+                    rowParamInfos[paramIndex].dataPtr = py::none();
+                }
+            }
+            rc = BindParameters(statementHandle, hStmt, rowParams, rowParamInfos,
+                                rowBindings.bindings->buffers, charEncoding);
             if (!SQL_SUCCEEDED(rc)) {
                 LOG("SQLExecuteMany: BindParameters failed for row %zu - rc=%d", rowIndex, rc);
+                CheckFetchError(statementHandle, rc);
                 return rc;
             }
             LOG("SQLExecuteMany: Parameters bound for row %zu", rowIndex);
 
-            {
-                // Release the GIL during the blocking SQLExecute network call.
-                py::gil_scoped_release release;
-                rc = SQLExecute_ptr(hStmt);
-            }
+            rc = CancellableCall(hStmt, [&] { return SQLExecute_ptr(hStmt); });
             LOG("SQLExecuteMany: SQLExecute for row %zu - initial_rc=%d", rowIndex, rc);
             size_t dae_chunk_count = 0;
             while (rc == SQL_NEED_DATA) {
-                SQLPOINTER token;
-                {
-                    // Release the GIL around the blocking SQLParamData call.
-                    py::gil_scoped_release release;
-                    rc = SQLParamData_ptr(hStmt, &token);
-                }
+                SQLPOINTER token = nullptr;
+                rc = CancellableCall(hStmt, [&] { return SQLParamData_ptr(hStmt, &token); });
                 LOG("SQLExecuteMany: SQLParamData called - chunk=%zu, rc=%d, "
                     "token=%p",
                     dae_chunk_count, rc, token);
@@ -3150,49 +4054,28 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
                     LOG("SQLExecuteMany: SQLParamData failed - chunk=%zu, "
                         "rc=%d",
                         dae_chunk_count, rc);
+                    CheckFetchError(statementHandle, rc);
                     return rc;
                 }
+                if (rc != SQL_NEED_DATA) break;
 
-                py::object* py_obj_ptr = reinterpret_cast<py::object*>(token);
-                if (!py_obj_ptr) {
-                    LOG("SQLExecuteMany: NULL token pointer in DAE - chunk=%zu", dae_chunk_count);
-                    return SQL_ERROR;
+                auto matchedInfo = std::find_if(
+                    rowParamInfos.begin(), rowParamInfos.end(),
+                    [token](const ParamInfo& info) { return token == &info; });
+                if (matchedInfo == rowParamInfos.end()) {
+                    ThrowStdException(
+                        "SQLExecuteMany: unrecognized paramToken from SQLParamData");
                 }
-
-                if (py::isinstance<py::str>(*py_obj_ptr)) {
-                    std::string data = py_obj_ptr->cast<std::string>();
-                    SQLLEN data_len = static_cast<SQLLEN>(data.size());
-                    LOG("SQLExecuteMany: Sending string DAE data - chunk=%zu, "
-                        "length=%lld",
-                        dae_chunk_count, static_cast<long long>(data_len));
-                    rc = [&] {
-                        py::gil_scoped_release release;
-                        return SQLPutData_ptr(hStmt, (SQLPOINTER)data.c_str(), data_len);
-                    }();
-                    if (!SQL_SUCCEEDED(rc) && rc != SQL_NEED_DATA) {
-                        LOG("SQLExecuteMany: SQLPutData(string) failed - "
-                            "chunk=%zu, rc=%d",
-                            dae_chunk_count, rc);
-                    }
-                } else if (py::isinstance<py::bytes>(*py_obj_ptr) ||
-                           py::isinstance<py::bytearray>(*py_obj_ptr)) {
-                    std::string data = py_obj_ptr->cast<std::string>();
-                    SQLLEN data_len = static_cast<SQLLEN>(data.size());
-                    LOG("SQLExecuteMany: Sending bytes/bytearray DAE data - "
-                        "chunk=%zu, length=%lld",
-                        dae_chunk_count, static_cast<long long>(data_len));
-                    rc = [&] {
-                        py::gil_scoped_release release;
-                        return SQLPutData_ptr(hStmt, (SQLPOINTER)data.c_str(), data_len);
-                    }();
-                    if (!SQL_SUCCEEDED(rc) && rc != SQL_NEED_DATA) {
-                        LOG("SQLExecuteMany: SQLPutData(bytes) failed - "
-                            "chunk=%zu, rc=%d",
-                            dae_chunk_count, rc);
-                    }
-                } else {
-                    LOG("SQLExecuteMany: Unsupported DAE data type - chunk=%zu", dae_chunk_count);
-                    return SQL_ERROR;
+                const SQLRETURN streamRc =
+                    StreamDAEParameter(*matchedInfo, charEncoding,
+                        [&](SQLPOINTER data, SQLLEN length) {
+                            return CancellableCall(hStmt, [&] {
+                                return SQLPutData_ptr(hStmt, data, length);
+                            });
+                        });
+                if (!SQL_SUCCEEDED(streamRc)) {
+                    CheckFetchError(statementHandle, streamRc);
+                    return streamRc;
                 }
                 dae_chunk_count++;
             }
@@ -3202,8 +4085,11 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
 
             if (!SQL_SUCCEEDED(rc)) {
                 LOG("SQLExecuteMany: DAE row %zu failed - rc=%d", rowIndex, rc);
+                CheckFetchError(statementHandle, rc);
                 return rc;
             }
+
+            rowBindings.finish();
         }
         LOG("SQLExecuteMany: All DAE rows processed successfully - "
             "total_rows=%zu",
@@ -3335,7 +4221,7 @@ SQLRETURN SQLSpecialColumns_wrap(SqlHandlePtr StatementHandle, SQLSMALLINT ident
                                  const std::u16string& table, SQLSMALLINT scope,
                                  SQLSMALLINT nullable) {
     PERF_TIMER("SQLSpecialColumns_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     if (!SQLSpecialColumns_ptr) {
         ThrowStdException("SQLSpecialColumns function not loaded");
     }
@@ -3354,6 +4240,23 @@ SQLRETURN SQLSpecialColumns_wrap(SqlHandlePtr StatementHandle, SQLSMALLINT ident
                                  table.empty() ? 0 : SQL_NTS, scope, nullable);
 }
 
+std::shared_ptr<PendingArrowRows> PendingRowsForNextFetch(SqlHandlePtr handle) {
+    auto pending = handle->pendingArrowRows();
+    if (pending) {
+        pending->hasSelectedRow = false;
+        if (pending->next == pending->count) {
+            handle->setPendingArrowRows(nullptr);
+            return nullptr;
+        }
+    }
+    return pending;
+}
+
+SQLRETURN ReadSelectedArrowRow(SqlHandlePtr handle, PendingArrowRows& pending,
+                                SQLUSMALLINT columnCount, py::list& row,
+                                const std::string& charEncoding, py::handle messages,
+                                py::handle converters);
+
 // Wrap SQLFetch to retrieve rows
 SQLRETURN SQLFetch_wrap(SqlHandlePtr StatementHandle) {
     PERF_TIMER("SQLFetch_wrap");
@@ -3362,37 +4265,109 @@ SQLRETURN SQLFetch_wrap(SqlHandlePtr StatementHandle) {
         LOG("SQLFetch: Function pointer not initialized, loading driver");
         DriverLoader::getInstance().loadDriver();  // Load the driver
     }
+    if (auto pending = PendingRowsForNextFetch(StatementHandle)) {
+        pending->selectedRow = pending->next++;
+        pending->hasSelectedRow = true;
+        return SQL_SUCCESS;
+    }
 
     // Release the GIL during the blocking ODBC call
     SQLRETURN ret = SQL_ERROR;
     ResultMetadataFailureGuard metadataFailure(StatementHandle->resultMetadata, ret);
-    {
-        py::gil_scoped_release release;
-        ret = SQLFetch_ptr(StatementHandle->get());
-    }
+    ret = CancellableCall(StatementHandle->get(), [&] {
+        return SQLFetch_ptr(StatementHandle->get());
+    });
     return ret;
 }
 
-// Non-static so it can be called from inline functions in header
-py::object FetchLobColumnData(SQLHSTMT hStmt, SQLUSMALLINT colIndex, SQLSMALLINT cType,
-                              bool isWideChar, bool isBinary, const std::string& charEncoding,
-                              py::handle messages) {
+static SQLRETURN CancellableGetData(SQLHSTMT statement, SQLUSMALLINT column,
+                                    SQLSMALLINT type, SQLPOINTER buffer,
+                                    SQLLEN length, SQLLEN* indicator) {
+    return CancellableCall(statement, [&] {
+        return SQLGetData_ptr(statement, column, type, buffer, length, indicator);
+    });
+}
+
+inline void ValidateWideCharByteLength(SQLLEN dataLen) {
+    if (dataLen > 0 && dataLen % sizeof(SQLWCHAR) != 0) {
+        ThrowStdException("Wide-character data has an invalid byte length");
+    }
+}
+
+void ResetFetchIndicators(ColumnBuffers& buffers, size_t rowCount) {
+    for (auto& indicators : buffers.indicators) {
+        if (rowCount > indicators.size()) {
+            ThrowStdException("Fetch indicator reset exceeds the allocated row count");
+        }
+        std::fill_n(indicators.begin(), rowCount, INVALID_FETCH_INDICATOR);
+    }
+}
+
+static py::object FetchLobColumnDataImpl(
+    SQLHSTMT hStmt, SQLUSMALLINT colIndex, SQLSMALLINT cType, bool isWideChar, bool isBinary,
+    const std::string& charEncoding, py::handle messages, bool captureDiagnostics,
+    SQLGetDataFunc getData, bool (*hasTruncationDiagnostic)(SQLHSTMT),
+    bool sizeWideConversion = false) {
     PERF_TIMER("FetchLobColumnData");
     std::vector<char> buffer;
+    size_t dataSize = 0;
+    size_t reservedBytes = 0;
     SQLRETURN ret = SQL_SUCCESS_WITH_INFO;
     int loopCount = 0;
+    size_t chunkSize = DAE_CHUNK_SIZE;
+    if (sizeWideConversion) {
+        // Unix drivers can consume characters that do not fit during a truncated
+        // VARCHAR-to-WCHAR conversion. A binary probe does not consume data and
+        // bounds UTF-16 output by two bytes per source byte, plus the terminator.
+        SQLLEN sourceLength = INVALID_FETCH_INDICATOR;
+        ret = CancellableCall(hStmt, [&] {
+            return getData(hStmt, colIndex, SQL_C_BINARY, nullptr, 0, &sourceLength);
+        });
+        if (captureDiagnostics) {
+            CaptureFetchDiagnostics(hStmt, ret, messages, true);
+        }
+        if (!SQL_SUCCEEDED(ret)) {
+            ThrowStdException("SQLGetData failed to probe the UTF-16 LOB length");
+        }
+        if (sourceLength == SQL_NULL_DATA) {
+            return py::none();
+        }
+        if (sourceLength == 0) {
+            return py::str("");
+        }
+        if (sourceLength == SQL_NO_TOTAL) {
+            // VECTOR exposed as VARCHAR can report an unknown length on the binary
+            // probe. Keep streaming instead of enforcing a size we did not obtain.
+            sizeWideConversion = false;
+        } else if (sourceLength < 0 ||
+            sourceLength > (std::numeric_limits<SQLLEN>::max() -
+                            static_cast<SQLLEN>(sizeof(SQLWCHAR))) / 2) {
+            ThrowStdException("SQLGetData returned an invalid UTF-16 LOB source length");
+        } else {
+            chunkSize = std::max(chunkSize, static_cast<size_t>(sourceLength) * 2 + sizeof(SQLWCHAR));
+        }
+    }
 
+    ReserveNativeFetchBytes(reservedBytes, chunkSize, sizeof(char));
     while (true) {
         ++loopCount;
-        std::vector<char> chunk(DAE_CHUNK_SIZE, 0);
-        SQLLEN actualRead = 0;
-        {
-            // Release the GIL during blocking SQLGetData LOB streaming
-            py::gil_scoped_release release;
-            ret = SQLGetData_ptr(hStmt, colIndex, cType, chunk.data(), DAE_CHUNK_SIZE, &actualRead);
+        std::vector<char> chunk(chunkSize, 0);
+        SQLLEN actualRead = INVALID_FETCH_INDICATOR;
+        ret = CancellableCall(hStmt, [&] {
+            return getData(hStmt, colIndex, cType, chunk.data(),
+                           static_cast<SQLLEN>(chunkSize), &actualRead);
+        });
+        std::optional<bool> capturedTruncation;
+        if (captureDiagnostics) {
+            capturedTruncation = CaptureFetchDiagnostics(hStmt, ret, messages, true);
         }
-        CaptureFetchDiagnostics(hStmt, ret, messages, true);
 
+        if (ret == SQL_NO_DATA) {
+            if (dataSize == 0) {
+                ThrowStdException("LOB fetch returned no data before making progress");
+            }
+            break;
+        }
         if (ret == SQL_ERROR || !SQL_SUCCEEDED(ret) && ret != SQL_SUCCESS_WITH_INFO) {
             std::ostringstream oss;
             oss << "Error fetching LOB for column " << colIndex << ", cType=" << cType
@@ -3404,87 +4379,93 @@ py::object FetchLobColumnData(SQLHSTMT hStmt, SQLUSMALLINT colIndex, SQLSMALLINT
             LOG("FetchLobColumnData: Column %d is NULL at loop %d", colIndex, loopCount);
             return py::none();
         }
+        if (actualRead < 0 && actualRead != SQL_NO_TOTAL) {
+            ThrowStdException("Unexpected negative LOB data indicator");
+        }
+        if (isWideChar) {
+            ValidateWideCharByteLength(actualRead);
+        }
 
+        const size_t terminatorBytes = isBinary ? 0 : (isWideChar ? sizeof(SQLWCHAR) : 1);
+        const size_t payloadCapacity = chunkSize - terminatorBytes;
+        const bool continueForTruncation =
+            ret == SQL_SUCCESS_WITH_INFO &&
+            (capturedTruncation.has_value() ? *capturedTruncation
+                                           : hasTruncationDiagnostic(hStmt));
+        if (actualRead == SQL_NO_TOTAL && !continueForTruncation) {
+            ThrowStdException("LOB SQL_NO_TOTAL requires a truncation diagnostic");
+        }
+        if (actualRead >= 0 && static_cast<size_t>(actualRead) > payloadCapacity &&
+            !continueForTruncation) {
+            ThrowStdException("LOB data indicator exceeds the fetch buffer capacity");
+        }
         size_t bytesRead = 0;
         if (actualRead >= 0) {
             bytesRead = static_cast<size_t>(actualRead);
-            if (bytesRead > DAE_CHUNK_SIZE) {
-                bytesRead = DAE_CHUNK_SIZE;
+            if (continueForTruncation && bytesRead > payloadCapacity) {
+                bytesRead = payloadCapacity;
             }
         } else {
-            // fallback: use full buffer size if actualRead is unknown
-            bytesRead = DAE_CHUNK_SIZE;
+            bytesRead = payloadCapacity;
         }
-
-        // For character data, trim trailing null terminators
-        if (!isBinary && bytesRead > 0) {
-            if (!isWideChar) {
-                // Narrow characters
-                while (bytesRead > 0 && chunk[bytesRead - 1] == '\0') {
-                    --bytesRead;
-                }
-                if (bytesRead < DAE_CHUNK_SIZE) {
-                    LOG("FetchLobColumnData: Trimmed null terminator from "
-                        "narrow char data - loop=%d",
-                        loopCount);
-                }
-            } else {
-                // Wide characters
-                size_t wcharSize = sizeof(SQLWCHAR);
-                if (bytesRead >= wcharSize && (bytesRead % wcharSize == 0)) {
-                    size_t wcharCount = bytesRead / wcharSize;
-                    std::vector<SQLWCHAR> alignedBuf(wcharCount);
-                    std::memcpy(alignedBuf.data(), chunk.data(), bytesRead);
-                    while (wcharCount > 0 && alignedBuf[wcharCount - 1] == 0) {
-                        --wcharCount;
-                        bytesRead -= wcharSize;
-                    }
-                    if (bytesRead < DAE_CHUNK_SIZE) {
-                        LOG("FetchLobColumnData: Trimmed null terminator from "
-                            "wide char data - loop=%d",
-                            loopCount);
-                    }
-                }
-            }
+        if (continueForTruncation && bytesRead == 0) {
+            ThrowStdException("LOB fetch truncation made no progress");
+        }
+        if (isWideChar && bytesRead % sizeof(SQLWCHAR) != 0) {
+            ThrowStdException("SQLGetData returned an unaligned UTF-16 LOB length");
+        }
+        if (sizeWideConversion && (actualRead == SQL_NO_TOTAL ||
+                                   static_cast<size_t>(actualRead) > payloadCapacity)) {
+            ThrowStdException("SQLGetData exceeded the probed UTF-16 LOB buffer size");
         }
         if (bytesRead > 0) {
-            buffer.insert(buffer.end(), chunk.begin(), chunk.begin() + bytesRead);
+            const size_t previousSize = dataSize;
+            dataSize = ExtendNativeFetchBuffer(buffer, dataSize, bytesRead, reservedBytes);
+            std::copy_n(chunk.data(), bytesRead, buffer.data() + previousSize);
             LOG("FetchLobColumnData: Appended %zu bytes at loop %d", bytesRead, loopCount);
         }
-        if (ret == SQL_SUCCESS) {
+        if (ret == SQL_SUCCESS ||
+            (ret == SQL_SUCCESS_WITH_INFO && !continueForTruncation)) {
             LOG("FetchLobColumnData: SQL_SUCCESS - no more data at loop %d", loopCount);
             break;
         }
     }
-    LOG("FetchLobColumnData: Total bytes collected=%zu for column %d", buffer.size(), colIndex);
+    LOG("FetchLobColumnData: Total bytes collected=%zu for column %d", dataSize, colIndex);
 
-    if (buffer.empty()) {
+    if (dataSize == 0) {
         if (isBinary) {
             return py::bytes("");
         }
         return py::str("");
     }
     if (isWideChar) {
-        size_t wcharCount = buffer.size() / sizeof(SQLWCHAR);
-        std::vector<SQLWCHAR> alignedBuf(wcharCount);
-        std::memcpy(alignedBuf.data(), buffer.data(), buffer.size());
-        return py::cast(dupeSqlWCharAsUtf16Le(alignedBuf.data(), wcharCount));
+        if (dataSize % sizeof(SQLWCHAR) != 0) {
+            ThrowStdException("Wide-character LOB data has an invalid byte length");
+        }
+        int byteOrder = -1;
+        PyObject* decoded =
+            PyUnicode_DecodeUTF16(buffer.data(), static_cast<Py_ssize_t>(dataSize),
+                                  "strict", &byteOrder);
+        if (decoded == nullptr) {
+            throw py::error_already_set();
+        }
+        return py::reinterpret_steal<py::str>(decoded);
     }
     if (isBinary) {
         LOG("FetchLobColumnData: Returning binary data - %zu bytes for column "
             "%d",
-            buffer.size(), colIndex);
-        return py::bytes(buffer.data(), buffer.size());
+            dataSize, colIndex);
+        return py::bytes(buffer.data(), dataSize);
     }
 
     // For SQL_C_CHAR data, decode using the appropriate encoding.
     const std::string effectiveCharEncoding = GetEffectiveCharDecoding(charEncoding);
-    py::bytes raw_bytes(buffer.data(), buffer.size());
+    py::bytes raw_bytes(buffer.data(), dataSize);
     try {
         py::object decoded = raw_bytes.attr("decode")(effectiveCharEncoding, "strict");
         LOG("FetchLobColumnData: Decoded narrow string with '%s' - %zu bytes -> %zu chars for "
             "column %d",
-            effectiveCharEncoding.c_str(), buffer.size(), py::len(decoded), colIndex);
+            effectiveCharEncoding.c_str(), dataSize, py::len(decoded), colIndex);
         return decoded;
     } catch (const py::error_already_set& e) {
         LOG_ERROR("FetchLobColumnData: Failed to decode with '%s' for column %d: %s",
@@ -3492,6 +4473,15 @@ py::object FetchLobColumnData(SQLHSTMT hStmt, SQLUSMALLINT colIndex, SQLSMALLINT
         // Return raw bytes as fallback
         return raw_bytes;
     }
+}
+
+// Non-static so it can be called from inline functions in header
+py::object FetchLobColumnData(SQLHSTMT hStmt, SQLUSMALLINT colIndex, SQLSMALLINT cType,
+                              bool isWideChar, bool isBinary, const std::string& charEncoding,
+                              py::handle messages, bool sizeWideConversion) {
+    return FetchLobColumnDataImpl(hStmt, colIndex, cType, isWideChar, isBinary, charEncoding,
+                                  messages, true, SQLGetData_ptr,
+                                  HasDataTruncationDiagnostic, sizeWideConversion);
 }
 
 // Helper function to map sql_variant's underlying C type to SQL data type
@@ -3548,7 +4538,8 @@ SQLSMALLINT MapVariantCTypeToSQLType(SQLLEN variantCType) {
 
 // Helper function to check if a column requires SQLGetData streaming (LOB or sql_variant)
 static inline bool IsLobOrVariantColumn(SQLSMALLINT dataType, SQLULEN columnSize) {
-    return dataType == SQL_SS_VARIANT ||
+    // Vector buffers contain pointers; use the existing per-row GetData path.
+    return dataType == SQL_SS_VECTOR || dataType == SQL_SS_VARIANT || dataType == SQL_SS_JSON ||
            ((dataType == SQL_WVARCHAR || dataType == SQL_WLONGVARCHAR || dataType == SQL_VARCHAR ||
              dataType == SQL_LONGVARCHAR || dataType == SQL_VARBINARY ||
              dataType == SQL_LONGVARBINARY || dataType == SQL_SS_XML || dataType == SQL_SS_UDT) &&
@@ -3567,7 +4558,88 @@ static inline bool CanUseSingleRowForFetchMany(SQLSMALLINT dataType, SQLULEN col
     }
 }
 
-static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT colCount,
+static SQLSMALLINT FixedScalarCType(SQLSMALLINT type) {
+    switch (type) {
+        case SQL_INTEGER: return SQL_C_LONG;
+        case SQL_SMALLINT: return SQL_C_SHORT;
+        case SQL_BIGINT: return SQL_C_SBIGINT;
+        case SQL_REAL: return SQL_C_FLOAT;
+        case SQL_DOUBLE:
+        case SQL_FLOAT: return SQL_C_DOUBLE;
+        default: return 0;
+    }
+}
+
+static size_t FetchFixedScalarRun(SQLHSTMT statement, StatementOperation* operation,
+                                  const ResultMetadata& metadata, size_t first,
+                                  size_t count, py::list& row, py::handle messages,
+                                  SQLRETURN& result) {
+    constexpr size_t capacity = 16;
+    size_t length = 0;
+    while (length < capacity && first + length < count &&
+           FixedScalarCType(metadata.columns[first + length].dataType))
+        ++length;
+    if (length < 2)
+        return 0;
+    struct Cell {
+        SQLINTEGER integer;
+        SQLSMALLINT smallInteger;
+        SQLBIGINT big;
+        SQLREAL real;
+        SQLDOUBLE floating;
+        SQLLEN indicator = 0;
+        SQLPOINTER buffer(SQLSMALLINT type) {
+            switch (type) {
+                case SQL_C_LONG: return &integer;
+                case SQL_C_SHORT: return &smallInteger;
+                case SQL_C_SBIGINT: return &big;
+                case SQL_C_FLOAT: return &real;
+                default: return &floating;
+            }
+        }
+    };
+    std::array<Cell, capacity> cells;
+    PERF_TIMER("SQLGetData::scalar_group");
+    size_t read = 0;
+    bool admitted = true;
+    {
+        // Each column keeps its cancellation fence. A diagnostic-bearing return
+        // stops the group before any later call can overwrite its records.
+        py::gil_scoped_release release;
+        for (; read < length;) {
+            auto& cell = cells[read];
+            const auto type = FixedScalarCType(metadata.columns[first + read].dataType);
+            result = CancellableCallWithoutGIL(operation, [&] {
+                return SQLGetData_ptr(statement, static_cast<SQLUSMALLINT>(first + read + 1),
+                                      type, cell.buffer(type), 0, &cell.indicator);
+            }, admitted);
+            ++read;
+            if (result != SQL_SUCCESS)
+                break;
+        }
+    }
+    result = operation->checkResult(statement, result, admitted);
+    CaptureFetchDiagnostics(statement, result, messages);
+    for (size_t index = 0; index < read; ++index) {
+        const auto& cell = cells[index];
+        if (cell.indicator == SQL_NULL_DATA ||
+            (index + 1 == read && !SQL_SUCCEEDED(result))) {
+            row.append(py::none());
+            continue;
+        }
+        switch (metadata.columns[first + index].dataType) {
+            case SQL_INTEGER: row.append(static_cast<int>(cell.integer)); break;
+            case SQL_SMALLINT: row.append(static_cast<int>(cell.smallInteger)); break;
+            case SQL_BIGINT: row.append(static_cast<long long>(cell.big)); break;
+            case SQL_REAL: row.append(cell.real); break;
+            default: row.append(cell.floating); break;
+        }
+    }
+    return read;
+}
+
+static SQLRETURN GetRowData(
+                            const SqlHandlePtr& StatementHandle, SQLUSMALLINT colCount,
                             py::list& row, const std::string& charEncoding,
                             const std::string& wcharEncoding, int charCtype,
                             py::handle messages, const ResultMetadataCache::Snapshot& snapshot,
@@ -3577,6 +4649,14 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
     // Note: wcharEncoding parameter is reserved for future use
     // Currently WCHAR data always uses UTF-16LE for Windows compatibility
     (void)wcharEncoding;  // Suppress unused parameter warning
+    if (auto pending = StatementHandle->pendingArrowRows()) {
+        if (!pending->hasSelectedRow) {
+            ThrowStdException("Pending Arrow data requires a successful DDBCSQLFetch or "
+                              "DDBCSQLFetchScroll before DDBCSQLGetData");
+        }
+        return ReadSelectedArrowRow(StatementHandle, *pending, colCount, row,
+                                     charEncoding, messages, converters);
+    }
 
     LOG("SQLGetData: Getting data from %d columns for statement_handle=%p (charCtype=%d)", colCount,
         (void*)StatementHandle->get(), charCtype);
@@ -3599,7 +4679,22 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
         pending->columns.reserve(colCount);
     }
 
+    auto* operation = StatementOperation::current(hStmt);
+    const bool groupScalars = operation && metadata &&
+        (!converters || converters.is_none() ||
+         (PyDict_CheckExact(converters.ptr()) && PyDict_Size(converters.ptr()) == 0));
     for (SQLSMALLINT i = 1; i <= colCount; ++i) {
+        if (groupScalars) {
+            const auto read = FetchFixedScalarRun(hStmt, operation, *metadata,
+                                                  static_cast<size_t>(i - 1), colCount,
+                                                  row, messages, ret);
+            if (read) {
+                if (ret < 0)
+                    return ret;
+                i += static_cast<SQLSMALLINT>(read - 1);
+                continue;
+            }
+        }
         SQLWCHAR uncachedColumnName[256];
         const SQLWCHAR* columnName = uncachedColumnName;
         SQLSMALLINT columnNameLen;
@@ -3641,6 +4736,24 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             }
         }
 
+        if (dataType == SQL_SS_VECTOR) {
+            if (columnSize < sizeof(SQL_SS_VECTOR_STRUCT) ||
+                (columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) % sizeof(float) != 0)
+                throw py::value_error("ODBC returned invalid vector column metadata");
+            SQLLEN subtype = 0;
+            ret = SQLColAttribute_ptr(hStmt, i, SQL_DESC_SCALE, nullptr, 0, nullptr, &subtype);
+            CaptureFetchDiagnostics(hStmt, ret, messages);
+            if (!SQL_SUCCEEDED(ret)) return ret;
+            size_t dimensions = (columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) / sizeof(float);
+            VectorBinding binding(dimensions, static_cast<int>(subtype));
+            ret = CancellableGetData(hStmt, i, SQL_C_SS_VECTOR, &binding.value,
+                static_cast<SQLLEN>(VectorBufferSize(dimensions)), &binding.indicator);
+            CaptureFetchDiagnostics(hStmt, ret, messages);
+            if (!SQL_SUCCEEDED(ret)) return ret;
+            row.append(binding.toPython());
+            continue;
+        }
+
         // Preprocess sql_variant: detect underlying type to route to correct conversion logic
         SQLSMALLINT effectiveDataType = dataType;
         if (dataType == SQL_SS_VARIANT) {
@@ -3650,10 +4763,10 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             // 2. Initializes the variant metadata in the ODBC driver, which is required for
             //    SQLColAttribute(SQL_CA_SS_VARIANT_TYPE) to return the correct underlying C type.
             //    Without this probe call, SQLColAttribute returns incorrect type codes.
-            SQLLEN indicator;
+            SQLLEN indicator = INVALID_FETCH_INDICATOR;
             {
                 PERF_TIMER("sql_variant::null_probe");
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_BINARY, NULL, 0, &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_BINARY, NULL, 0, &indicator);
             }
             CaptureFetchDiagnostics(hStmt, ret, messages, true);
             if (!SQL_SUCCEEDED(ret)) {
@@ -3661,6 +4774,7 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                           ret);
                 return ret;
             }
+            ValidateSqlVariantProbeIndicator(indicator);
             if (indicator == SQL_NULL_DATA) {
                 row.append(py::none());
                 continue;
@@ -3720,7 +4834,7 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                         i, useWideChar ? "SQL_C_WCHAR" : "SQL_C_CHAR", (unsigned long)columnSize);
                     if (useWideChar) {
                         row.append(FetchLobColumnData(hStmt, i, SQL_C_WCHAR, true, false,
-                                                      "utf-16le", messages));
+                                                      "utf-16le", messages, true));
                     } else {
                         row.append(FetchLobColumnData(hStmt, i, SQL_C_CHAR, false, false,
                                                       effectiveCharEnc, messages));
@@ -3730,8 +4844,8 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                     uint64_t fetchBufferSize =
                         (columnSize + 1) * sizeof(SQLWCHAR);  // +1 for null terminator
                     std::vector<SQLWCHAR> dataBuffer(columnSize + 1);
-                    SQLLEN dataLen;
-                    ret = SQLGetData_ptr(hStmt, i, SQL_C_WCHAR, dataBuffer.data(), fetchBufferSize,
+                    SQLLEN dataLen = INVALID_FETCH_INDICATOR;
+                    ret = CancellableGetData(hStmt, i, SQL_C_WCHAR, dataBuffer.data(), fetchBufferSize,
                                          &dataLen);
                     CaptureFetchDiagnostics(
                         hStmt, ret, messages,
@@ -3740,6 +4854,7 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                              dataLen >= static_cast<SQLLEN>(fetchBufferSize)));
                     if (SQL_SUCCEEDED(ret)) {
                         if (dataLen > 0) {
+                            ValidateWideCharByteLength(dataLen);
                             uint64_t numCharsInData = dataLen / sizeof(SQLWCHAR);
                             if (numCharsInData < dataBuffer.size()) {
                                 // Construct with explicit length: SQLGetData reports the
@@ -3765,7 +4880,7 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                                     "truncated, using streaming LOB",
                                     i);
                                 row.append(FetchLobColumnData(hStmt, i, SQL_C_WCHAR, true, false,
-                                                              "utf-16le", messages));
+                                                              "utf-16le", messages, true));
                             }
                         } else if (dataLen == SQL_NULL_DATA) {
                             LOG("SQLGetData: Column %d is NULL (CHAR via WCHAR)", i);
@@ -3781,7 +4896,7 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                                 "streaming via FetchLobColumnData",
                                 i);
                             row.append(FetchLobColumnData(hStmt, i, SQL_C_WCHAR, true, false,
-                                                          "utf-16le", messages));
+                                                          "utf-16le", messages, true));
                         } else if (dataLen < 0) {
                             LOG("SQLGetData: Unexpected negative data length "
                                 "for column %d - dataType=%d, dataLen=%ld",
@@ -3819,8 +4934,8 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                     // VARCHAR(10)).
                     uint64_t fetchBufferSize = columnSize * 4 + 1 /* null-termination */;
                     std::vector<SQLCHAR> dataBuffer(fetchBufferSize);
-                    SQLLEN dataLen;
-                    ret = SQLGetData_ptr(hStmt, i, SQL_C_CHAR, dataBuffer.data(), dataBuffer.size(),
+                    SQLLEN dataLen = INVALID_FETCH_INDICATOR;
+                    ret = CancellableGetData(hStmt, i, SQL_C_CHAR, dataBuffer.data(), dataBuffer.size(),
                                          &dataLen);
                     CaptureFetchDiagnostics(
                         hStmt, ret, messages,
@@ -3896,8 +5011,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                 }
                 break;
             }
+            case SQL_SS_JSON:
             case SQL_SS_XML: {
-                LOG("SQLGetData: Streaming XML for column %d", i);
+                LOG("SQLGetData: Streaming JSON/XML for column %d", i);
                 row.append(
                     FetchLobColumnData(hStmt, i, SQL_C_WCHAR, true, false, "utf-16le", messages));
                 break;
@@ -3915,8 +5031,8 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                     uint64_t fetchBufferSize =
                         (columnSize + 1) * sizeof(SQLWCHAR);  // +1 for null terminator
                     std::vector<SQLWCHAR> dataBuffer(columnSize + 1);
-                    SQLLEN dataLen;
-                    ret = SQLGetData_ptr(hStmt, i, SQL_C_WCHAR, dataBuffer.data(), fetchBufferSize,
+                    SQLLEN dataLen = INVALID_FETCH_INDICATOR;
+                    ret = CancellableGetData(hStmt, i, SQL_C_WCHAR, dataBuffer.data(), fetchBufferSize,
                                          &dataLen);
                     CaptureFetchDiagnostics(
                         hStmt, ret, messages,
@@ -3925,6 +5041,7 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                              dataLen >= static_cast<SQLLEN>(fetchBufferSize)));
                     if (SQL_SUCCEEDED(ret)) {
                         if (dataLen > 0) {
+                            ValidateWideCharByteLength(dataLen);
                             uint64_t numCharsInData = dataLen / sizeof(SQLWCHAR);
                             if (numCharsInData < dataBuffer.size()) {
                                 // Construct with explicit length: SQLGetData reports the
@@ -3995,8 +5112,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_INTEGER: {
                 SQLINTEGER intValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_LONG, &intValue, 0, &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_LONG, &intValue, 0, &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator != SQL_NULL_DATA) {
                     row.append(static_cast<int>(intValue));
                 } else {
@@ -4007,8 +5125,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_SMALLINT: {
                 SQLSMALLINT smallIntValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_SHORT, &smallIntValue, 0, &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_SHORT, &smallIntValue, 0, &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator == SQL_NULL_DATA) {
                     row.append(py::none());
                     break;
@@ -4026,8 +5145,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_REAL: {
                 SQLREAL realValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_FLOAT, &realValue, 0, &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_FLOAT, &realValue, 0, &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator == SQL_NULL_DATA) {
                     row.append(py::none());
                     break;
@@ -4045,9 +5165,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_DECIMAL:
             case SQL_NUMERIC: {
                 SQLCHAR numericStr[MAX_DIGITS_IN_NUMERIC] = {0};
-                SQLLEN indicator = 0;
+                SQLLEN indicator = INVALID_FETCH_INDICATOR;
 
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_CHAR, numericStr, sizeof(numericStr),
+                ret = CancellableGetData(hStmt, i, SQL_C_CHAR, numericStr, sizeof(numericStr),
                                      &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
 
@@ -4056,6 +5176,11 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                     break;
                 }
                 if (SQL_SUCCEEDED(ret)) {
+                    if (indicator == SQL_NULL_DATA) {
+                        row.append(py::none());
+                        break;
+                    }
+                    ValidateDecimalDataLength(indicator);
                     try {
                         // Validate 'indicator' to avoid buffer overflow and
                         // fallback to a safe null-terminated read when length
@@ -4110,8 +5235,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_FLOAT: {
                 SQLDOUBLE doubleValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_DOUBLE, &doubleValue, 0, &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_DOUBLE, &doubleValue, 0, &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator == SQL_NULL_DATA) {
                     row.append(py::none());
                     break;
@@ -4129,8 +5255,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_BIGINT: {
                 SQLBIGINT bigintValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_SBIGINT, &bigintValue, 0, &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_SBIGINT, &bigintValue, 0, &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator == SQL_NULL_DATA) {
                     row.append(py::none());
                     break;
@@ -4148,9 +5275,10 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_TYPE_DATE: {
                 SQL_DATE_STRUCT dateValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_TYPE_DATE, &dateValue, sizeof(dateValue),
+                ret = CancellableGetData(hStmt, i, SQL_C_TYPE_DATE, &dateValue, sizeof(dateValue),
                                      &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator != SQL_NULL_DATA) {
                     row.append(
                         FetchTemporal::date(dateValue.year, dateValue.month, dateValue.day));
@@ -4163,8 +5291,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_SS_TIME2: {
                 SQL_SS_TIME2_STRUCT t2 = {};
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_SS_TIME2, &t2, sizeof(t2), &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_SS_TIME2, &t2, sizeof(t2), &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator != SQL_NULL_DATA) {
                     row.append(FetchTemporal::time(
                         t2.hour, t2.minute, t2.second, t2.fraction / 1000));  // ns to µs
@@ -4183,9 +5312,10 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_DATETIME: {
                 SQL_TIMESTAMP_STRUCT timestampValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_TYPE_TIMESTAMP, &timestampValue,
+                ret = CancellableGetData(hStmt, i, SQL_C_TYPE_TIMESTAMP, &timestampValue,
                                      sizeof(timestampValue), &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator == SQL_NULL_DATA) {
                     row.append(py::none());
                     break;
@@ -4206,10 +5336,11 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             }
             case SQL_SS_TIMESTAMPOFFSET: {
                 DateTimeOffset dtoValue;
-                SQLLEN indicator;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_SS_TIMESTAMPOFFSET, &dtoValue,
+                SQLLEN indicator = INVALID_FETCH_INDICATOR;
+                ret = CancellableGetData(hStmt, i, SQL_C_SS_TIMESTAMPOFFSET, &dtoValue,
                                      sizeof(dtoValue), &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator != SQL_NULL_DATA) {
                     LOG("SQLGetData: Retrieved DATETIMEOFFSET for column %d - "
                         "%d-%d-%d %d:%d:%d, fraction_ns=%u, tz_hour=%d, "
@@ -4259,8 +5390,8 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
                 } else {
                     // Small VARBINARY, fetch directly
                     std::vector<SQLCHAR> dataBuffer(columnSize);
-                    SQLLEN dataLen;
-                    ret = SQLGetData_ptr(hStmt, i, SQL_C_BINARY, dataBuffer.data(), columnSize,
+                    SQLLEN dataLen = INVALID_FETCH_INDICATOR;
+                    ret = CancellableGetData(hStmt, i, SQL_C_BINARY, dataBuffer.data(), columnSize,
                                          &dataLen);
                     CaptureFetchDiagnostics(hStmt, ret, messages,
                                             ret == SQL_SUCCESS_WITH_INFO &&
@@ -4300,8 +5431,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_TINYINT: {
                 SQLCHAR tinyIntValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_TINYINT, &tinyIntValue, 0, &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_TINYINT, &tinyIntValue, 0, &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator == SQL_NULL_DATA) {
                     row.append(py::none());
                     break;
@@ -4319,8 +5451,9 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
             case SQL_BIT: {
                 SQLCHAR bitValue;
                 SQLLEN indicator = 0;
-                ret = SQLGetData_ptr(hStmt, i, SQL_C_BIT, &bitValue, 0, &indicator);
+                ret = CancellableGetData(hStmt, i, SQL_C_BIT, &bitValue, 0, &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
                 if (SQL_SUCCEEDED(ret) && indicator == SQL_NULL_DATA) {
                     row.append(py::none());
                     break;
@@ -4338,10 +5471,11 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
 #if (ODBCVER >= 0x0350)
             case SQL_GUID: {
                 SQLGUID guidValue;
-                SQLLEN indicator;
+                SQLLEN indicator = INVALID_FETCH_INDICATOR;
                 ret =
-                    SQLGetData_ptr(hStmt, i, SQL_C_GUID, &guidValue, sizeof(guidValue), &indicator);
+                    CancellableGetData(hStmt, i, SQL_C_GUID, &guidValue, sizeof(guidValue), &indicator);
                 CaptureFetchDiagnostics(hStmt, ret, messages);
+                ValidateDirectFetchDataLength(ret, effectiveDataType, indicator);
 
                 if (SQL_SUCCEEDED(ret) && indicator != SQL_NULL_DATA) {
                     std::vector<char> guid_bytes(16);
@@ -4385,7 +5519,7 @@ static SQLRETURN GetRowData(const SqlHandlePtr& StatementHandle, SQLUSMALLINT co
         }
     }
     if (!complete) {
-        StatementHandle->resultMetadata.clear();
+        StatementHandle->clearResult();
     } else if (pending && pending->columns.size() == colCount) {
         pending->completeResult = completeResult;
         StatementHandle->resultMetadata.publish(snapshot.generation, std::move(pending));
@@ -4427,10 +5561,7 @@ static SQLRETURN FetchSingleRow(const SqlHandlePtr& handle, py::list& row,
             return ret;
         handle->fetchColumnsUnbound = true;
     }
-    {
-        py::gil_scoped_release release;
-        ret = SQLFetch_ptr(hStmt);
-    }
+    ret = CancellableCall(hStmt, [&] { return SQLFetch_ptr(hStmt); });
     CaptureFetchDiagnostics(hStmt, ret, messages);
     if (SQL_SUCCEEDED(ret)) {
         const auto snapshot = handle->resultMetadata.snapshot();
@@ -4453,19 +5584,30 @@ SQLRETURN SQLFetchScroll_wrap(SqlHandlePtr StatementHandle, SQLSMALLINT FetchOri
             "the driver.");
         DriverLoader::getInstance().loadDriver();  // Load the driver
     }
+    if (StatementHandle->pendingArrowRows()) {
+        if (FetchOrientation != SQL_FETCH_NEXT) {
+            ThrowStdException("Only SQL_FETCH_NEXT is supported while Arrow rows remain pending");
+        }
+        SQLRETURN ret = SQLFetch_wrap(StatementHandle);
+        CheckFetchError(StatementHandle, ret);
+        if (SQL_SUCCEEDED(ret) && row_data.size() == 0) {
+            const SQLSMALLINT colCount = SQLNumResultCols_wrap(StatementHandle);
+            ret = SQLGetData_wrap(StatementHandle, colCount, row_data);
+        }
+        return ret;
+    }
 
     // Unbind any columns from previous fetch operations to avoid memory
     // corruption
-    SQLFreeStmt_ptr(StatementHandle->get(), SQL_UNBIND);
+    CheckFetchError(StatementHandle, SQLFreeStmt_ptr(StatementHandle->get(), SQL_UNBIND));
 
     // Perform scroll operation
     SQLRETURN ret = SQL_ERROR;
     ResultMetadataFailureGuard metadataFailure(StatementHandle->resultMetadata, ret);
-    {
-        // Release the GIL during the blocking ODBC fetch
-        py::gil_scoped_release release;
-        ret = SQLFetchScroll_ptr(StatementHandle->get(), FetchOrientation, FetchOffset);
-    }
+    ret = CancellableCall(StatementHandle->get(), [&] {
+        return SQLFetchScroll_ptr(StatementHandle->get(), FetchOrientation, FetchOffset);
+    });
+    CheckFetchError(StatementHandle, ret);
 
     // If successful and caller wants data, retrieve it
     if (SQL_SUCCEEDED(ret) && row_data.size() == 0) {
@@ -4479,13 +5621,88 @@ SQLRETURN SQLFetchScroll_wrap(SqlHandlePtr StatementHandle, SQLSMALLINT FetchOri
     return ret;
 }
 
+static size_t CheckedFetchBufferBytes(size_t count, size_t itemSize, size_t terminator = 0) {
+    const size_t limit = static_cast<size_t>(std::numeric_limits<SQLLEN>::max());
+    if (itemSize == 0 || terminator > limit || count > (limit - terminator) / itemSize)
+        throw std::length_error("Fetch buffer size exceeds supported limits");
+    return count * itemSize + terminator;
+}
+
+static size_t BoundColumnBufferBytes(SQLSMALLINT dataType, SQLULEN columnSize, int charCtype) {
+    switch (dataType) {
+        case SQL_CHAR:
+        case SQL_VARCHAR:
+        case SQL_LONGVARCHAR:
+            HandleZeroColumnSizeAtFetch(columnSize);
+            if (charCtype == SQL_C_WCHAR)
+                return CheckedFetchBufferBytes(columnSize, sizeof(SQLWCHAR), sizeof(SQLWCHAR));
+#if defined(__APPLE__) || defined(__linux__)
+            return CheckedFetchBufferBytes(columnSize, 4, 1);
+#else
+            return CheckedFetchBufferBytes(columnSize, sizeof(SQLCHAR), sizeof(SQLCHAR));
+#endif
+        case SQL_WCHAR:
+        case SQL_WVARCHAR:
+        case SQL_WLONGVARCHAR:
+            HandleZeroColumnSizeAtFetch(columnSize);
+            return CheckedFetchBufferBytes(columnSize, sizeof(SQLWCHAR), sizeof(SQLWCHAR));
+        case SQL_INTEGER:
+            return sizeof(SQLINTEGER);
+        case SQL_SMALLINT:
+            return sizeof(SQLSMALLINT);
+        case SQL_TINYINT:
+        case SQL_BIT:
+            return sizeof(SQLCHAR);
+        case SQL_REAL:
+            return sizeof(SQLREAL);
+        case SQL_FLOAT:
+        case SQL_DOUBLE:
+            return sizeof(SQLDOUBLE);
+        case SQL_DECIMAL:
+        case SQL_NUMERIC:
+            return MAX_DIGITS_IN_NUMERIC * sizeof(SQLCHAR);
+        case SQL_TIMESTAMP:
+        case SQL_TYPE_TIMESTAMP:
+        case SQL_DATETIME:
+            return sizeof(SQL_TIMESTAMP_STRUCT);
+        case SQL_BIGINT:
+            return sizeof(SQLBIGINT);
+        case SQL_TYPE_DATE:
+            return sizeof(SQL_DATE_STRUCT);
+        case SQL_SS_TIME2:
+            return sizeof(SQL_SS_TIME2_STRUCT);
+        case SQL_GUID:
+            return sizeof(SQLGUID);
+        case SQL_SS_UDT:
+        case SQL_BINARY:
+        case SQL_VARBINARY:
+        case SQL_LONGVARBINARY:
+            HandleZeroColumnSizeAtFetch(columnSize);
+            return CheckedFetchBufferBytes(columnSize, sizeof(SQLCHAR));
+        case SQL_SS_TIMESTAMPOFFSET:
+            return sizeof(DateTimeOffset);
+        default:
+            ThrowStdException("Unsupported bound fetch data type: " + std::to_string(dataType));
+            return 0;
+    }
+}
+
 // For column in the result set, binds a buffer to retrieve column data
 // TODO: Move to anonymous namespace, since it is not used outside this file
 template <typename Metadata>
 SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
-                        SQLUSMALLINT numCols, int fetchSize, int charCtype = SQL_C_WCHAR,
-                        py::handle messages = {}) {
+                        SQLUSMALLINT numCols, int fetchSize, size_t& reservedBytes,
+                        int charCtype = SQL_C_WCHAR, py::handle messages = {}) {
     PERF_TIMER("SQLBindColums");
+    struct UnbindOnFailure {
+        SQLHSTMT hStmt;
+        bool active = true;
+        ~UnbindOnFailure() {
+            if (active) {
+                SQLFreeStmt_ptr(hStmt, SQL_UNBIND);
+            }
+        }
+    } unbindOnFailure{hStmt};
     SQLRETURN ret = SQL_SUCCESS;
     const bool useWideChar = (charCtype == SQL_C_WCHAR);
     // Bind columns based on their data types
@@ -4493,31 +5710,26 @@ SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& 
         const auto& columnMeta = GetFetchColumnMetadata(columnNames, col - 1);
         SQLSMALLINT dataType = GetFetchColumnType(columnMeta);
         SQLULEN columnSize = GetFetchColumnSize(columnMeta);
+        const size_t bufferBytes = BoundColumnBufferBytes(dataType, columnSize, charCtype);
+        const size_t batchBytes = CheckedFetchBufferBytes(fetchSize, bufferBytes);
 
         switch (dataType) {
             case SQL_CHAR:
             case SQL_VARCHAR:
             case SQL_LONGVARCHAR: {
-                HandleZeroColumnSizeAtFetch(columnSize);
                 if (useWideChar) {
                     // Bind VARCHAR columns as SQL_C_WCHAR so the ODBC driver
                     // returns UTF-16 data, avoiding code-page decode issues.
-                    uint64_t fetchBufferSize = columnSize + 1 /*null-terminator*/;
-                    buffers.wcharBuffers[col - 1].resize(fetchSize * fetchBufferSize);
+                    ResizeNativeFetchBuffer(buffers.wcharBuffers[col - 1],
+                                            batchBytes / sizeof(SQLWCHAR), reservedBytes);
                     ret = SQLBindCol_ptr(
                         hStmt, col, SQL_C_WCHAR, buffers.wcharBuffers[col - 1].data(),
-                        fetchBufferSize * sizeof(SQLWCHAR), buffers.indicators[col - 1].data());
+                        bufferBytes, buffers.indicators[col - 1].data());
                 } else {
-                    // Original narrow-char path
-#if defined(__APPLE__) || defined(__linux__)
-                    uint64_t fetchBufferSize = columnSize * 4 + 1 /*null-terminator*/;
-#else
-                    uint64_t fetchBufferSize = columnSize + 1 /*null-terminator*/;
-#endif
-                    buffers.charBuffers[col - 1].resize(fetchSize * fetchBufferSize);
+                    ResizeNativeFetchBuffer(buffers.charBuffers[col - 1], batchBytes, reservedBytes);
                     ret = SQLBindCol_ptr(
                         hStmt, col, SQL_C_CHAR, buffers.charBuffers[col - 1].data(),
-                        fetchBufferSize * sizeof(SQLCHAR), buffers.indicators[col - 1].data());
+                        bufferBytes, buffers.indicators[col - 1].data());
                 }
                 break;
             }
@@ -4526,50 +5738,53 @@ SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& 
             case SQL_WLONGVARCHAR: {
                 // TODO: handle variable length data correctly. This logic wont
                 // suffice
-                HandleZeroColumnSizeAtFetch(columnSize);
-                uint64_t fetchBufferSize = columnSize + 1 /*null-terminator*/;
-                buffers.wcharBuffers[col - 1].resize(fetchSize * fetchBufferSize);
+                ResizeNativeFetchBuffer(buffers.wcharBuffers[col - 1],
+                                        batchBytes / sizeof(SQLWCHAR), reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_WCHAR, buffers.wcharBuffers[col - 1].data(),
-                                     fetchBufferSize * sizeof(SQLWCHAR),
+                                     bufferBytes,
                                      buffers.indicators[col - 1].data());
                 break;
             }
             case SQL_INTEGER:
-                buffers.intBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.intBuffers[col - 1], fetchSize, reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_SLONG, buffers.intBuffers[col - 1].data(),
                                      sizeof(SQLINTEGER), buffers.indicators[col - 1].data());
                 break;
             case SQL_SMALLINT:
-                buffers.smallIntBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.smallIntBuffers[col - 1], fetchSize, reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_SSHORT,
                                      buffers.smallIntBuffers[col - 1].data(), sizeof(SQLSMALLINT),
                                      buffers.indicators[col - 1].data());
                 break;
             case SQL_TINYINT:
-                buffers.charBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.charBuffers[col - 1], fetchSize, reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_TINYINT, buffers.charBuffers[col - 1].data(),
                                      sizeof(SQLCHAR), buffers.indicators[col - 1].data());
                 break;
             case SQL_BIT:
-                buffers.charBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.charBuffers[col - 1], fetchSize, reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_BIT, buffers.charBuffers[col - 1].data(),
                                      sizeof(SQLCHAR), buffers.indicators[col - 1].data());
                 break;
             case SQL_REAL:
-                buffers.realBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.realBuffers[col - 1], fetchSize, reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_FLOAT, buffers.realBuffers[col - 1].data(),
                                      sizeof(SQLREAL), buffers.indicators[col - 1].data());
                 break;
             case SQL_DECIMAL:
             case SQL_NUMERIC:
-                buffers.charBuffers[col - 1].resize(fetchSize * MAX_DIGITS_IN_NUMERIC);
+                ResizeNativeFetchBuffer(
+                    buffers.charBuffers[col - 1],
+                    CheckedMultiplySize(fetchSize, MAX_DIGITS_IN_NUMERIC,
+                                        "Native fetch buffer is too large"),
+                    reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_CHAR, buffers.charBuffers[col - 1].data(),
                                      MAX_DIGITS_IN_NUMERIC * sizeof(SQLCHAR),
                                      buffers.indicators[col - 1].data());
                 break;
             case SQL_DOUBLE:
             case SQL_FLOAT:
-                buffers.doubleBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.doubleBuffers[col - 1], fetchSize, reservedBytes);
                 ret =
                     SQLBindCol_ptr(hStmt, col, SQL_C_DOUBLE, buffers.doubleBuffers[col - 1].data(),
                                    sizeof(SQLDOUBLE), buffers.indicators[col - 1].data());
@@ -4577,50 +5792,52 @@ SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& 
             case SQL_TIMESTAMP:
             case SQL_TYPE_TIMESTAMP:
             case SQL_DATETIME:
-                buffers.timestampBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.timestampBuffers[col - 1], fetchSize,
+                                        reservedBytes);
                 ret = SQLBindCol_ptr(
                     hStmt, col, SQL_C_TYPE_TIMESTAMP, buffers.timestampBuffers[col - 1].data(),
                     sizeof(SQL_TIMESTAMP_STRUCT), buffers.indicators[col - 1].data());
                 break;
             case SQL_BIGINT:
-                buffers.bigIntBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.bigIntBuffers[col - 1], fetchSize, reservedBytes);
                 ret =
                     SQLBindCol_ptr(hStmt, col, SQL_C_SBIGINT, buffers.bigIntBuffers[col - 1].data(),
                                    sizeof(SQLBIGINT), buffers.indicators[col - 1].data());
                 break;
             case SQL_TYPE_DATE:
-                buffers.dateBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.dateBuffers[col - 1], fetchSize, reservedBytes);
                 ret =
                     SQLBindCol_ptr(hStmt, col, SQL_C_TYPE_DATE, buffers.dateBuffers[col - 1].data(),
                                    sizeof(SQL_DATE_STRUCT), buffers.indicators[col - 1].data());
                 break;
             case SQL_SS_TIME2:
-                buffers.timeBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.timeBuffers[col - 1], fetchSize, reservedBytes);
                 ret =
                     SQLBindCol_ptr(hStmt, col, SQL_C_SS_TIME2, buffers.timeBuffers[col - 1].data(),
                                    sizeof(SQL_SS_TIME2_STRUCT), buffers.indicators[col - 1].data());
                 break;
             case SQL_GUID:
-                buffers.guidBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.guidBuffers[col - 1], fetchSize, reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_GUID, buffers.guidBuffers[col - 1].data(),
                                      sizeof(SQLGUID), buffers.indicators[col - 1].data());
                 break;
             case SQL_SS_UDT:
             case SQL_BINARY:
             case SQL_VARBINARY:
-            case SQL_LONGVARBINARY:
+            case SQL_LONGVARBINARY: {
                 // TODO: handle variable length data correctly. This logic wont
                 // suffice
-                HandleZeroColumnSizeAtFetch(columnSize);
-                buffers.charBuffers[col - 1].resize(fetchSize * columnSize);
+                ResizeNativeFetchBuffer(buffers.charBuffers[col - 1], batchBytes, reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_BINARY, buffers.charBuffers[col - 1].data(),
-                                     columnSize, buffers.indicators[col - 1].data());
+                                     bufferBytes, buffers.indicators[col - 1].data());
                 break;
+            }
             case SQL_SS_TIMESTAMPOFFSET:
-                buffers.datetimeoffsetBuffers[col - 1].resize(fetchSize);
+                ResizeNativeFetchBuffer(buffers.datetimeoffsetBuffers[col - 1], fetchSize,
+                                        reservedBytes);
                 ret = SQLBindCol_ptr(hStmt, col, SQL_C_SS_TIMESTAMPOFFSET,
                                      buffers.datetimeoffsetBuffers[col - 1].data(),
-                                     sizeof(DateTimeOffset) * fetchSize,
+                                     bufferBytes,
                                      buffers.indicators[col - 1].data());
                 break;
             default:
@@ -4643,37 +5860,45 @@ SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& 
         }
         CaptureFetchDiagnostics(hStmt, ret, messages);
     }
+    unbindOnFailure.active = false;
     return ret;
+}
+
+void ValidateFetchedRowCount(const ColumnBuffers& buffers, SQLUSMALLINT numCols,
+                             SQLULEN numRowsFetched) {
+    if (numRowsFetched == 0) {
+        ThrowStdException("Driver reported a successful fetch with zero rows");
+    }
+    if (numCols == 0) {
+        ThrowStdException("Driver returned rows for a result set with no columns");
+    }
+    for (SQLUSMALLINT col = 0; col < numCols; ++col) {
+        if (numRowsFetched > buffers.indicators[col].size()) {
+            ThrowStdException("Driver returned more rows than the allocated fetch buffers");
+        }
+    }
+}
+
+void ValidateArrowFetchedRowCount(SQLULEN numRowsFetched, int currentFetchSize,
+                                  int spaceLeftInArrowBatch) {
+    if (numRowsFetched == 0) {
+        ThrowStdException("Driver reported a successful Arrow fetch with zero rows");
+    }
+    if (numRowsFetched > static_cast<SQLULEN>(currentFetchSize) ||
+        numRowsFetched > static_cast<SQLULEN>(spaceLeftInArrowBatch)) {
+        ThrowStdException("Driver returned more rows than the allocated Arrow buffers");
+    }
 }
 
 // Fetch rows in batches
 // TODO: Move to anonymous namespace, since it is not used outside this file
 template <typename Metadata>
-SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
+SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
                          py::list& rows, SQLUSMALLINT numCols, SQLULEN& numRowsFetched,
                          const std::vector<SQLUSMALLINT>& lobColumns,
                          const std::string& charEncoding = "utf-16le", int charCtype = SQL_C_WCHAR,
-                         py::handle messages = {}, py::handle converters = {}) {
-    PERF_TIMER("FetchBatchData");
-    LOG("FetchBatchData: Fetching data in batches");
-    SQLRETURN ret;
-    {
-        // Release the GIL during the blocking ODBC fetch
-        py::gil_scoped_release release;
-        PERF_TIMER("FetchBatchData::SQLFetchScroll_call");
-        ret = SQLFetchScroll_ptr(hStmt, SQL_FETCH_NEXT, 0);
-    }
-    CaptureFetchDiagnostics(hStmt, ret, messages);
-    if (ret == SQL_NO_DATA) {
-        LOG("FetchBatchData: No data to fetch");
-        return ret;
-    }
-    if (!SQL_SUCCEEDED(ret)) {
-        LOG("FetchBatchData: Error while fetching rows in batches - "
-            "SQLRETURN=%d",
-            ret);
-        return ret;
-    }
+                         py::handle messages = {}, py::handle converters = {}, SQLULEN firstRow = 0,
+                         int bufferRows = 0) {
     // Pre-cache column metadata to avoid repeated dictionary lookups.
     // The vectors below are consumed later by construct_rows, so they are
     // declared at function scope; only the population work is wrapped in the
@@ -4685,6 +5910,7 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
         SQLULEN columnSize;
         SQLULEN processedColumnSize;
         uint64_t fetchBufferSize;
+        size_t fixedValueSize;
         bool isLob;
     };
     const bool useWideChar = (charCtype == SQL_C_WCHAR);
@@ -4703,33 +5929,36 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
             const auto& columnMeta = GetFetchColumnMetadata(columnNames, col);
             columnInfos[col].dataType = GetFetchColumnType(columnMeta);
             columnInfos[col].columnSize = GetFetchColumnSize(columnMeta);
+            columnInfos[col].fixedValueSize =
+                FixedFetchValueSize(columnInfos[col].dataType);
             columnInfos[col].isLob =
                 std::find(lobColumns.begin(), lobColumns.end(), col + 1) != lobColumns.end();
             columnInfos[col].processedColumnSize = columnInfos[col].columnSize;
             HandleZeroColumnSizeAtFetch(columnInfos[col].processedColumnSize);
 
             SQLSMALLINT dt = columnInfos[col].dataType;
-            bool isCharType = (dt == SQL_CHAR || dt == SQL_VARCHAR || dt == SQL_LONGVARCHAR);
-
-            if (isCharType && useWideChar) {
-                // When VARCHAR is bound as SQL_C_WCHAR, buffer size is in SQLWCHAR
-                // units (same as NVARCHAR). +1 for null terminator.
-                columnInfos[col].fetchBufferSize = columnInfos[col].processedColumnSize + 1;
-            } else {
-                // On Linux/macOS, the ODBC driver returns UTF-8 for SQL_C_CHAR where
-                // each character can be up to 4 bytes. Must match SQLBindColums buffer.
-#if defined(__APPLE__) || defined(__linux__)
-                if (isCharType) {
-                    columnInfos[col].fetchBufferSize = columnInfos[col].processedColumnSize * 4 +
-                                                       1;  // *4 for UTF-8, +1 for null terminator
-                } else {
-                    columnInfos[col].fetchBufferSize =
-                        columnInfos[col].processedColumnSize + 1;  // +1 for null terminator
-                }
-#else
+            if (dt == SQL_CHAR || dt == SQL_VARCHAR || dt == SQL_LONGVARCHAR ||
+                dt == SQL_WCHAR || dt == SQL_WVARCHAR || dt == SQL_WLONGVARCHAR) {
+                const bool wide = useWideChar ||
+                    dt == SQL_WCHAR || dt == SQL_WVARCHAR || dt == SQL_WLONGVARCHAR;
                 columnInfos[col].fetchBufferSize =
-                    columnInfos[col].processedColumnSize + 1;  // +1 for null terminator
-#endif
+                    BoundColumnBufferBytes(dt, columnInfos[col].columnSize, charCtype) /
+                    (wide ? sizeof(SQLWCHAR) : sizeof(SQLCHAR));
+            } else {
+                columnInfos[col].fetchBufferSize = columnInfos[col].processedColumnSize + 1;
+            }
+            if (bufferRows > 0) {
+                const bool wide = ((dt == SQL_CHAR || dt == SQL_VARCHAR ||
+                                    dt == SQL_LONGVARCHAR) && useWideChar) || dt == SQL_WCHAR ||
+                                  dt == SQL_WVARCHAR || dt == SQL_WLONGVARCHAR ||
+                                  dt == SQL_SS_XML;
+                columnInfos[col].fetchBufferSize =
+                    wide ? buffers.wcharBuffers[col].size() / bufferRows
+                         : buffers.charBuffers[col].size() / bufferRows;
+                if (dt == SQL_BINARY || dt == SQL_VARBINARY ||
+                    dt == SQL_LONGVARBINARY || dt == SQL_SS_UDT) {
+                    columnInfos[col].processedColumnSize = columnInfos[col].fetchBufferSize;
+                }
             }
         }
 
@@ -4783,6 +6012,7 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
                 case SQL_WCHAR:
                 case SQL_WVARCHAR:
                 case SQL_WLONGVARCHAR:
+                case SQL_SS_XML:
                     columnProcessors[col] = ColumnProcessors::ProcessWChar;
                     break;
                 case SQL_SS_UDT:
@@ -4820,7 +6050,7 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
         void release() { released = true; }
     };
 
-    for (SQLULEN i = 0; i < numRowsFetched; i++) {
+    for (SQLULEN i = firstRow; i < numRowsFetched; i++) {
         // Create row and immediately fill it (atomic operation per row)
         // This eliminates the two-phase pattern that could leave garbage rows
         // on exception
@@ -4836,9 +6066,15 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
             // functions This eliminates redundant NULL checks inside each
             // processor and improves CPU branch prediction
             SQLLEN dataLen = buffers.indicators[col - 1][i];
+            const auto type = columnInfos[col - 1].dataType;
+            if (dataLen != SQL_NULL_DATA && (type == SQL_DECIMAL || type == SQL_NUMERIC)) {
+                ValidateDecimalDataLength(dataLen);
+            }
 
-            // Handle NULL and special indicator values first (applies to ALL
-            // types)
+            const size_t fixedValueSize = columnInfos[col - 1].fixedValueSize;
+            ValidateBoundFetchIndicator(dataLen, fixedValueSize);
+
+            // Handle NULL and special indicator values first (applies to ALL types)
             if (dataLen == SQL_NULL_DATA) {
                 Py_INCREF(Py_None);
                 PyList_SET_ITEM(row, col - 1, Py_None);
@@ -4852,7 +6088,6 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
                 PyList_SET_ITEM(row, col - 1, Py_None);
                 continue;
             }
-
             // Performance: Use function pointer dispatch for simple types (fast
             // path) This eliminates the switch statement from hot loop -
             // reduces 100,000 switch evaluations (1000 rows × 10 cols × 10
@@ -4877,13 +6112,6 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
                 Py_INCREF(Py_None);
                 PyList_SET_ITEM(row, col - 1, Py_None);
                 continue;
-            } else if (dataLen < 0) {
-                // Negative value is unexpected, log column index, SQL type &
-                // raise exception
-                LOG("FetchBatchData: Unexpected negative data length - "
-                    "column=%d, SQL_type=%d, dataLen=%ld",
-                    col, dataType, (long)dataLen);
-                ThrowStdException("Unexpected negative data length, check logs for details");
             }
             assert(dataLen > 0 && "Data length must be > 0");
 
@@ -4893,6 +6121,7 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
                 case SQL_NUMERIC: {
                     try {
                         SQLLEN decimalDataLen = buffers.indicators[col - 1][i];
+                        ValidateDecimalDataLength(decimalDataLen);
                         const char* rawData = reinterpret_cast<const char*>(
                             &buffers.charBuffers[col - 1][i * MAX_DIGITS_IN_NUMERIC]);
 
@@ -5008,104 +6237,94 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
         guard.release();
         Py_DECREF(row);
     }
+    return SQL_SUCCESS;
+}
+
+static py::list TestBoundDecimalRows(SQLSMALLINT dataType, SQLLEN indicator) {
+    if (dataType != SQL_DECIMAL && dataType != SQL_NUMERIC) {
+        throw py::value_error("Expected DECIMAL or NUMERIC");
+    }
+    ColumnBuffers buffers(1, 1);
+    buffers.charBuffers[0].assign(MAX_DIGITS_IN_NUMERIC, '0');
+    buffers.indicators[0][0] = indicator;
+    py::list columns;
+    columns.append(py::dict("DataType"_a = dataType, "ColumnSize"_a = 38,
+                            "ColumnName"_a = "numeric_value"));
+    py::list rows;
+    SQLULEN count = 1;
+    ConvertBufferedRows(nullptr, buffers, columns, rows, 1, count, {});
+    return rows;
+}
+
+template <typename Metadata>
+SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
+                         py::list& rows, SQLUSMALLINT numCols, SQLULEN& numRowsFetched,
+                         const std::vector<SQLUSMALLINT>& lobColumns,
+                         const std::string& charEncoding = "utf-16le", int charCtype = SQL_C_WCHAR,
+                         py::handle messages = {}, py::handle converters = {}) {
+    PERF_TIMER("FetchBatchData");
+    LOG("FetchBatchData: Fetching data in batches");
+    SQLRETURN ret;
+    {
+        numRowsFetched = 0;
+        PERF_TIMER("FetchBatchData::SQLFetchScroll_call");
+        ret = CancellableCall(hStmt, [&] { return SQLFetchScroll_ptr(hStmt, SQL_FETCH_NEXT, 0); });
+    }
+    CaptureFetchDiagnostics(hStmt, ret, messages);
+    if (!SQL_SUCCEEDED(ret)) {
+        return ret;
+    }
+    ConvertBufferedRows(hStmt, buffers, columnNames, rows, numCols, numRowsFetched,
+                         lobColumns, charEncoding, charCtype, messages, converters);
     return ret;
 }
 
-// Given a list of columns that are a part of single row in the result set,
-// calculates the max size of the row
-// TODO: Move to anonymous namespace, since it is not used outside this file
-size_t calculateRowSize(py::list& columnNames, SQLUSMALLINT numCols) {
+static size_t BoundRowBufferBytes(const py::list& columnNames, SQLUSMALLINT numCols,
+                                 int charCtype) {
     size_t rowSize = 0;
-    for (SQLUSMALLINT col = 1; col <= numCols; col++) {
-        auto columnMeta = columnNames[col - 1].cast<py::dict>();
-        SQLSMALLINT dataType = columnMeta["DataType"].cast<SQLSMALLINT>();
-        SQLULEN columnSize = columnMeta["ColumnSize"].cast<SQLULEN>();
-
-        switch (dataType) {
-            case SQL_CHAR:
-            case SQL_VARCHAR:
-            case SQL_LONGVARCHAR:
-                rowSize += columnSize;
-                break;
-            case SQL_SS_XML:
-            case SQL_WCHAR:
-            case SQL_WVARCHAR:
-            case SQL_WLONGVARCHAR:
-                rowSize += columnSize * sizeof(SQLWCHAR);
-                break;
-            case SQL_INTEGER:
-                rowSize += sizeof(SQLINTEGER);
-                break;
-            case SQL_SMALLINT:
-                rowSize += sizeof(SQLSMALLINT);
-                break;
-            case SQL_REAL:
-                rowSize += sizeof(SQLREAL);
-                break;
-            case SQL_FLOAT:
-                rowSize += sizeof(SQLFLOAT);
-                break;
-            case SQL_DOUBLE:
-                rowSize += sizeof(SQLDOUBLE);
-                break;
-            case SQL_DECIMAL:
-            case SQL_NUMERIC:
-                rowSize += MAX_DIGITS_IN_NUMERIC;
-                break;
-            case SQL_TIMESTAMP:
-            case SQL_TYPE_TIMESTAMP:
-            case SQL_DATETIME:
-                rowSize += sizeof(SQL_TIMESTAMP_STRUCT);
-                break;
-            case SQL_BIGINT:
-                rowSize += sizeof(SQLBIGINT);
-                break;
-            case SQL_TYPE_DATE:
-                rowSize += sizeof(SQL_DATE_STRUCT);
-                break;
-            case SQL_SS_TIME2:
-                rowSize += sizeof(SQL_SS_TIME2_STRUCT);
-                break;
-            case SQL_GUID:
-                rowSize += sizeof(SQLGUID);
-                break;
-            case SQL_TINYINT:
-            case SQL_BIT:
-                rowSize += sizeof(SQLCHAR);
-                break;
-            case SQL_SS_UDT:
-                rowSize += (static_cast<SQLLEN>(columnSize) == SQL_NO_TOTAL || columnSize == 0)
-                               ? SQL_MAX_LOB_SIZE
-                               : columnSize;
-                break;
-            case SQL_BINARY:
-            case SQL_VARBINARY:
-            case SQL_LONGVARBINARY:
-                rowSize += columnSize;
-                break;
-            case SQL_SS_TIMESTAMPOFFSET:
-                rowSize += sizeof(DateTimeOffset);
-                break;
-            default:
-                std::string columnName = columnMeta["ColumnName"].cast<std::string>();
-                std::ostringstream errorString;
-                errorString << "Unsupported data type for column - " << columnName.c_str()
-                            << ", Type - " << dataType << ", column ID - " << col;
-                LOG("calculateRowSize: %s", errorString.str().c_str());
-                ThrowStdException(errorString.str());
-                break;
-        }
+    const size_t limit = static_cast<size_t>(std::numeric_limits<SQLLEN>::max());
+    for (SQLUSMALLINT col = 0; col < numCols; ++col) {
+        const auto columnMeta = GetFetchColumnMetadata(columnNames, col);
+        const size_t bytes = BoundColumnBufferBytes(
+            GetFetchColumnType(columnMeta), GetFetchColumnSize(columnMeta), charCtype);
+        if (bytes > limit - sizeof(SQLLEN) || rowSize > limit - bytes - sizeof(SQLLEN))
+            throw std::length_error("Fetch row buffer size exceeds supported limits");
+        rowSize += bytes + sizeof(SQLLEN);
     }
     return rowSize;
 }
 
+struct FetchBufferState {
+    ColumnBuffers columns;
+    SQLULEN rowsFetched = 0;
+
+    FetchBufferState(SQLSMALLINT numCols, int fetchSize) : columns(numCols, fetchSize) {}
+};
+
 struct FetchStateGuard {
     SqlHandlePtr handle;
     PyObject* messages;  // Borrowed from the enclosing native fetch call.
+    std::shared_ptr<FetchBufferState> storage;
+    std::shared_ptr<FailedBindingBuffers> lifetime;
+    SQLULEN* rowsFetched = nullptr;
     int cleanupStep = 0;
+    bool cleanupSucceeded = true;
 
-    FetchStateGuard(SqlHandlePtr handle, py::handle messages)
-        : handle(std::move(handle)), messages(messages.ptr()) {
+    FetchStateGuard(SqlHandlePtr handle, py::handle messages, SQLSMALLINT numCols, int fetchSize)
+        : handle(std::move(handle)), messages(messages.ptr()),
+          storage(std::make_shared<FetchBufferState>(numCols, fetchSize)),
+          lifetime(std::make_shared<FailedBindingBuffers>(
+              std::vector<std::shared_ptr<void>>{storage})) {
+        rowsFetched = &storage->rowsFetched;
+        this->handle->fetchColumnsUnbound = false;
+    }
+
+    FetchStateGuard(SqlHandlePtr handle, py::handle messages,
+                    const std::shared_ptr<PendingArrowRows>& pending)
+        : handle(std::move(handle)), messages(messages.ptr()),
+          lifetime(std::make_shared<FailedBindingBuffers>(
+              std::vector<std::shared_ptr<void>>{pending})),
+          rowsFetched(&pending->count) {
         this->handle->fetchColumnsUnbound = false;
     }
 
@@ -5119,9 +6338,10 @@ struct FetchStateGuard {
                                    (SQLPOINTER)(intptr_t)rowArraySize, 0));
     }
 
-    void configure(SQLULEN* numRowsFetched, SQLULEN rowArraySize) const {
+    void configure(SQLULEN rowArraySize) const {
         setRowArraySize(rowArraySize);
-        observe(SQLSetStmtAttr_ptr(handle->get(), SQL_ATTR_ROWS_FETCHED_PTR, numRowsFetched, 0));
+        observe(SQLSetStmtAttr_ptr(handle->get(), SQL_ATTR_ROWS_FETCHED_PTR,
+                                   rowsFetched, 0));
     }
 
     void close() {
@@ -5140,6 +6360,7 @@ struct FetchStateGuard {
                     handle->fetchColumnsUnbound = SQL_SUCCEEDED(ret);
                     break;
             }
+            cleanupSucceeded = cleanupSucceeded && SQL_SUCCEEDED(ret);
             observe(ret);
         }
     }
@@ -5155,8 +6376,24 @@ struct FetchStateGuard {
                 LOG_ERROR("Fetch state cleanup failed: %s", error.what());
             }
         }
+        if (cleanupSucceeded) {
+            lifetime->release();
+        } else {
+            // Register native-only ownership before this guard releases its references.
+            // If registration itself fails, FailedBindingBuffers abandons rather than
+            // destroys storage that the live driver may still reference.
+            try {
+                handle->retainFailedBindings(lifetime);
+            } catch (const std::exception& error) {
+                LOG_ERROR("Failed to retain fetch storage on the connection: %s", error.what());
+            }
+        }
     }
 };
+
+SQLRETURN DrainPendingArrowRows(SqlHandlePtr handle, py::list& rows, SQLULEN limit,
+                                 const std::string& charEncoding, py::handle messages,
+                                 py::handle converters);
 
 // FetchMany_wrap - Fetches multiple rows of data from the result set.
 //
@@ -5175,14 +6412,20 @@ struct FetchStateGuard {
 // the result set and populates the provided Python list with the row data. If
 // there are no more rows to fetch, it returns SQL_NO_DATA. If an error occurs
 // during fetching, it throws a runtime error.
-SQLRETURN FetchMany_wrap(SqlHandlePtr StatementHandle, py::list& rows, int fetchSize,
+SQLRETURN FetchMany_wrap(SqlHandlePtr StatementHandle, py::list& rows, py::handle fetchSizeArg,
                          const std::string& charEncoding = "utf-16le",
                          const std::string& wcharEncoding = "utf-16le", int charCtype = SQL_C_WCHAR,
                          py::handle messages = {}, py::handle converters = {}) {
     PERF_TIMER("FetchMany_wrap");
+    const int fetchSize =
+        ValidateNativeRowCountArgument(fetchSizeArg, "Fetch size", false);
     // Issue #531: upgrade SQL_C_CHAR + utf-8 to SQL_C_WCHAR on Windows so the
     // driver does lossless UTF-16 conversion instead of returning ACP bytes.
     charCtype = EffectiveCharCtypeForFetch(charCtype, charEncoding);
+    if (auto pending = PendingRowsForNextFetch(StatementHandle)) {
+        return DrainPendingArrowRows(StatementHandle, rows, fetchSize, charEncoding, messages,
+                                      converters);
+    }
     SQLRETURN ret = SQL_ERROR;
     ResultMetadataFailureGuard metadataFailure(StatementHandle->resultMetadata, ret);
     SQLHSTMT hStmt = StatementHandle->get();
@@ -5247,19 +6490,14 @@ SQLRETURN FetchMany_wrap(SqlHandlePtr StatementHandle, py::list& rows, int fetch
         return ret;
     }
 
-    // Initialized to 0 for LOB path counter; overwritten by ODBC in non-LOB path;
-    SQLULEN numRowsFetched = 0;
     // If we have LOBs → fall back to row-by-row fetch + SQLGetData_wrap
     if (!lobColumns.empty()) {
+        SQLULEN numRowsFetched = 0;
         LOG("FetchMany_wrap: LOB columns detected (%zu columns), using per-row "
             "SQLGetData path",
             lobColumns.size());
         while (numRowsFetched < (SQLULEN)fetchSize) {
-            {
-                // Release GIL during the blocking fetch
-                py::gil_scoped_release release;
-                ret = SQLFetch_ptr(hStmt);
-            }
+            ret = CancellableCall(hStmt, [&] { return SQLFetch_ptr(hStmt); });
             CaptureFetchDiagnostics(hStmt, ret, messages);
             if (ret == SQL_NO_DATA)
                 break;
@@ -5277,17 +6515,25 @@ SQLRETURN FetchMany_wrap(SqlHandlePtr StatementHandle, py::list& rows, int fetch
     }
 
     // Initialize column buffers
-    ColumnBuffers buffers(numCols, fetchSize);
-    FetchStateGuard fetchStateGuard(StatementHandle, messages);
+    size_t reservedBytes = 0;
+    ReserveNativeFetchBytes(
+        reservedBytes,
+        CheckedMultiplySize(static_cast<size_t>(numCols), static_cast<size_t>(fetchSize),
+                            "Native fetch indicator buffer is too large"),
+        sizeof(SQLLEN));
+    FetchStateGuard fetchStateGuard(StatementHandle, messages, numCols, fetchSize);
+    auto& buffers = fetchStateGuard.storage->columns;
+    auto& numRowsFetched = fetchStateGuard.storage->rowsFetched;
 
     // Bind columns
-    ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, charCtype, messages);
+    ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, reservedBytes, charCtype,
+                        messages);
     if (!SQL_SUCCEEDED(ret)) {
         LOG("FetchMany_wrap: Error when binding columns - SQLRETURN=%d", ret);
         return ret;
     }
 
-    fetchStateGuard.configure(&numRowsFetched, fetchSize);
+    fetchStateGuard.configure(fetchSize);
 
     ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, lobColumns,
                          charEncoding, charCtype, messages, converters);
@@ -5298,7 +6544,6 @@ SQLRETURN FetchMany_wrap(SqlHandlePtr StatementHandle, py::list& rows, int fetch
     }
 
     fetchStateGuard.close();
-
     return ret;
 }
 
@@ -5316,9 +6561,19 @@ SQLRETURN FetchMany_wrap(SqlHandlePtr StatementHandle, py::list& rows, int fetch
 // @return SQLRETURN: SQL_SUCCESS on success, or error code on failure
 template <typename T>
 SQLRETURN GetDataVar(SQLHSTMT hStmt, SQLUSMALLINT colNumber, SQLSMALLINT cType,
-                     std::vector<T>& dataVec, SQLLEN* indicator, py::handle messages) {
-    size_t start = 0;
-    size_t end = 0;
+                     std::vector<T>& dataVec, SQLLEN* indicator, size_t& reservedBytes,
+                     py::handle messages, bool captureDiagnostics = true,
+                     SQLGetDataFunc getData = nullptr,
+                     bool (*hasTruncationDiagnostic)(SQLHSTMT) =
+                         HasDataTruncationDiagnostic,
+                     PendingArrowRows* pendingRows = nullptr) {
+    if (getData == nullptr) {
+        getData = SQLGetData_ptr;
+    }
+    size_t localStart = 0;
+    size_t localEnd = 0;
+    size_t& start = pendingRows ? pendingRows->lobStart : localStart;
+    size_t& end = pendingRows ? pendingRows->lobRequired : localEnd;
 
     // Determine null terminator size based on data type
     size_t sizeNullTerminator = 0;
@@ -5334,57 +6589,162 @@ SQLRETURN GetDataVar(SQLHSTMT hStmt, SQLUSMALLINT colNumber, SQLSMALLINT cType,
             ThrowStdException("GetDataVar only supports SQL_C_CHAR, SQL_C_WCHAR, and SQL_C_BINARY");
     }
 
-    // Ensure initial buffer has space for at least the null terminator
-    if (dataVec.size() < sizeNullTerminator) {
-        dataVec.resize(sizeNullTerminator);
+    // Binary data has no terminator, but SQL_NO_TOTAL still needs room to make progress.
+    const size_t initialSize = std::max<size_t>(sizeNullTerminator, 1);
+    if (dataVec.size() < initialSize) {
+        ResizeNativeFetchBuffer(dataVec, initialSize, reservedBytes);
     }
 
     while (true) {
-        SQLLEN localInd = 0;
-        SQLRETURN ret = SQLGetData_ptr(
+        if (end > dataVec.size()) {
+            ResizeNativeFetchBuffer(dataVec, end, reservedBytes);
+        }
+        if (start > dataVec.size()) {
+            ThrowStdException("Invalid variable-length fetch buffer offset");
+        }
+        const size_t availableBytes = CheckedMultiplySize(
+            dataVec.size() - start, sizeof(T), "Variable-length fetch buffer is too large");
+        if (availableBytes > static_cast<size_t>(std::numeric_limits<SQLLEN>::max())) {
+            ThrowStdException("Variable-length fetch buffer is too large");
+        }
+        SQLLEN localInd = INVALID_FETCH_INDICATOR;
+        SQLRETURN ret = CancellableCall(hStmt, [&] { return getData(
             hStmt, colNumber, cType, reinterpret_cast<uint8_t*>(dataVec.data() + start),
-            sizeof(T) * (dataVec.size() - start),  // Available buffer size from start position
-            &localInd);
-        CaptureFetchDiagnostics(hStmt, ret, messages, true);
-
-        // Handle NULL data
-        if (localInd == SQL_NULL_DATA) {
-            *indicator = SQL_NULL_DATA;
-            return SQL_SUCCESS;
+            static_cast<SQLLEN>(availableBytes),
+            &localInd); });
+        std::optional<bool> capturedTruncation;
+        if (captureDiagnostics) {
+            capturedTruncation = CaptureFetchDiagnostics(hStmt, ret, messages, true);
         }
 
-        // Check for errors (excluding SQL_SUCCESS_WITH_INFO which means more data available)
+        // Indicator contents are undefined when the ODBC call fails.
         if (ret == SQL_ERROR || ret == SQL_INVALID_HANDLE) {
             return ret;
         }
 
-        // SQL_SUCCESS or SQL_NO_DATA means we got all the data
-        if (ret == SQL_SUCCESS || ret == SQL_NO_DATA) {
-            if (localInd >= 0) {
-                *indicator = static_cast<SQLLEN>(start) * sizeof(T) + localInd;
-            } else {
-                *indicator = localInd;  // Preserve SQL_NO_TOTAL or other negative values
+        if (ret == SQL_NO_DATA) {
+            if (start == 0) {
+                ThrowStdException("Variable-length fetch returned no data before making progress");
             }
+            const size_t prefixBytes = CheckedMultiplySize(
+                start, sizeof(T), "Variable-length fetch result is too large");
+            if (prefixBytes > static_cast<size_t>(std::numeric_limits<SQLLEN>::max())) {
+                ThrowStdException("Variable-length fetch result is too large");
+            }
+            *indicator = static_cast<SQLLEN>(prefixBytes);
+            start = end = 0;
+            break;
+        }
+
+        // Handle NULL data
+        if (localInd == SQL_NULL_DATA) {
+            *indicator = SQL_NULL_DATA;
+            start = end = 0;
+            return SQL_SUCCESS;
+        }
+
+        // SQL_SUCCESS means we got all the data
+        if (ret == SQL_SUCCESS) {
+            if (localInd >= 0) {
+                const size_t terminatorBytes =
+                    CheckedMultiplySize(sizeNullTerminator, sizeof(T),
+                                        "Variable-length fetch result is too large");
+                const size_t payloadCapacity =
+                    availableBytes >= terminatorBytes ? availableBytes - terminatorBytes : 0;
+                if (static_cast<size_t>(localInd) > payloadCapacity) {
+                    ThrowStdException(
+                        "Variable-length data indicator exceeds the fetch buffer capacity");
+                }
+                if (localInd % sizeof(T) != 0) {
+                    ThrowStdException("Variable-length data has an invalid byte length");
+                }
+                const size_t prefixBytes = CheckedMultiplySize(
+                    start, sizeof(T), "Variable-length fetch result is too large");
+                if (prefixBytes > static_cast<size_t>(std::numeric_limits<SQLLEN>::max()) ||
+                    localInd > std::numeric_limits<SQLLEN>::max() -
+                                   static_cast<SQLLEN>(prefixBytes)) {
+                    ThrowStdException("Variable-length fetch result is too large");
+                }
+                *indicator = static_cast<SQLLEN>(prefixBytes) + localInd;
+            } else {
+                if (localInd != SQL_NO_TOTAL) {
+                    ThrowStdException("Unexpected negative variable-length data indicator");
+                }
+                *indicator = localInd;
+            }
+            start = end = 0;
             break;
         }
 
         // SQL_SUCCESS_WITH_INFO means buffer was too small, need to continue fetching
         if (ret == SQL_SUCCESS_WITH_INFO) {
+            const bool isTruncation =
+                capturedTruncation.has_value() ? *capturedTruncation
+                                              : hasTruncationDiagnostic(hStmt);
+            if (!isTruncation) {
+                if (localInd < 0) {
+                    ThrowStdException(
+                        "Unexpected negative variable-length data indicator");
+                }
+                const size_t terminatorBytes =
+                    CheckedMultiplySize(sizeNullTerminator, sizeof(T),
+                                        "Variable-length fetch result is too large");
+                const size_t payloadCapacity =
+                    availableBytes >= terminatorBytes ? availableBytes - terminatorBytes : 0;
+                if (static_cast<size_t>(localInd) > payloadCapacity) {
+                    ThrowStdException(
+                        "Variable-length data indicator exceeds the fetch buffer capacity");
+                }
+                if (localInd % sizeof(T) != 0) {
+                    ThrowStdException("Variable-length data has an invalid byte length");
+                }
+                const size_t prefixBytes = CheckedMultiplySize(
+                    start, sizeof(T), "Variable-length fetch result is too large");
+                if (prefixBytes > static_cast<size_t>(std::numeric_limits<SQLLEN>::max()) ||
+                    localInd > std::numeric_limits<SQLLEN>::max() -
+                                   static_cast<SQLLEN>(prefixBytes)) {
+                    ThrowStdException("Variable-length fetch result is too large");
+                }
+                *indicator = static_cast<SQLLEN>(prefixBytes) + localInd;
+                start = end = 0;
+                return SQL_SUCCESS;
+            }
+
             // Determine how much more space we need
-            if (localInd < 0) {
+            if (localInd == SQL_NO_TOTAL) {
                 // SQL_NO_TOTAL: driver doesn't know total size, double the buffer
-                end = dataVec.size() * 2;
+                end = CheckedMultiplySize(dataVec.size(), 2,
+                                          "Native fetch buffer size is too large");
             } else {
+                if (localInd < 0) {
+                    ThrowStdException("Unexpected negative variable-length data indicator");
+                }
+                if (localInd % sizeof(T) != 0) {
+                    ThrowStdException("Variable-length data has an invalid byte length");
+                }
                 // Driver returned total size: allocate exactly what we need
-                assert(localInd % sizeof(T) == 0);
-                end = start + static_cast<size_t>(localInd) / sizeof(T) + sizeNullTerminator;
+                end = CheckedAddSize(
+                    CheckedAddSize(start, static_cast<size_t>(localInd) / sizeof(T),
+                                   "Native fetch buffer size is too large"),
+                    sizeNullTerminator, "Native fetch buffer size is too large");
+            }
+
+            // Text conversion can report truncation for an exactly filled chunk.
+            // Leave payload space to confirm completion; underfilled chunks still fail.
+            if (sizeNullTerminator != 0 && end == dataVec.size()) {
+                end = CheckedAddSize(dataVec.size(), 1,
+                                     "Native fetch buffer size is too large");
             }
 
             // The next read starts where the null terminator would have been placed
+            if (end <= dataVec.size()) {
+                ThrowStdException("Variable-length fetch truncation made no progress");
+            }
+            if (end > dataVec.max_size()) {
+                ThrowStdException("Variable-length fetch buffer is too large");
+            }
             start = dataVec.size() - sizeNullTerminator;
 
-            // Resize buffer for next iteration
-            dataVec.resize(end);
         } else {
             // Unexpected return code
             return ret;
@@ -5392,6 +6752,540 @@ SQLRETURN GetDataVar(SQLHSTMT hStmt, SQLUSMALLINT colNumber, SQLSMALLINT cType,
     }
 
     return SQL_SUCCESS;
+}
+
+thread_local std::vector<std::pair<SQLRETURN, SQLLEN>> testGetDataResults;
+thread_local size_t testGetDataResultIndex = 0;
+
+SQLRETURN SQL_API TestSQLGetData(SQLHANDLE, SQLUSMALLINT, SQLSMALLINT, SQLPOINTER target,
+                                 SQLLEN targetLength, SQLLEN* indicator) {
+    if (testGetDataResultIndex >= testGetDataResults.size()) {
+        return SQL_ERROR;
+    }
+    const auto [ret, value] = testGetDataResults[testGetDataResultIndex++];
+    if (target != nullptr && targetLength > 0) {
+        std::memset(target, 'x', static_cast<size_t>(targetLength));
+    }
+    *indicator = value;
+    return ret;
+}
+
+SQLRETURN SQL_API TestSQLGetDataZeroFill(SQLHANDLE, SQLUSMALLINT, SQLSMALLINT,
+                                         SQLPOINTER target, SQLLEN targetLength,
+                                         SQLLEN* indicator) {
+    if (testGetDataResultIndex >= testGetDataResults.size()) {
+        return SQL_ERROR;
+    }
+    const auto [ret, value] = testGetDataResults[testGetDataResultIndex++];
+    if (target != nullptr && targetLength > 0) {
+        std::memset(target, 0, static_cast<size_t>(targetLength));
+    }
+    *indicator = value;
+    return ret;
+}
+
+SQLRETURN SQL_API TestSQLGetDataWithoutIndicator(SQLHANDLE, SQLUSMALLINT, SQLSMALLINT,
+                                                 SQLPOINTER target, SQLLEN targetLength,
+                                                 SQLLEN*) {
+    if (target != nullptr && targetLength > 0) {
+        std::memset(target, 'x', static_cast<size_t>(targetLength));
+    }
+    return SQL_SUCCESS;
+}
+
+template <typename T>
+SQLRETURN ReadArrowScalar(SQLHSTMT stmt, SQLUSMALLINT column, SQLSMALLINT cType,
+                           std::vector<T>& buffer, SQLLEN* indicator, size_t& reservedBytes,
+                           py::handle messages, size_t count = 1) {
+    ResizeNativeFetchBuffer(buffer, count, reservedBytes);
+    const SQLRETURN ret = CancellableGetData(stmt, column, cType, buffer.data(),
+                                         count * sizeof(T), indicator);
+    CaptureFetchDiagnostics(stmt, ret, messages);
+    return ret;
+}
+
+SQLRETURN ReadArrowLobColumn(SQLHSTMT stmt, PendingArrowRows& pending,
+                              SQLSMALLINT type, SQLUSMALLINT column,
+                              size_t& reservedBytes, py::handle messages) {
+    struct ScratchBudget {
+        PendingArrowRows& pending;
+        size_t& total;
+        size_t before;
+        ~ScratchBudget() { pending.reservedBytes += total - before; }
+    } budget{pending, reservedBytes, reservedBytes};
+    auto& buffers = pending.buffers;
+    SQLLEN* indicator = buffers.indicators[column].data();
+    const SQLUSMALLINT ordinal = column + 1;
+    switch (type) {
+        case SQL_SS_UDT:
+        case SQL_BINARY:
+        case SQL_VARBINARY:
+        case SQL_LONGVARBINARY:
+            return GetDataVar(stmt, ordinal, SQL_C_BINARY, buffers.charBuffers[column],
+                               indicator, reservedBytes, messages, true, nullptr,
+                               HasDataTruncationDiagnostic, &pending);
+        case SQL_CHAR:
+        case SQL_VARCHAR:
+        case SQL_LONGVARCHAR:
+            if (pending.charCtype == SQL_C_CHAR) {
+                return GetDataVar(stmt, ordinal, SQL_C_CHAR, buffers.charBuffers[column],
+                                   indicator, reservedBytes, messages, true, nullptr,
+                                   HasDataTruncationDiagnostic, &pending);
+            }
+            [[fallthrough]];
+        case SQL_SS_XML:
+        case SQL_WCHAR:
+        case SQL_WVARCHAR:
+        case SQL_WLONGVARCHAR:
+            return GetDataVar(stmt, ordinal, SQL_C_WCHAR, buffers.wcharBuffers[column],
+                               indicator, reservedBytes, messages, true, nullptr,
+                               HasDataTruncationDiagnostic, &pending);
+        case SQL_INTEGER:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_SLONG, buffers.intBuffers[column],
+                                     indicator, reservedBytes, messages);
+        case SQL_SMALLINT:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_SSHORT, buffers.smallIntBuffers[column],
+                                     indicator, reservedBytes, messages);
+        case SQL_TINYINT:
+        case SQL_BIT:
+            return ReadArrowScalar(stmt, ordinal, type == SQL_BIT ? SQL_C_BIT : SQL_C_TINYINT,
+                                     buffers.charBuffers[column], indicator, reservedBytes, messages);
+        case SQL_REAL:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_FLOAT, buffers.realBuffers[column],
+                                     indicator, reservedBytes, messages);
+        case SQL_DECIMAL:
+        case SQL_NUMERIC:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_CHAR, buffers.charBuffers[column],
+                                     indicator, reservedBytes, messages, MAX_DIGITS_IN_NUMERIC);
+        case SQL_DOUBLE:
+        case SQL_FLOAT:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_DOUBLE, buffers.doubleBuffers[column],
+                                     indicator, reservedBytes, messages);
+        case SQL_TIMESTAMP:
+        case SQL_TYPE_TIMESTAMP:
+        case SQL_DATETIME:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_TYPE_TIMESTAMP,
+                                     buffers.timestampBuffers[column], indicator,
+                                     reservedBytes, messages);
+        case SQL_BIGINT:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_SBIGINT, buffers.bigIntBuffers[column],
+                                     indicator, reservedBytes, messages);
+        case SQL_TYPE_DATE:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_TYPE_DATE, buffers.dateBuffers[column],
+                                     indicator, reservedBytes, messages);
+        case SQL_SS_TIME2:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_SS_TIME2, buffers.timeBuffers[column],
+                                     indicator, reservedBytes, messages);
+        case SQL_GUID:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_GUID, buffers.guidBuffers[column],
+                                     indicator, reservedBytes, messages);
+        case SQL_SS_TIMESTAMPOFFSET:
+            return ReadArrowScalar(stmt, ordinal, SQL_C_SS_TIMESTAMPOFFSET,
+                                     buffers.datetimeoffsetBuffers[column], indicator,
+                                     reservedBytes, messages);
+        default:
+            ThrowStdException("Unsupported data type while recovering a pending Arrow row");
+    }
+    return SQL_ERROR;
+}
+
+SQLRETURN CompletePendingArrowLobs(SqlHandlePtr handle, PendingArrowRows& pending,
+                                    py::list& columns, SQLUSMALLINT columnCount,
+                                    py::handle messages) {
+    if (pending.hasLobs) {
+        size_t reservedBytes = pending.reservedBytes;
+        for (; pending.lobColumn < columnCount; ++pending.lobColumn) {
+            auto column = columns[pending.lobColumn].cast<py::dict>();
+            const SQLRETURN ret = ReadArrowLobColumn(handle->get(), pending,
+                                      column["DataType"].cast<SQLSMALLINT>(),
+                                      pending.lobColumn, reservedBytes, messages);
+            CheckFetchError(handle, ret);
+            if (!SQL_SUCCEEDED(ret)) {
+                return ret;
+            }
+        }
+    }
+    return SQL_SUCCESS;
+}
+
+bool TestHasTruncationDiagnostic(SQLHSTMT) { return true; }
+
+bool TestHasUnrelatedWarning(SQLHSTMT) { return false; }
+
+SQLRETURN SQL_API TestSQLGetDiagRecFailure(SQLSMALLINT, SQLHANDLE, SQLSMALLINT,
+                                           SQLWCHAR*, SQLINTEGER*, SQLWCHAR*,
+                                           SQLSMALLINT, SQLSMALLINT*) {
+    return SQL_ERROR;
+}
+
+py::object RunFetchValidationTest(const std::string& scenario) {
+    if (scenario == "oversized_rows") {
+        ColumnBuffers buffers(1, 1);
+        ValidateFetchedRowCount(buffers, 1, 2);
+    } else if (scenario == "rows_without_columns") {
+        ColumnBuffers buffers(0, 1);
+        ValidateFetchedRowCount(buffers, 0, 1);
+    } else if (scenario == "zero_rows") {
+        ColumnBuffers buffers(1, 1);
+        ValidateFetchedRowCount(buffers, 1, 0);
+    } else if (scenario == "odd_wchar") {
+        ColumnBuffers buffers(1, 1);
+        buffers.wcharBuffers[0].resize(2);
+        buffers.indicators[0][0] = 3;
+        ColumnInfoExt columnInfo{};
+        columnInfo.useWideChar = true;
+        columnInfo.fetchBufferSize = 2;
+        py::list row;
+        row.append(py::none());
+        ColumnProcessors::ProcessWChar(row.ptr(), buffers, &columnInfo, 1, 0, nullptr);
+    } else if (scenario == "odd_char_as_wchar") {
+        ColumnBuffers buffers(1, 1);
+        buffers.wcharBuffers[0].resize(2);
+        buffers.indicators[0][0] = 3;
+        ColumnInfoExt columnInfo{};
+        columnInfo.useWideChar = true;
+        columnInfo.fetchBufferSize = 2;
+        py::list row;
+        row.append(py::none());
+        ColumnProcessors::ProcessChar(row.ptr(), buffers, &columnInfo, 1, 0, nullptr);
+    } else if (scenario == "oversized_indicator") {
+        std::vector<SQLCHAR> buffer(4);
+        CheckedArrowSourceOffset(buffer, 0, buffer.size(), buffer.size() + 1);
+    } else if (scenario == "short_fixed_indicator") {
+        ValidateFixedFetchDataLength(SQL_INTEGER, sizeof(SQLINTEGER) - 1);
+    } else if (scenario == "oversized_fixed_indicator") {
+        ValidateFixedFetchDataLength(SQL_GUID, sizeof(SQLGUID) + 1);
+    } else if (scenario == "short_direct_fixed_indicator") {
+        ValidateDirectFetchDataLength(SQL_SUCCESS, SQL_TYPE_TIMESTAMP,
+                                      sizeof(SQL_TIMESTAMP_STRUCT) - 1);
+    } else if (scenario == "oversized_direct_decimal_indicator") {
+        ValidateDecimalDataLength(MAX_DIGITS_IN_NUMERIC);
+    } else if (scenario == "zero_decimal_indicator") {
+        ValidateDecimalDataLength(0);
+    } else if (scenario == "decimal_missing_indicator") {
+        SQLCHAR numericStr[MAX_DIGITS_IN_NUMERIC] = {};
+        SQLLEN indicator = INVALID_FETCH_INDICATOR;
+        TestSQLGetDataWithoutIndicator(nullptr, 1, SQL_C_CHAR, numericStr,
+                                       sizeof(numericStr), &indicator);
+        ValidateDecimalDataLength(indicator);
+    } else if (scenario == "zero_arrow_rows") {
+        ValidateArrowFetchedRowCount(0, 1, 1);
+    } else if (scenario == "oversized_arrow_fetch") {
+        ValidateArrowFetchedRowCount(2, 1, 2);
+    } else if (scenario == "oversized_arrow_batch") {
+        ValidateArrowFetchedRowCount(2, 2, 1);
+    } else if (scenario == "char_terminator_indicator") {
+        ValidateArrowTextPayloadLength<SQLCHAR>(4, 4);
+    } else if (scenario == "wchar_terminator_indicator") {
+        ValidateArrowTextPayloadLength<SQLWCHAR>(4, 4 * sizeof(SQLWCHAR));
+    } else if (scenario == "sql_no_total_progress") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(SQL_NO_TOTAL)},
+            {static_cast<SQLRETURN>(SQL_SUCCESS), static_cast<SQLLEN>(1)},
+        };
+        testGetDataResultIndex = 0;
+
+        std::vector<SQLCHAR> buffer;
+        SQLLEN indicator = 0;
+        size_t reservedBytes = 0;
+        const SQLRETURN ret = GetDataVar(nullptr, 1, SQL_C_BINARY, buffer, &indicator,
+                                         reservedBytes, py::none(), false, TestSQLGetData,
+                                         TestHasTruncationDiagnostic);
+        return py::make_tuple(ret, indicator, testGetDataResultIndex, buffer.size());
+    } else if (scenario == "first_call_no_data") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_NO_DATA), std::numeric_limits<SQLLEN>::max()},
+        };
+        testGetDataResultIndex = 0;
+        std::vector<SQLCHAR> buffer;
+        SQLLEN indicator = 0;
+        size_t reservedBytes = 0;
+        GetDataVar(nullptr, 1, SQL_C_BINARY, buffer, &indicator, reservedBytes, py::none(),
+                   false, TestSQLGetData, TestHasTruncationDiagnostic);
+    } else if (scenario == "empty_text_probe" || scenario == "stalled_empty_text_probe") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(0)},
+            {static_cast<SQLRETURN>(scenario == "empty_text_probe" ? SQL_SUCCESS
+                                                                 : SQL_SUCCESS_WITH_INFO),
+             static_cast<SQLLEN>(0)},
+        };
+        testGetDataResultIndex = 0;
+        std::vector<SQLCHAR> buffer;
+        SQLLEN indicator = INVALID_FETCH_INDICATOR;
+        size_t reservedBytes = 0;
+        const SQLRETURN ret =
+            GetDataVar(nullptr, 1, SQL_C_CHAR, buffer, &indicator, reservedBytes,
+                       py::none(), false, TestSQLGetData, TestHasTruncationDiagnostic);
+        return py::make_tuple(ret, indicator, testGetDataResultIndex, buffer.size());
+    } else if (scenario == "exact_fit_text_chunk" || scenario == "underfilled_text_chunk") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(5)},
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(7)},
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO),
+             static_cast<SQLLEN>(scenario == "exact_fit_text_chunk" ? 2 : 1)},
+            {static_cast<SQLRETURN>(SQL_SUCCESS), static_cast<SQLLEN>(0)},
+        };
+        testGetDataResultIndex = 0;
+        std::vector<SQLCHAR> buffer;
+        SQLLEN indicator = INVALID_FETCH_INDICATOR;
+        size_t reservedBytes = 0;
+        const SQLRETURN ret =
+            GetDataVar(nullptr, 1, SQL_C_CHAR, buffer, &indicator, reservedBytes,
+                       py::none(), false, TestSQLGetData, TestHasTruncationDiagnostic);
+        return py::make_tuple(ret, indicator, testGetDataResultIndex, buffer.size());
+    } else if (scenario == "unrelated_warning_no_progress") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(0)},
+        };
+        testGetDataResultIndex = 0;
+        std::vector<SQLCHAR> buffer;
+        SQLLEN indicator = 0;
+        size_t reservedBytes = 0;
+        const SQLRETURN ret =
+            GetDataVar(nullptr, 1, SQL_C_BINARY, buffer, &indicator, reservedBytes,
+                       py::none(), false, TestSQLGetData, TestHasUnrelatedWarning);
+        return py::make_tuple(ret, indicator, testGetDataResultIndex, buffer.size());
+    } else if (scenario == "oversized_decimal_indicator") {
+        ValidateDecimalDataLength(MAX_DIGITS_IN_NUMERIC);
+    } else if (scenario == "odd_streamed_wchar") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(3)},
+        };
+        testGetDataResultIndex = 0;
+        std::vector<SQLWCHAR> buffer;
+        SQLLEN indicator = 0;
+        size_t reservedBytes = 0;
+        GetDataVar(nullptr, 1, SQL_C_WCHAR, buffer, &indicator, reservedBytes, py::none(),
+                   false, TestSQLGetData, TestHasTruncationDiagnostic);
+    } else if (scenario == "unexpected_lob_indicator") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(-2)},
+        };
+        testGetDataResultIndex = 0;
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "", py::none(),
+                               false, TestSQLGetData, TestHasTruncationDiagnostic);
+    } else if (scenario == "lob_truncation_no_progress") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(0)},
+        };
+        testGetDataResultIndex = 0;
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "", py::none(),
+                               false, TestSQLGetData, TestHasTruncationDiagnostic);
+    } else if (scenario == "oversized_lob_success") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS),
+             static_cast<SQLLEN>(DAE_CHUNK_SIZE + 1)},
+        };
+        testGetDataResultIndex = 0;
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "", py::none(),
+                               false, TestSQLGetData, TestHasTruncationDiagnostic);
+    } else if (scenario == "lob_unrelated_warning_progress") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(1)},
+        };
+        testGetDataResultIndex = 0;
+        py::bytes value =
+            FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "",
+                                   py::none(), false, TestSQLGetData,
+                                   TestHasUnrelatedWarning)
+                .cast<py::bytes>();
+        return py::make_tuple(py::len(value), testGetDataResultIndex);
+    } else if (scenario == "lob_unrelated_warning_oversized") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO),
+             static_cast<SQLLEN>(DAE_CHUNK_SIZE + 1)},
+        };
+        testGetDataResultIndex = 0;
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "", py::none(),
+                               false, TestSQLGetData, TestHasUnrelatedWarning);
+    } else if (scenario == "lob_unrelated_warning_no_total") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO),
+             static_cast<SQLLEN>(SQL_NO_TOTAL)},
+        };
+        testGetDataResultIndex = 0;
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "", py::none(),
+                               false, TestSQLGetData, TestHasUnrelatedWarning);
+    } else if (scenario == "lob_sql_no_total_no_data") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO),
+             static_cast<SQLLEN>(SQL_NO_TOTAL)},
+            {static_cast<SQLRETURN>(SQL_NO_DATA), std::numeric_limits<SQLLEN>::max()},
+        };
+        testGetDataResultIndex = 0;
+        py::bytes value =
+            FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "",
+                                   py::none(), false, TestSQLGetData,
+                                   TestHasTruncationDiagnostic)
+                .cast<py::bytes>();
+        return py::make_tuple(py::len(value), testGetDataResultIndex);
+    } else if (scenario == "lob_first_call_no_data") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_NO_DATA), std::numeric_limits<SQLLEN>::max()},
+        };
+        testGetDataResultIndex = 0;
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "",
+                               py::none(), false, TestSQLGetData,
+                               TestHasTruncationDiagnostic);
+    } else if (scenario == "lob_missing_indicator") {
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_BINARY, false, true, "",
+                               py::none(), false, TestSQLGetDataWithoutIndicator,
+                               TestHasTruncationDiagnostic);
+    } else if (scenario == "lob_missing_probe_indicator") {
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_WCHAR, true, false, "utf-16le",
+                               py::none(), false, TestSQLGetDataWithoutIndicator,
+                               TestHasTruncationDiagnostic, true);
+    } else if (scenario == "variable_missing_indicator") {
+        std::vector<uint8_t> data;
+        SQLLEN indicator = 0;
+        size_t reservedBytes = 0;
+        GetDataVar<uint8_t>(nullptr, 1, SQL_C_BINARY, data, &indicator,
+                            reservedBytes, py::none(), false,
+                            TestSQLGetDataWithoutIndicator,
+                            TestHasTruncationDiagnostic);
+    } else if (scenario == "stale_indicator_reset") {
+        ColumnBuffers buffers(1, 2);
+        buffers.indicators[0][0] = 7;
+        buffers.indicators[0][1] = 9;
+        ResetFetchIndicators(buffers, 1);
+        return py::make_tuple(buffers.indicators[0][0],
+                              buffers.indicators[0][1]);
+    } else if (scenario == "diagnostic_read_failure") {
+        HasDataTruncationDiagnosticWithReader(nullptr, TestSQLGetDiagRecFailure);
+    } else if (scenario == "variant_missing_probe_indicator") {
+        ValidateSqlVariantProbeIndicator(INVALID_FETCH_INDICATOR);
+    } else if (scenario == "fixed_no_total") {
+        ValidateBoundFetchIndicator(SQL_NO_TOTAL, sizeof(SQLINTEGER));
+    } else if (scenario == "variable_no_total") {
+        ValidateBoundFetchIndicator(SQL_NO_TOTAL, 0);
+        return py::bool_(true);
+    } else if (scenario == "lob_narrow_nul_progress") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(1)},
+            {static_cast<SQLRETURN>(SQL_SUCCESS), static_cast<SQLLEN>(0)},
+        };
+        testGetDataResultIndex = 0;
+        py::object value = FetchLobColumnDataImpl(
+            nullptr, 1, SQL_C_CHAR, false, false, "utf-8", py::none(), false,
+            TestSQLGetDataZeroFill, TestHasTruncationDiagnostic);
+        return py::make_tuple(py::len(value), testGetDataResultIndex);
+    } else if (scenario == "lob_wide_nul_progress") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO),
+             static_cast<SQLLEN>(sizeof(SQLWCHAR))},
+            {static_cast<SQLRETURN>(SQL_SUCCESS), static_cast<SQLLEN>(0)},
+        };
+        testGetDataResultIndex = 0;
+        py::object value = FetchLobColumnDataImpl(
+            nullptr, 1, SQL_C_WCHAR, true, false, "utf-16le", py::none(), false,
+            TestSQLGetDataZeroFill, TestHasTruncationDiagnostic);
+        return py::make_tuple(py::len(value), testGetDataResultIndex);
+    } else if (scenario == "unrelated_warning_oversized") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(2)},
+        };
+        testGetDataResultIndex = 0;
+        std::vector<SQLCHAR> buffer;
+        SQLLEN indicator = 0;
+        size_t reservedBytes = 0;
+        GetDataVar(nullptr, 1, SQL_C_BINARY, buffer, &indicator, reservedBytes,
+                   py::none(), false, TestSQLGetData, TestHasUnrelatedWarning);
+    } else if (scenario == "odd_direct_wchar") {
+        ValidateWideCharByteLength(3);
+    } else if (scenario == "odd_lob_wchar") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS), static_cast<SQLLEN>(3)},
+        };
+        testGetDataResultIndex = 0;
+        FetchLobColumnDataImpl(nullptr, 1, SQL_C_WCHAR, true, false, "utf-16le",
+                               py::none(), false, TestSQLGetData,
+                               TestHasTruncationDiagnostic);
+    } else if (scenario == "truncation_no_progress") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(0)},
+        };
+        testGetDataResultIndex = 0;
+        std::vector<SQLCHAR> buffer;
+        SQLLEN indicator = 0;
+        size_t reservedBytes = 0;
+        GetDataVar(nullptr, 1, SQL_C_BINARY, buffer, &indicator, reservedBytes, py::none(),
+                   false, TestSQLGetData, TestHasTruncationDiagnostic);
+    } else if (scenario == "sql_no_total_no_data") {
+        testGetDataResults = {
+            {static_cast<SQLRETURN>(SQL_SUCCESS_WITH_INFO), static_cast<SQLLEN>(SQL_NO_TOTAL)},
+            {static_cast<SQLRETURN>(SQL_NO_DATA), std::numeric_limits<SQLLEN>::max()},
+        };
+        testGetDataResultIndex = 0;
+        std::vector<SQLCHAR> buffer;
+        SQLLEN indicator = 0;
+        size_t reservedBytes = 0;
+        const SQLRETURN ret = GetDataVar(nullptr, 1, SQL_C_BINARY, buffer, &indicator,
+                                         reservedBytes, py::none(), false, TestSQLGetData,
+                                         TestHasTruncationDiagnostic);
+        return py::make_tuple(ret, indicator, testGetDataResultIndex, buffer.size());
+    } else {
+        throw py::value_error("Unknown fetch validation test scenario");
+    }
+    return py::none();
+}
+
+SQLRETURN ReadSelectedArrowRow(SqlHandlePtr handle, PendingArrowRows& pending,
+                                SQLUSMALLINT columnCount, py::list& row,
+                                const std::string& charEncoding, py::handle messages,
+                                py::handle converters) {
+    py::list columns;
+    SQLRETURN ret = SQLDescribeCol_wrap(handle, columns, messages);
+    if (!SQL_SUCCEEDED(ret)) {
+        return ret;
+    }
+    if (columnCount > columns.size()) {
+        ThrowStdException("Column count exceeds the pending result column count");
+    }
+    ret = CompletePendingArrowLobs(handle, pending, columns, columnCount, messages);
+    if (!SQL_SUCCEEDED(ret)) {
+        return ret;
+    }
+    py::list rows;
+    SQLULEN end = pending.selectedRow + 1;
+    ret = ConvertBufferedRows(handle->get(), pending.buffers, columns, rows, columnCount, end,
+                               {}, charEncoding, pending.charCtype, messages, converters,
+                               pending.selectedRow, pending.fetchSize);
+    if (SQL_SUCCEEDED(ret)) {
+        for (auto value : rows[0].cast<py::list>()) {
+            row.append(value);
+        }
+    }
+    return ret;
+}
+
+SQLRETURN DrainPendingArrowRows(SqlHandlePtr handle, py::list& rows, SQLULEN limit,
+                                 const std::string& charEncoding, py::handle messages,
+                                 py::handle converters) {
+    auto pending = handle->pendingArrowRows();
+    if (!pending || pending->next == pending->count) {
+        return SQL_SUCCESS;
+    }
+    py::list columns;
+    SQLRETURN ret = SQLDescribeCol_wrap(handle, columns, messages);
+    if (!SQL_SUCCEEDED(ret)) {
+        return ret;
+    }
+    const auto numCols = static_cast<SQLUSMALLINT>(columns.size());
+    ret = CompletePendingArrowLobs(handle, *pending, columns, numCols, messages);
+    if (!SQL_SUCCEEDED(ret)) {
+        return ret;
+    }
+    SQLULEN end = pending->next + std::min(limit, pending->count - pending->next);
+    ret = ConvertBufferedRows(handle->get(), pending->buffers, columns, rows, numCols, end,
+                               {}, charEncoding, pending->charCtype, messages, converters,
+                               pending->next, pending->fetchSize);
+    if (SQL_SUCCEEDED(ret)) {
+        pending->next = end;
+        if (pending->next == pending->count) {
+            handle->setPendingArrowRows(nullptr);
+        }
+    }
+    return ret;
 }
 
 int32_t days_from_civil(int y, int m, int d) {
@@ -5495,17 +7389,34 @@ static ArrowFetchDiagnostics GetArrowCancellationDiagnostics(SQLHSTMT hStmt,
     return result;
 }
 
-SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules, int arrowBatchSize,
+SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
+                               py::handle arrowBatchSizeArg,
                                int charCtype, py::handle messages = {},
                                const std::shared_ptr<ArrowReaderState>& readerState = nullptr) {
     PERF_TIMER("FetchArrowBatch_wrap");
+    const int arrowBatchSize =
+        ValidateNativeRowCountArgument(arrowBatchSizeArg, "Arrow batch size", true);
+    const size_t batchSize = static_cast<size_t>(arrowBatchSize);
+    const size_t offsetCount = CheckedAddSize(batchSize, 1, "Arrow batch size is too large");
+    const size_t initialVarDataSize =
+        CheckedMultiplySize(batchSize, 42, "Arrow batch size is too large");
+    const size_t bitmapSize =
+        CheckedAddSize(batchSize, 7, "Arrow batch size is too large") / 8;
     if (readerState && readerState->closed())
         return SQL_NO_DATA;
     // Fetch narrow char data as SQL_C_CHAR if on Linux/macOS and configured by the user
     charCtype = EffectiveCharCtypeForFetch(charCtype, "utf-8");
+    if (arrowBatchSize > 0) {
+        PendingRowsForNextFetch(StatementHandle);
+    }
+    auto [pendingGeneration, pending] = StatementHandle->pendingArrowSnapshot();
+    if (pending) {
+        charCtype = pending->charCtype;
+    }
 
-    // An overly large fetch size doesn't seem to help performance
-    int fetchSize = 64;
+    // An overly large fetch size doesn't seem to help performance.
+    int fetchSize = pending ? pending->fetchSize
+                           : arrowBatchSize > 0 ? std::min(arrowBatchSize, 64) : 1;
 
     SQLRETURN ret = SQL_ERROR;
     ResultMetadataFailureGuard metadataFailure(StatementHandle->resultMetadata, ret);
@@ -5528,9 +7439,11 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
 
     std::vector<SQLSMALLINT> dataTypes(numCols);
     std::vector<SQLULEN> columnSizes(numCols);
+    std::vector<size_t> fixedValueSizes(numCols);
     std::vector<bool> columnNullable(numCols);
     std::vector<bool> columnVarLen(numCols, false);
     std::vector<int64_t> nullCounts(numCols, 0);
+    size_t reservedBytes = pending ? pending->reservedBytes : 0;
 
     std::vector<std::unique_ptr<ArrowArrayPrivateData>> arrowArrayPrivateData(numCols);
     std::vector<std::unique_ptr<ArrowSchemaPrivateData>> arrowSchemaPrivateData(numCols);
@@ -5546,6 +7459,7 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
 
         dataTypes[i] = dataType;
         columnSizes[i] = columnSize;
+        fixedValueSizes[i] = FixedFetchValueSize(dataType);
         columnNullable[i] = (nullable != SQL_NO_NULLS);
 
         if ((dataType == SQL_WVARCHAR || dataType == SQL_WLONGVARCHAR || dataType == SQL_VARCHAR ||
@@ -5557,6 +7471,8 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                 fetchSize = 1;  // LOBs require row-by-row fetch
             }
         }
+
+        columnSizes[i] = columnSize;
 
         std::string columnName = colMeta["ColumnName"].cast<std::string>();
         size_t nameLen = columnName.length() + 1;
@@ -5574,8 +7490,11 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
             case SQL_WLONGVARCHAR:
             case SQL_GUID:
                 format = "U";
-                arrowColumnProducer->varVal = std::make_unique<uint64_t[]>(arrowBatchSize + 1);
-                arrowColumnProducer->varData.resize(arrowBatchSize * 42);
+                arrowColumnProducer->varVal =
+                    AllocateArrowArray<uint64_t>(offsetCount, reservedBytes,
+                                                 "Arrow offset buffer is too large");
+                EnsureNativeFetchBufferSize(arrowColumnProducer->varData, initialVarDataSize,
+                                        reservedBytes);
                 columnVarLen[i] = true;
                 // start at offset 0
                 arrowColumnProducer->varVal[0] = 0;
@@ -5586,8 +7505,11 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
             case SQL_VARBINARY:
             case SQL_LONGVARBINARY:
                 format = "Z";
-                arrowColumnProducer->varVal = std::make_unique<uint64_t[]>(arrowBatchSize + 1);
-                arrowColumnProducer->varData.resize(arrowBatchSize * 42);
+                arrowColumnProducer->varVal =
+                    AllocateArrowArray<uint64_t>(offsetCount, reservedBytes,
+                                                 "Arrow offset buffer is too large");
+                EnsureNativeFetchBufferSize(arrowColumnProducer->varData, initialVarDataSize,
+                                        reservedBytes);
                 columnVarLen[i] = true;
                 // start at offset 0
                 arrowColumnProducer->varVal[0] = 0;
@@ -5595,33 +7517,45 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                 break;
             case SQL_TINYINT:
                 format = "C";
-                arrowColumnProducer->uint8Val = std::make_unique<uint8_t[]>(arrowBatchSize);
+                arrowColumnProducer->uint8Val =
+                    AllocateArrowArray<uint8_t>(batchSize, reservedBytes,
+                                                "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->uint8Val.get();
                 break;
             case SQL_SMALLINT:
                 format = "s";
-                arrowColumnProducer->int16Val = std::make_unique<int16_t[]>(arrowBatchSize);
+                arrowColumnProducer->int16Val =
+                    AllocateArrowArray<int16_t>(batchSize, reservedBytes,
+                                                "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->int16Val.get();
                 break;
             case SQL_INTEGER:
                 format = "i";
-                arrowColumnProducer->int32Val = std::make_unique<int32_t[]>(arrowBatchSize);
+                arrowColumnProducer->int32Val =
+                    AllocateArrowArray<int32_t>(batchSize, reservedBytes,
+                                                "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->int32Val.get();
                 break;
             case SQL_BIGINT:
                 format = "l";
-                arrowColumnProducer->int64Val = std::make_unique<int64_t[]>(arrowBatchSize);
+                arrowColumnProducer->int64Val =
+                    AllocateArrowArray<int64_t>(batchSize, reservedBytes,
+                                                "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->int64Val.get();
                 break;
             case SQL_REAL:
                 format = "f";
-                arrowColumnProducer->float32Val = std::make_unique<float[]>(arrowBatchSize);
+                arrowColumnProducer->float32Val =
+                    AllocateArrowArray<float>(batchSize, reservedBytes,
+                                              "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->float32Val.get();
                 break;
             case SQL_FLOAT:
             case SQL_DOUBLE:
                 format = "g";
-                arrowColumnProducer->float64Val = std::make_unique<double[]>(arrowBatchSize);
+                arrowColumnProducer->float64Val =
+                    AllocateArrowArray<double>(batchSize, reservedBytes,
+                                               "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->float64Val.get();
                 break;
             case SQL_DECIMAL:
@@ -5634,7 +7568,9 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                 arrowSchemaPrivateData[i]->format = std::make_unique<char[]>(formatLen);
                 std::memcpy(arrowSchemaPrivateData[i]->format.get(), formatStr.c_str(), formatLen);
                 format = arrowSchemaPrivateData[i]->format.get();
-                arrowColumnProducer->decimalVal = std::make_unique<Int128_t[]>(arrowBatchSize);
+                arrowColumnProducer->decimalVal =
+                    AllocateArrowArray<Int128_t>(batchSize, reservedBytes,
+                                                 "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->decimalVal.get();
                 break;
             }
@@ -5642,28 +7578,38 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
             case SQL_TYPE_TIMESTAMP:
             case SQL_DATETIME:
                 format = "tsu:";
-                arrowColumnProducer->tsMicroVal = std::make_unique<int64_t[]>(arrowBatchSize);
+                arrowColumnProducer->tsMicroVal =
+                    AllocateArrowArray<int64_t>(batchSize, reservedBytes,
+                                                "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->tsMicroVal.get();
                 break;
             case SQL_SS_TIMESTAMPOFFSET:
                 format = "tsu:+00:00";
-                arrowColumnProducer->tsMicroVal = std::make_unique<int64_t[]>(arrowBatchSize);
+                arrowColumnProducer->tsMicroVal =
+                    AllocateArrowArray<int64_t>(batchSize, reservedBytes,
+                                                "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->tsMicroVal.get();
                 break;
             case SQL_TYPE_DATE:
                 format = "tdD";
-                arrowColumnProducer->dateVal = std::make_unique<int32_t[]>(arrowBatchSize);
+                arrowColumnProducer->dateVal =
+                    AllocateArrowArray<int32_t>(batchSize, reservedBytes,
+                                                "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->dateVal.get();
                 break;
             case SQL_SS_TIME2:
                 format = "ttn";
-                arrowColumnProducer->timeNanoVal = std::make_unique<int64_t[]>(arrowBatchSize);
+                arrowColumnProducer->timeNanoVal =
+                    AllocateArrowArray<int64_t>(batchSize, reservedBytes,
+                                                "Arrow value buffer is too large");
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->timeNanoVal.get();
                 break;
             case SQL_BIT:
                 format = "b";
-                arrowColumnProducer->bitVal = std::make_unique<uint8_t[]>((arrowBatchSize + 7) / 8);
-                std::memset(arrowColumnProducer->bitVal.get(), 0, (arrowBatchSize + 7) / 8);
+                arrowColumnProducer->bitVal =
+                    AllocateArrowArray<uint8_t>(bitmapSize, reservedBytes,
+                                                "Arrow bitmap is too large");
+                std::memset(arrowColumnProducer->bitVal.get(), 0, bitmapSize);
                 arrowColumnProducer->ptrValueBuffer = arrowColumnProducer->bitVal.get();
                 break;
             default:
@@ -5684,312 +7630,183 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
             std::memcpy(arrowSchemaPrivateData[i]->format.get(), format.c_str(), formatLen);
         }
 
-        arrowColumnProducer->valid = std::make_unique<uint8_t[]>((arrowBatchSize + 7) / 8);
+        arrowColumnProducer->valid =
+            AllocateArrowArray<uint8_t>(bitmapSize, reservedBytes, "Arrow bitmap is too large");
         // Initialize validity bitmap to all valid
-        std::memset(arrowColumnProducer->valid.get(), 0xFF, (arrowBatchSize + 7) / 8);
+        std::memset(arrowColumnProducer->valid.get(), 0xFF, bitmapSize);
     }
 
-    // Initialize column buffers
-    ColumnBuffers buffers(numCols, fetchSize);
-    SQLULEN numRowsFetched = 0;
-    FetchStateGuard fetchStateGuard(StatementHandle, messages);
+    if (arrowBatchSize > 0 && !hasLobColumns && !pending) {
+        const size_t rowSize = BoundRowBufferBytes(columnNames, numCols, charCtype);
+        const size_t remainingBytes = MAX_NATIVE_FETCH_BYTES - reservedBytes;
+        const size_t rowsWithinBudget = remainingBytes / rowSize;
+        if (rowsWithinBudget == 0) {
+            ThrowStdException("Native fetch buffers exceed the 256 MiB allocation limit");
+        }
+        fetchSize = static_cast<int>(std::min<size_t>(fetchSize, rowsWithinBudget));
+    }
 
-    if (!hasLobColumns && fetchSize > 0) {
-        ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, charCtype, messages);
+    const int bufferFetchSize = arrowBatchSize > 0 ? fetchSize : 0;
+    if (!pending && bufferFetchSize > 0) {
+        ReserveNativeFetchBytes(
+            reservedBytes,
+            CheckedMultiplySize(static_cast<size_t>(numCols),
+                                static_cast<size_t>(bufferFetchSize),
+                                "Native fetch indicator buffer is too large"),
+            sizeof(SQLLEN));
+    }
+    // Initialize column buffers
+    if (!pending) {
+        pending = std::make_shared<PendingArrowRows>(numCols, bufferFetchSize, charCtype,
+                                                     hasLobColumns);
+        pending->reservedBytes = static_cast<size_t>(numCols) * bufferFetchSize * sizeof(SQLLEN);
+    }
+    auto& buffers = pending->buffers;
+    SQLULEN& numRowsFetched = pending->count;
+    FetchStateGuard fetchStateGuard(StatementHandle, messages, pending);
+
+    if (!hasLobColumns && bufferFetchSize > 0) {
+        const size_t before = reservedBytes;
+        ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, reservedBytes,
+                            charCtype, messages);
+        pending->reservedBytes += reservedBytes - before;
         if (!SQL_SUCCEEDED(ret)) {
             LOG("Error when binding columns");
             return ret;
         }
     }
 
-    fetchStateGuard.configure(&numRowsFetched, fetchSize);
+    if (arrowBatchSize > 0) {
+        if (!StatementHandle->publishPendingArrowRows(pendingGeneration, pending)) {
+            ThrowStdException("Result was reset while preparing an Arrow fetch");
+        }
+    }
+    fetchStateGuard.configure(fetchSize);
 
     int idxRowArrow = 0;
 
     while (idxRowArrow < arrowBatchSize) {
-        if (readerState && readerState->closed())
-            return SQL_NO_DATA;
-        int spaceLeftInArrowBatch = arrowBatchSize - idxRowArrow;
-        if (fetchSize > spaceLeftInArrowBatch) {
-            // Adjust fetch size for final batch to avoid overfetching
-            fetchStateGuard.setRowArraySize(spaceLeftInArrowBatch);
-        }
-        if (readerState) {
-            ret = readerState->fetch(hStmt);
-        } else {
-            // Release GIL during the blocking ODBC fetch
-            py::gil_scoped_release release;
-            ret = SQLFetch_ptr(hStmt);
-        }
-        if (ret == SQL_SUCCESS_WITH_INFO || ret == SQL_ERROR) {
-            bool closing = readerState && readerState->closed();
-            auto diagnostics = GetArrowCancellationDiagnostics(
-                hStmt, closing && readerState->cancelled());
-            if (diagnostics.cancellationRecord) {
-                CaptureFetchDiagnostics(hStmt, SQL_SUCCESS_WITH_INFO, messages);
-                if (closing && !diagnostics.errorRecord)
-                    return SQL_NO_DATA;
-                // HY008 can accompany SQL_SUCCESS_WITH_INFO. Stop here rather
-                // than fetching again and replacing it with an invalid-cursor error.
-                // Prefer an unrelated error even when cancellation is record 1.
-                auto error = SQLReadError(
-                    SQL_HANDLE_STMT, hStmt, SQL_ERROR,
-                    diagnostics.errorRecord ? diagnostics.errorRecord
-                                            : diagnostics.cancellationRecord);
-                LOG("Arrow fetch error: SQLSTATE=%s; message=%s",
-                    error.sqlState.c_str(), error.ddbcErrorMsg.c_str());
-                py::module_::import("mssql_python.exceptions")
-                    .attr("raise_exception")(error.sqlState, error.ddbcErrorMsg);
+        if (pending->next == pending->count) {
+            if (readerState && readerState->closed())
+                return SQL_NO_DATA;
+            const int spaceLeftInArrowBatch = arrowBatchSize - idxRowArrow;
+            const int currentFetchSize = std::min(fetchSize, spaceLeftInArrowBatch);
+            fetchStateGuard.setRowArraySize(currentFetchSize);
+            numRowsFetched = 0;
+            ResetFetchIndicators(buffers, static_cast<size_t>(currentFetchSize));
+            if (readerState) {
+                ret = readerState->fetch(hStmt);
+            } else {
+                py::gil_scoped_release release;
+                ret = SQLFetch_ptr(hStmt);
             }
+            if (ret == SQL_SUCCESS_WITH_INFO || ret == SQL_ERROR) {
+                const bool closing = readerState && readerState->closed();
+                auto diagnostics = GetArrowCancellationDiagnostics(
+                    hStmt, closing && readerState->cancelled());
+                if (diagnostics.cancellationRecord) {
+                    StatementHandle->setPendingArrowRows(nullptr);
+                    CaptureFetchDiagnostics(hStmt, SQL_SUCCESS_WITH_INFO, messages);
+                    if (closing && !diagnostics.errorRecord)
+                        return SQL_NO_DATA;
+                    auto error = SQLReadError(
+                        SQL_HANDLE_STMT, hStmt, SQL_ERROR,
+                        diagnostics.errorRecord ? diagnostics.errorRecord
+                                                : diagnostics.cancellationRecord);
+                    LOG("Arrow fetch error: SQLSTATE=%s; message=%s",
+                        error.sqlState.c_str(), error.ddbcErrorMsg.c_str());
+                    py::module_::import("mssql_python.exceptions")
+                        .attr("raise_exception")(error.sqlState, error.ddbcErrorMsg,
+                                                 "native_error"_a = error.nativeError);
+                }
+            }
+            if (!SQL_SUCCEEDED(ret) && ret != SQL_NO_DATA) {
+                StatementHandle->setPendingArrowRows(nullptr);
+            }
+            fetchStateGuard.observe(ret);
+            if (readerState && readerState->closed())
+                return SQL_NO_DATA;
+            if (ret == SQL_NO_DATA) {
+                pending->next = pending->count = 0;
+                ret = SQL_SUCCESS;
+                break;
+            }
+            if (!SQL_SUCCEEDED(ret)) {
+                return ret;
+            }
+            ValidateArrowFetchedRowCount(numRowsFetched, currentFetchSize,
+                                         spaceLeftInArrowBatch);
+            pending->next = 0;
+            pending->lobColumn = 0;
+            pending->lobStart = pending->lobRequired = 0;
         }
-        fetchStateGuard.observe(ret);
-        if (readerState && readerState->closed())
-            return SQL_NO_DATA;
-        if (ret == SQL_NO_DATA) {
-            ret = SQL_SUCCESS;  // Normal completion
-            break;
-        }
-        if (!SQL_SUCCEEDED(ret)) {
-            LOG("Error while fetching rows in batches");
-            return ret;
-        }
-        // numRowsFetched is the SQL_ATTR_ROWS_FETCHED_PTR attribute.
-        // It'll be populated by SQLFetch
-        assert(numRowsFetched + idxRowArrow <= static_cast<SQLULEN>(arrowBatchSize));
-        for (SQLULEN idxRowSql = 0; idxRowSql < numRowsFetched; idxRowSql++) {
+        for (SQLULEN idxRowSql = pending->next;
+             idxRowSql < numRowsFetched && idxRowArrow < arrowBatchSize; idxRowSql++) {
+            try {
+                if (hasLobColumns) {
+                    for (; pending->lobColumn < numCols; ++pending->lobColumn) {
+                        ret = ReadArrowLobColumn(hStmt, *pending, dataTypes[pending->lobColumn],
+                                                  pending->lobColumn, reservedBytes, messages);
+                        CheckFetchError(StatementHandle, ret);
+                        if (!SQL_SUCCEEDED(ret)) {
+                            return ret;
+                        }
+                    }
+                }
+                // Reserve the whole row before modifying any Arrow values or offsets.
+                // Keep the raw row (and the rest of its rowset) pending on quota exhaustion.
+                for (SQLUSMALLINT col = 0; col < numCols; ++col) {
+                    const auto type = dataTypes[col];
+                    if (buffers.indicators[col][idxRowSql] != SQL_NULL_DATA &&
+                        (type == SQL_DECIMAL || type == SQL_NUMERIC)) {
+                        ValidateDecimalDataLength(buffers.indicators[col][idxRowSql]);
+                        CheckedArrowSourceOffset(buffers.charBuffers[col], idxRowSql,
+                                                 MAX_DIGITS_IN_NUMERIC,
+                                                 buffers.indicators[col][idxRowSql]);
+                    }
+                    if (!columnVarLen[col] || buffers.indicators[col][idxRowSql] == SQL_NULL_DATA) {
+                        continue;
+                    }
+                    const SQLLEN indicator = buffers.indicators[col][idxRowSql];
+                    if (indicator < 0) {
+                        ThrowStdException("Unexpected negative data length.");
+                    }
+                    size_t bytes = static_cast<size_t>(indicator);
+                    if (type == SQL_GUID) {
+                        bytes = 37;
+                    } else if (type == SQL_WCHAR || type == SQL_WVARCHAR ||
+                               type == SQL_WLONGVARCHAR || type == SQL_SS_XML ||
+                               ((type == SQL_CHAR || type == SQL_VARCHAR ||
+                                 type == SQL_LONGVARCHAR) && charCtype == SQL_C_WCHAR)) {
+                        if (bytes % sizeof(SQLWCHAR) != 0) {
+                            ThrowStdException("Wide-character data has an invalid byte length");
+                        }
+                        const auto& source = buffers.wcharBuffers[col];
+                        const size_t stride = source.size() / pending->fetchSize;
+                        const size_t offset =
+                            CheckedArrowSourceOffset(source, idxRowSql, stride, bytes);
+                        bytes = simdutf::utf8_length_from_utf16le_with_replacement(
+                                    reinterpret_cast<const char16_t*>(source.data() + offset),
+                                    bytes / sizeof(SQLWCHAR)).count;
+                    }
+                    auto& producer = arrowArrayPrivateData[col];
+                    EnsureNativeFetchBufferSize(
+                        producer->varData,
+                        CheckedAddSize(producer->varVal[idxRowArrow], bytes,
+                                        "Arrow value buffer is too large"), reservedBytes);
+                }
+            } catch (const NativeFetchLimit&) {
+                if (idxRowArrow == 0) {
+                    ThrowStdException("One Arrow row cannot fit within the 256 MiB native "
+                                      "fetch budget. The row remains pending; use a row-wise "
+                                      "fetch to recover it when its source buffers fit.");
+                }
+                goto arrow_batch_complete;
+            }
             for (SQLUSMALLINT idxCol = 0; idxCol < numCols; idxCol++) {
                 auto& arrowColumnProducer = arrowArrayPrivateData[idxCol];
                 auto dataType = dataTypes[idxCol];
                 auto columnSize = columnSizes[idxCol];
-
-                if (hasLobColumns) {
-                    assert(idxRowSql == 0 && "GetData only works one row at a time");
-
-                    switch (dataType) {
-                        case SQL_SS_UDT:
-                        case SQL_BINARY:
-                        case SQL_VARBINARY:
-                        case SQL_LONGVARBINARY: {
-                            ret = GetDataVar(hStmt, idxCol + 1, SQL_C_BINARY,
-                                             buffers.charBuffers[idxCol],
-                                             buffers.indicators[idxCol].data(), messages);
-                            CheckFetchError(StatementHandle, ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching BINARY LOB for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_CHAR:
-                        case SQL_VARCHAR:
-                        case SQL_LONGVARCHAR: {
-                            if (charCtype == SQL_C_CHAR) {
-                                ret = GetDataVar(hStmt, idxCol + 1, SQL_C_CHAR,
-                                                 buffers.charBuffers[idxCol],
-                                                 buffers.indicators[idxCol].data(), messages);
-                                CheckFetchError(StatementHandle, ret);
-                                if (!SQL_SUCCEEDED(ret)) {
-                                    LOG("Error fetching CHAR LOB data for column %d", idxCol + 1);
-                                    return ret;
-                                }
-                                break;
-                            }
-                            // else fall through to SQL_C_WCHAR case
-                        }
-                        case SQL_SS_XML:
-                        case SQL_WCHAR:
-                        case SQL_WVARCHAR:
-                        case SQL_WLONGVARCHAR: {
-                            ret = GetDataVar(hStmt, idxCol + 1, SQL_C_WCHAR,
-                                             buffers.wcharBuffers[idxCol],
-                                             buffers.indicators[idxCol].data(), messages);
-                            CheckFetchError(StatementHandle, ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching WCHAR LOB data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_INTEGER: {
-                            buffers.intBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(
-                                hStmt, idxCol + 1, SQL_C_SLONG, buffers.intBuffers[idxCol].data(),
-                                sizeof(SQLINTEGER), buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching SLONG data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_SMALLINT: {
-                            buffers.smallIntBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_SSHORT,
-                                                 buffers.smallIntBuffers[idxCol].data(),
-                                                 sizeof(SQLSMALLINT),
-                                                 buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching SSHORT data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_TINYINT: {
-                            buffers.charBuffers[idxCol].resize(1);
-                            ret =
-                                SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_TINYINT,
-                                               buffers.charBuffers[idxCol].data(), sizeof(SQLCHAR),
-                                               buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching TINYINT data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_BIT: {
-                            buffers.charBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(
-                                hStmt, idxCol + 1, SQL_C_BIT, buffers.charBuffers[idxCol].data(),
-                                sizeof(SQLCHAR), buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching BIT data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_REAL: {
-                            buffers.realBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(
-                                hStmt, idxCol + 1, SQL_C_FLOAT, buffers.realBuffers[idxCol].data(),
-                                sizeof(SQLREAL), buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching FLOAT data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_DECIMAL:
-                        case SQL_NUMERIC: {
-                            buffers.charBuffers[idxCol].resize(MAX_DIGITS_IN_NUMERIC);
-                            ret = SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_CHAR,
-                                                 buffers.charBuffers[idxCol].data(),
-                                                 MAX_DIGITS_IN_NUMERIC * sizeof(SQLCHAR),
-                                                 buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching CHAR data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_DOUBLE:
-                        case SQL_FLOAT: {
-                            buffers.doubleBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_DOUBLE,
-                                                 buffers.doubleBuffers[idxCol].data(),
-                                                 sizeof(SQLDOUBLE),
-                                                 buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching DOUBLE data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_TIMESTAMP:
-                        case SQL_TYPE_TIMESTAMP:
-                        case SQL_DATETIME: {
-                            buffers.timestampBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_TYPE_TIMESTAMP,
-                                                 buffers.timestampBuffers[idxCol].data(),
-                                                 sizeof(SQL_TIMESTAMP_STRUCT),
-                                                 buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching TYPE_TIMESTAMP data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_BIGINT: {
-                            buffers.bigIntBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_SBIGINT,
-                                                 buffers.bigIntBuffers[idxCol].data(),
-                                                 sizeof(SQLBIGINT),
-                                                 buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching SBIGINT data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_TYPE_DATE: {
-                            buffers.dateBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_TYPE_DATE,
-                                                 buffers.dateBuffers[idxCol].data(),
-                                                 sizeof(SQL_DATE_STRUCT),
-                                                 buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching TYPE_DATE data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_SS_TIME2: {
-                            buffers.timeBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_SS_TIME2,
-                                                 buffers.timeBuffers[idxCol].data(),
-                                                 sizeof(SQL_SS_TIME2_STRUCT),
-                                                 buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching TYPE_TIME data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_GUID: {
-                            buffers.guidBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(
-                                hStmt, idxCol + 1, SQL_C_GUID, buffers.guidBuffers[idxCol].data(),
-                                sizeof(SQLGUID), buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching GUID data for column %d", idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        case SQL_SS_TIMESTAMPOFFSET: {
-                            buffers.datetimeoffsetBuffers[idxCol].resize(1);
-                            ret = SQLGetData_ptr(hStmt, idxCol + 1, SQL_C_SS_TIMESTAMPOFFSET,
-                                                 buffers.datetimeoffsetBuffers[idxCol].data(),
-                                                 sizeof(DateTimeOffset),
-                                                 buffers.indicators[idxCol].data());
-                            fetchStateGuard.observe(ret);
-                            if (!SQL_SUCCEEDED(ret)) {
-                                LOG("Error fetching SS_TIMESTAMPOFFSET data for column %d",
-                                    idxCol + 1);
-                                return ret;
-                            }
-                            break;
-                        }
-                        default: {
-                            std::ostringstream errorString;
-                            errorString << "Unsupported data type for column ID - " << (idxCol + 1)
-                                        << ", Type - " << dataType;
-                            LOG("SQLGetData: %s", errorString.str().c_str());
-                            ThrowStdException(errorString.str());
-                            break;
-                        }
-                    }
-                }
 
                 SQLLEN indicator = buffers.indicators[idxCol][idxRowSql];
 
@@ -6031,22 +7848,36 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                     ThrowStdException("Unexpected negative data length.");
                 }
                 auto dataLen = static_cast<uint64_t>(indicator);
+                if (fixedValueSizes[idxCol] != 0 &&
+                    dataLen != fixedValueSizes[idxCol]) {
+                    ThrowStdException(
+                        "Fixed-width data indicator does not match the bound buffer size");
+                }
 
                 switch (dataType) {
                     case SQL_SS_UDT:
                     case SQL_BINARY:
                     case SQL_VARBINARY:
                     case SQL_LONGVARBINARY: {
-                        uint64_t fetchBufferSize = columnSize /* bytes are not null terminated */;
+                        SQLULEN processedColumnSize = columnSize;
+                        HandleZeroColumnSizeAtFetch(processedColumnSize);
+                        const size_t fetchBufferSize = hasLobColumns
+                                                           ? buffers.charBuffers[idxCol].size()
+                                                           : CheckedFetchColumnSize(
+                                                                 processedColumnSize);
                         auto target_vec = &arrowColumnProducer->varData;
                         auto start = arrowColumnProducer->varVal[idxRowArrow];
-                        while (target_vec->size() < start + dataLen) {
-                            target_vec->resize(target_vec->size() * 2);
-                        }
+                        if (dataLen > 0) {
+                            const size_t sourceOffset = CheckedArrowSourceOffset(
+                                buffers.charBuffers[idxCol], idxRowSql, fetchBufferSize, dataLen);
+                            EnsureNativeFetchBufferSize(
+                                *target_vec,
+                                CheckedAddSize(start, dataLen, "Arrow value buffer is too large"),
+                                reservedBytes);
 
-                        std::memcpy(&(*target_vec)[start],
-                                    &buffers.charBuffers[idxCol][idxRowSql * fetchBufferSize],
-                                    dataLen);
+                            std::memcpy(&(*target_vec)[start],
+                                        &buffers.charBuffers[idxCol][sourceOffset], dataLen);
+                        }
                         arrowColumnProducer->varVal[idxRowArrow + 1] = start + dataLen;
                         break;
                     }
@@ -6054,20 +7885,43 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                     case SQL_VARCHAR:
                     case SQL_LONGVARCHAR: {
                         if (charCtype == SQL_C_CHAR) {
+                            SQLULEN processedColumnSize = columnSize;
+                            HandleZeroColumnSizeAtFetch(processedColumnSize);
 #if defined(__APPLE__) || defined(__linux__)
-                            uint64_t fetchBufferSize = columnSize * 4 + 1 /*null-terminator*/;
+                            const size_t fetchBufferSize = hasLobColumns
+                                                               ? buffers.charBuffers[idxCol].size()
+                                                               : CheckedAddSize(
+                                                                     CheckedMultiplySize(
+                                                                         CheckedFetchColumnSize(
+                                                                             processedColumnSize),
+                                                                         4,
+                                                                         "Column fetch stride is too large"),
+                                                                     1,
+                                                                     "Column fetch stride is too large");
 #else
-                            uint64_t fetchBufferSize = columnSize + 1 /*null-terminator*/;
+                            const size_t fetchBufferSize = hasLobColumns
+                                                               ? buffers.charBuffers[idxCol].size()
+                                                               : CheckedAddSize(
+                                                                     CheckedFetchColumnSize(
+                                                                         processedColumnSize),
+                                                                     1,
+                                                                     "Column fetch stride is too large");
 #endif
+                            ValidateArrowTextPayloadLength<SQLCHAR>(fetchBufferSize, dataLen);
+                            const size_t sourceOffset = CheckedArrowSourceOffset(
+                                buffers.charBuffers[idxCol], idxRowSql, fetchBufferSize, dataLen);
                             auto target_vec = &arrowColumnProducer->varData;
                             auto start = arrowColumnProducer->varVal[idxRowArrow];
-                            while (target_vec->size() < start + dataLen) {
-                                target_vec->resize(target_vec->size() * 2);
-                            }
+                            if (dataLen > 0) {
+                                EnsureNativeFetchBufferSize(
+                                    *target_vec,
+                                    CheckedAddSize(start, dataLen,
+                                                   "Arrow value buffer is too large"),
+                                    reservedBytes);
 
-                            std::memcpy(&(*target_vec)[start],
-                                        &buffers.charBuffers[idxCol][idxRowSql * fetchBufferSize],
-                                        dataLen);
+                                std::memcpy(&(*target_vec)[start],
+                                            &buffers.charBuffers[idxCol][sourceOffset], dataLen);
+                            }
                             arrowColumnProducer->varVal[idxRowArrow + 1] = start + dataLen;
                             break;
                         }
@@ -6078,21 +7932,28 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                     case SQL_WVARCHAR:
                     case SQL_WLONGVARCHAR: {
                         // We have previously fetched these as WCHARs, even for SQL_CHAR types.
-                        assert(dataLen % sizeof(SQLWCHAR) == 0);
-                        auto dataLenW = dataLen / sizeof(SQLWCHAR);
-                        auto wcharSource =
-                            &buffers.wcharBuffers[idxCol][idxRowSql * (columnSize + 1)];
-                        auto start = arrowColumnProducer->varVal[idxRowArrow];
+                        if (dataLen % sizeof(SQLWCHAR) != 0) {
+                            ThrowStdException("Wide-character data has an invalid byte length");
+                        }
+                        const size_t dataLenW = dataLen / sizeof(SQLWCHAR);
+                        SQLULEN processedColumnSize = columnSize;
+                        HandleZeroColumnSizeAtFetch(processedColumnSize);
+                        const size_t fetchBufferSize = hasLobColumns
+                                                           ? buffers.wcharBuffers[idxCol].size()
+                                                           : CheckedAddSize(
+                                                                 CheckedFetchColumnSize(
+                                                                     processedColumnSize),
+                                                                 1,
+                                                                 "Column fetch stride is too large");
+                        ValidateArrowTextPayloadLength<SQLWCHAR>(fetchBufferSize, dataLen);
+                        const size_t sourceOffset = CheckedArrowSourceOffset(
+                            buffers.wcharBuffers[idxCol], idxRowSql, fetchBufferSize, dataLen);
+                        auto wcharSource = &buffers.wcharBuffers[idxCol][sourceOffset];
+                        const size_t start = arrowColumnProducer->varVal[idxRowArrow];
                         auto target_vec = &arrowColumnProducer->varData;
                         static_assert(sizeof(SQLWCHAR) == sizeof(char16_t));
                         static_assert(alignof(SQLWCHAR) == alignof(char16_t));
                         const auto* utf16Source = reinterpret_cast<const char16_t*>(wcharSource);
-                        size_t maxUtf8Size = dataLenW * 3;
-
-                        while (target_vec->size() < start + maxUtf8Size) {
-                            target_vec->resize(target_vec->size() * 2);
-                        }
-
                         size_t bytesWritten = simdutf::convert_utf16le_to_utf8_with_replacement(
                             utf16Source, dataLenW,
                             reinterpret_cast<char*>(target_vec->data() + start));
@@ -6105,12 +7966,13 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                         // "550e8400-e29b-41d4-a716-446655440000") Each GUID is exactly 36 bytes in
                         // UTF-8
                         auto target_vec = &arrowColumnProducer->varData;
-                        auto start = arrowColumnProducer->varVal[idxRowArrow];
+                        const size_t start = arrowColumnProducer->varVal[idxRowArrow];
 
                         // Ensure buffer has space for the GUID string + null terminator
-                        while (target_vec->size() < start + 37) {
-                            target_vec->resize(target_vec->size() * 2);
-                        }
+                        EnsureNativeFetchBufferSize(
+                            *target_vec,
+                            CheckedAddSize(start, 37, "Arrow value buffer is too large"),
+                            reservedBytes);
 
                         // Get the GUID from the buffer
                         const SQLGUID& guidValue = buffers.guidBuffers[idxCol][idxRowSql];
@@ -6155,7 +8017,7 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                     case SQL_DECIMAL:
                     case SQL_NUMERIC: {
                         // Relies on overloaded operators defined in Int128_t struct
-                        assert(dataLen <= MAX_DIGITS_IN_NUMERIC);
+                        ValidateDecimalDataLength(dataLen);
                         Int128_t decimalValue(0, 0);
                         auto start = idxRowSql * MAX_DIGITS_IN_NUMERIC;
                         int sign = 1;
@@ -6248,10 +8110,15 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                 }
             }
             idxRowArrow++;
+            pending->next++;
         }
     }
 
+arrow_batch_complete:
     fetchStateGuard.close();
+    if (arrowBatchSize > 0 && pending->next == pending->count) {
+        StatementHandle->setPendingArrowRows(nullptr);
+    }
 
     // Transfer ownership of buffers to batch ArrowSchema
     // First, allocate memory for the necessary structures
@@ -6463,6 +8330,13 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
     // Issue #531: upgrade SQL_C_CHAR + utf-8 to SQL_C_WCHAR on Windows so the
     // driver does lossless UTF-16 conversion instead of returning ACP bytes.
     charCtype = EffectiveCharCtypeForFetch(charCtype, charEncoding);
+    PendingRowsForNextFetch(StatementHandle);
+    SQLRETURN pendingRet = DrainPendingArrowRows(
+        StatementHandle, rows, std::numeric_limits<SQLULEN>::max(), charEncoding, messages,
+        converters);
+    if (!SQL_SUCCEEDED(pendingRet)) {
+        return pendingRet;
+    }
     SQLRETURN ret = SQL_ERROR;
     ResultMetadataFailureGuard metadataFailure(StatementHandle->resultMetadata, ret);
     SQLHSTMT hStmt = StatementHandle->get();
@@ -6515,11 +8389,7 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
         }
         StatementHandle->resultMetadata.publish(metadataSnapshot.generation, std::move(metadata));
         while (true) {
-            {
-                // Release GIL during the blocking fetch
-                py::gil_scoped_release release;
-                ret = SQLFetch_ptr(hStmt);
-            }
+            ret = CancellableCall(hStmt, [&] { return SQLFetch_ptr(hStmt); });
             CaptureFetchDiagnostics(hStmt, ret, messages);
             if (ret == SQL_NO_DATA)
                 break;
@@ -6535,59 +8405,37 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
         return SQL_SUCCESS;
     }
 
-    // No LOBs detected - use binding path with batch fetching
-    // Define a memory limit (1 GB)
-    const size_t memoryLimit = 1ULL * 1024 * 1024 * 1024;
-    size_t totalRowSize = calculateRowSize(columnNames, numCols);
+    // Budget bound data and indicators, not retained Python output or allocator overhead.
+    // A valid row wider than the budget must still fit without truncation.
+    constexpr size_t bufferBudgetBytes = size_t{8} * 1024 * 1024;
+    constexpr int initialBatchRows = 100;
+    constexpr int maximumBatchRows = 1000;
+    const size_t rowBytes = BoundRowBufferBytes(columnNames, numCols, charCtype);
+    const size_t rowsWithinBudget = rowBytes == 0 ? 1 : bufferBudgetBytes / rowBytes;
+    const int maxFetchSize =
+        static_cast<int>(std::clamp<size_t>(rowsWithinBudget, 1, maximumBatchRows));
+    int fetchSize = std::min(initialBatchRows, maxFetchSize);
+    LOG("FetchAll_wrap: Binding %d rows, %zu bytes per row", fetchSize, rowBytes);
 
-    // Calculate fetch size based on the total row size and memory limit
-    size_t numRowsInMemLimit;
-    if (totalRowSize > 0) {
-        numRowsInMemLimit = static_cast<size_t>(memoryLimit / totalRowSize);
-    } else {
-        // Handle case where totalRowSize is 0 to avoid division by zero.
-        // This can happen for NVARCHAR(MAX) cols. SQLDescribeCol returns 0
-        // for column size of such columns.
-        // TODO: Find why NVARCHAR(MAX) returns columnsize 0
-        // TODO: What if a row has 2 cols, an int & NVARCHAR(MAX)?
-        //       totalRowSize will be 4+0 = 4. It wont take NVARCHAR(MAX)
-        //       into account. So, we will end up fetching 1000 rows at a time.
-        numRowsInMemLimit = 1;  // fetchsize will be 10
-    }
-    // TODO: Revisit this logic. Eventhough we're fetching fetchSize rows at a
-    // time, fetchall will keep all rows in memory anyway. So what are we
-    // gaining by fetching fetchSize rows at a time? Also, say the table has
-    // only 10 rows, each row size if 100 bytes. Here, we'll have fetchSize =
-    // 1000, so we'll allocate memory for 1000 rows inside SQLBindCol_wrap,
-    // while actually only need to retrieve 10 rows
-    int fetchSize;
-    if (numRowsInMemLimit == 0) {
-        // If the row size is larger than the memory limit, fetch one row at a
-        // time
-        fetchSize = 1;
-    } else if (numRowsInMemLimit > 0 && numRowsInMemLimit <= 100) {
-        // If between 1-100 rows fit in memoryLimit, fetch 10 rows at a time
-        fetchSize = 10;
-    } else if (numRowsInMemLimit > 100 && numRowsInMemLimit <= 1000) {
-        // If between 100-1000 rows fit in memoryLimit, fetch 100 rows at a time
-        fetchSize = 100;
-    } else {
-        fetchSize = 1000;
-    }
-    LOG("FetchAll_wrap: Fetching data in batch sizes of %d", fetchSize);
-
-    ColumnBuffers buffers(numCols, fetchSize);
-    SQLULEN numRowsFetched = 0;
-    FetchStateGuard fetchStateGuard(StatementHandle, messages);
+    size_t reservedBytes = 0;
+    ReserveNativeFetchBytes(
+        reservedBytes,
+        CheckedMultiplySize(static_cast<size_t>(numCols), static_cast<size_t>(fetchSize),
+                            "Native fetch indicator buffer is too large"),
+        sizeof(SQLLEN));
+    FetchStateGuard fetchStateGuard(StatementHandle, messages, numCols, fetchSize);
+    auto& buffers = fetchStateGuard.storage->columns;
+    auto& numRowsFetched = fetchStateGuard.storage->rowsFetched;
 
     // Bind columns
-    ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, charCtype, messages);
+    ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, reservedBytes, charCtype,
+                        messages);
     if (!SQL_SUCCEEDED(ret)) {
         LOG("FetchAll_wrap: Error when binding columns - SQLRETURN=%d", ret);
         return ret;
     }
 
-    fetchStateGuard.configure(&numRowsFetched, fetchSize);
+    fetchStateGuard.configure(fetchSize);
 
     while (ret != SQL_NO_DATA) {
         ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, lobColumns,
@@ -6597,10 +8445,27 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
             LOG("FetchAll_wrap: Error when fetching data - SQLRETURN=%d", ret);
             return ret;
         }
+        if (SQL_SUCCEEDED(ret) && numRowsFetched == static_cast<SQLULEN>(fetchSize) &&
+            fetchSize < maxFetchSize) {
+            // Unbind before releasing any storage still referenced by the driver.
+            fetchStateGuard.observe(SQLFreeStmt_ptr(hStmt, SQL_UNBIND));
+            buffers = ColumnBuffers(numCols, maxFetchSize);
+            fetchSize = maxFetchSize;
+            reservedBytes = 0;
+            ReserveNativeFetchBytes(
+                reservedBytes,
+                CheckedMultiplySize(static_cast<size_t>(numCols), static_cast<size_t>(fetchSize),
+                                    "Native fetch indicator buffer is too large"),
+                sizeof(SQLLEN));
+            LOG("FetchAll_wrap: Binding %d rows, %zu bytes per row", fetchSize, rowBytes);
+            ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, reservedBytes,
+                                charCtype, messages);
+            fetchStateGuard.observe(ret);
+            fetchStateGuard.setRowArraySize(fetchSize);
+        }
     }
 
     fetchStateGuard.close();
-
     return ret;
 }
 
@@ -6628,6 +8493,17 @@ SQLRETURN FetchOne_wrap(SqlHandlePtr StatementHandle, py::list& row,
     // Issue #531: upgrade SQL_C_CHAR + utf-8 to SQL_C_WCHAR on Windows so the
     // driver does lossless UTF-16 conversion instead of returning ACP bytes.
     charCtype = EffectiveCharCtypeForFetch(charCtype, charEncoding);
+    if (auto pending = PendingRowsForNextFetch(StatementHandle)) {
+        py::list rows;
+        const SQLRETURN ret = DrainPendingArrowRows(StatementHandle, rows, 1,
+                                                      charEncoding, messages, converters);
+        if (SQL_SUCCEEDED(ret)) {
+            for (auto value : rows[0].cast<py::list>()) {
+                row.append(value);
+            }
+        }
+        return ret;
+    }
     SQLRETURN ret = FetchSingleRow(StatementHandle, row, charEncoding, wcharEncoding, charCtype,
                                    messages, converters);
     if (!SQL_SUCCEEDED(ret) && ret != SQL_NO_DATA) {
@@ -6636,10 +8512,136 @@ SQLRETURN FetchOne_wrap(SqlHandlePtr StatementHandle, py::list& row,
     return ret;
 }
 
+py::tuple CallProcedure_wrap(SqlHandlePtr statement, const std::u16string& query,
+                             py::list parameters, const py::dict& encodingSettings,
+                             py::list messages, const std::string& charEncoding,
+                             const std::string& wcharEncoding, int charCtype) {
+    SQLHSTMT hStmt = statement->get();
+    statement->resultMetadata.clear();
+    py::list values = parameters.attr("copy")().cast<py::list>();
+    auto vectorModule = py::module_::import("mssql_python.vector");
+    auto outputClass = vectorModule.attr("OutputParameter");
+    auto inoutClass = vectorModule.attr("InputOutputParameter");
+    std::vector<SQLSMALLINT> directions(parameters.size(), SQL_PARAM_INPUT);
+    std::vector<bool> nullInputs(parameters.size(), false);
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        auto item = parameters[i];
+        if (py::isinstance(item, outputClass)) {
+            directions[i] = py::isinstance(item, inoutClass)
+                ? SQL_PARAM_INPUT_OUTPUT : SQL_PARAM_OUTPUT;
+            py::object input = item.attr("value");
+            if (directions[i] == SQL_PARAM_INPUT_OUTPUT && !input.is_none()) {
+                if (!py::isinstance(input, vectorModule.attr("Vector")))
+                    throw py::type_error("INPUT_OUTPUT parameters require a Vector");
+                values[i] = input;
+            } else {
+                // A NULL INPUT_OUTPUT value (e.g. a previous NULL result) is bound
+                // as a typed NULL from the wrapper's retained dimensions and subtype.
+                nullInputs[i] = directions[i] == SQL_PARAM_INPUT_OUTPUT;
+                size_t dimensions = item.attr("dimensions").cast<size_t>();
+                auto baseType = item.attr("base_type").cast<std::string>();
+                ValidateVectorShape(dimensions, baseType == "float16" ? 1 : 0);
+                py::tuple zeros(dimensions);
+                for (size_t j = 0; j < dimensions; ++j) zeros[j] = py::float_(0.0);
+                values[i] = vectorModule.attr("Vector")(zeros, baseType);
+            }
+        }
+    }
+    auto infos = DetectParamTypes(values.ptr(), Py_None);
+    for (size_t i = 0; i < infos.size(); ++i) {
+        infos[i].inputOutputType = directions[i];
+        if (infos[i].isDAE)
+            throw py::value_error("callproc input strings/binary must fit inline parameter limits");
+        if (nullInputs[i]) infos[i].vectorBinding->indicator = SQL_NULL_DATA;
+    }
+    SQLRETURN rc = ResetParamBindings(*statement, hStmt);
+    CheckFetchError(statement, rc);
+    {
+        py::gil_scoped_release release;
+        rc = SQLPrepare_ptr(hStmt, reinterpretU16stringAsSqlWChar(query), SQL_NTS);
+    }
+    CheckFetchError(statement, rc);
+    statement->clearDescribeCache();
+    const bool hasUnknownNull = std::any_of(infos.begin(), infos.end(), [](const ParamInfo& info) {
+        return info.paramCType == SQL_C_DEFAULT && info.paramSQLType == SQL_UNKNOWN_TYPE;
+    });
+    if (hasUnknownNull) {
+        rc = PreResolveUnknownNullTypes(*statement, hStmt, infos, &values);
+        CheckFetchError(statement, rc);
+        // SQLDescribeParam can leave its metadata as the no-result RPC's IRD.
+        // Reprepare after resolving types so only procedure results are exposed.
+        {
+            py::gil_scoped_release release;
+            rc = SQLPrepare_ptr(hStmt, reinterpretU16stringAsSqlWChar(query), SQL_NTS);
+        }
+        CheckFetchError(statement, rc);
+    }
+    auto& buffers = statement->boundParamBuffers;
+    // ODBC may retain input and output pointers until all results are consumed.
+    struct ParameterGuard {
+        SqlHandle& handle;
+        SQLHSTMT statement;
+        bool active = true;
+        ~ParameterGuard() {
+            if (!active) return;
+            SQLRETURN rc = ResetParamBindings(handle, statement);
+            if (!SQL_SUCCEEDED(rc)) LOG_ERROR("Failed to reset procedure parameter bindings");
+        }
+    } reset{*statement, hStmt};
+    std::string encoding = "utf-8";
+    if (encodingSettings.contains("encoding") && encodingSettings.contains("ctype") &&
+        encodingSettings["ctype"].cast<int>() == SQL_C_CHAR)
+        encoding = encodingSettings["encoding"].cast<std::string>();
+    rc = BindParameters(statement, hStmt, values, infos, buffers, encoding);
+    CheckFetchError(statement, rc);
+    {
+        py::gil_scoped_release release;
+        rc = SQLExecute_ptr(hStmt);
+    }
+    CheckFetchError(statement, rc);
+    CaptureFetchDiagnostics(hStmt, rc, messages);
+    py::list results;
+    while (rc != SQL_NO_DATA) {
+        py::list metadata, rows;
+        rc = SQLDescribeCol_wrap(statement, metadata, messages);
+        CheckFetchError(statement, rc);
+        SQLLEN rowCount = -1;
+        rc = SQLRowCount_ptr(hStmt, &rowCount);
+        CheckFetchError(statement, rc);
+        if (!metadata.empty()) {
+            rc = FetchAll_wrap(statement, rows, charEncoding, wcharEncoding, charCtype, messages);
+            CheckFetchError(statement, rc);
+            rowCount = -1;
+        }
+        results.append(py::make_tuple(metadata, rows, rowCount));
+        statement->resultMetadata.clear();
+        {
+            py::gil_scoped_release release;
+            rc = SQLMoreResults_ptr(hStmt);
+        }
+        CheckFetchError(statement, rc);
+        CaptureFetchDiagnostics(hStmt, rc, messages);
+    }
+    py::list output;
+    for (size_t i = 0; i < infos.size(); ++i) {
+        if (directions[i] == SQL_PARAM_INPUT) {
+            output.append(parameters[i]);
+        } else {
+            auto result = infos[i].vectorBinding->toPython();
+            parameters[i].attr("value") = result;
+            output.append(result);
+        }
+    }
+    rc = ResetParamBindings(*statement, hStmt);
+    CheckFetchError(statement, rc);
+    reset.active = false;
+    return py::make_tuple(output, results);
+}
+
 // Wrap SQLMoreResults
 SQLRETURN SQLMoreResults_wrap(SqlHandlePtr StatementHandle) {
     PERF_TIMER("SQLMoreResults_wrap");
-    StatementHandle->resultMetadata.clear();
+    StatementHandle->clearResult();
     LOG("SQLMoreResults_wrap: Check for more results");
     if (!SQLMoreResults_ptr) {
         LOG("SQLMoreResults_wrap: Function pointer not initialized. Loading "
@@ -6648,8 +8650,9 @@ SQLRETURN SQLMoreResults_wrap(SqlHandlePtr StatementHandle) {
     }
 
     // Release the GIL during the blocking ODBC call
-    py::gil_scoped_release release;
-    return SQLMoreResults_ptr(StatementHandle->get());
+    return CancellableCall(StatementHandle->get(), [&] {
+        return SQLMoreResults_ptr(StatementHandle->get());
+    });
 }
 
 // Wrap SQLFreeHandle
@@ -6718,11 +8721,108 @@ void DDBCSetDecimalSeparator(const std::string& separator) {
 #define ARCHITECTURE "win64"  // Default to win64 if not defined during compilation
 #endif
 
+#if defined(__GNUG__) && !defined(_WIN32)
+class __attribute__((visibility("hidden"))) ScopedQueryOperation {
+#else
+class ScopedQueryOperation {
+#endif
+    QueryAdmission& admission;
+    QueryOperationSlot& slot;
+    py::handle cursor;
+    py::handle recover;
+    std::shared_ptr<StatementOperation> operation;
+    int exceptions = std::uncaught_exceptions();
+    bool ended = false;
+
+  public:
+    ScopedQueryOperation(QueryAdmission& admission, QueryOperationSlot& slot,
+                         const SqlHandlePtr& handle, py::handle cursor,
+                         py::handle recover, bool cancellable = true)
+        : admission(admission), slot(slot), cursor(cursor), recover(recover) {
+        if (slot.idle && slot.idle.use_count() == 1 && slot.idle->matches(handle)) {
+            operation = slot.idle;
+            operation->restartUnreferenced(cancellable);
+        } else {
+            PERF_TIMER("NativeCursor::new_operation");
+            operation = std::make_shared<StatementOperation>(handle, cancellable);
+            slot.idle = operation;
+        }
+        if (!admission.reserve()) {
+            operation->finish();
+            RaiseStatementError("HY010", "Connection has an operation in progress");
+        }
+        slot.active = operation;
+    }
+
+    void finish(bool failed = false) {
+        ended = true;
+        bool requested;
+        try {
+            requested = operation.use_count() == 3 && slot.active == operation &&
+                                slot.idle == operation
+                            ? operation->finishUncaptured() : operation->finish();
+        } catch (...) {
+            try {
+                recover(cursor, py::cast(operation), true, true);
+            } catch (py::error_already_set& error) {
+                error.discard_as_unraisable("interrupted cancellation recovery");
+            }
+            throw;
+        }
+        if (requested) {
+            recover(cursor, py::cast(operation), failed, false);
+        } else {
+            slot.active.reset();
+            admission.busy = false;
+        }
+    }
+
+    ~ScopedQueryOperation() noexcept(false) {
+        if (ended)
+            return;
+        if (std::uncaught_exceptions() > exceptions) {
+            try {
+                finish(true);
+            } catch (py::error_already_set& error) {
+                error.discard_as_unraisable("cancellation recovery");
+            }
+        } else {
+            finish();
+        }
+    }
+};
+
 // Functions/data to be exposed to Python as a part of ddbc_bindings module
 #include "native_fetch.hpp"
 
 PYBIND11_MODULE(ddbc_bindings, m) {
     m.doc() = "msodbcsql driver api bindings for Python";
+
+    auto nativeErrorType = py::reinterpret_steal<py::object>(
+        PyErr_NewException("ddbc_bindings.NativeDatabaseError", PyExc_RuntimeError, nullptr));
+    if (!nativeErrorType) throw py::error_already_set();
+    m.add_object("NativeDatabaseError", std::move(nativeErrorType));
+    py::register_local_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const NativeDatabaseError& error) {
+            // Resolve per interpreter rather than retaining a static Python handle.
+            auto type = py::module_::import("ddbc_bindings").attr("NativeDatabaseError");
+            auto instance = type(error.what());
+            instance.attr("sqlstate") = error.diagnostic.sqlState.empty()
+                ? py::object(py::none()) : py::object(py::str(error.diagnostic.sqlState));
+            instance.attr("native_error") = py::cast(error.diagnostic.nativeError);
+            instance.attr("ddbc_error") = py::str(error.diagnostic.ddbcErrorMsg);
+            instance.attr("map_sqlstate") = py::bool_(error.mapSqlState);
+            PyErr_SetObject(type.ptr(), instance.ptr());
+        } catch (const RetiredStatementError& error) {
+            try {
+                RaiseStatementError("HY010", error.what());
+            } catch (py::error_already_set& pythonError) {
+                pythonError.restore();
+            }
+        }
+    });
 
     PyTypeCache::initialize();
     NativeFetch::bind(m);
@@ -6734,9 +8834,17 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     m.attr("ARCHITECTURE") = ARCHITECTURE;
 
     m.attr("SQL_NO_TOTAL") = static_cast<int>(SQL_NO_TOTAL);
+    m.def("_test_fetch_validation", &RunFetchValidationTest);
+    m.def("_vector_buffer_size", &VectorBufferSize);
+    m.def("DDBCCallProc", &CallProcedure_wrap);
 
     // Expose the C++ functions to Python
+    m.def("_detect_param_types", [](py::list params, py::object sizes) {
+        py::list copy = params.attr("copy")().cast<py::list>();
+        return DetectParamTypes(copy.ptr(), sizes.ptr());
+    }, py::arg("params"), py::arg("sizes") = py::none());
     m.def("ThrowStdException", &ThrowStdException);
+    m.def("_batch_text_metadata", &BatchTextMetadata);
     m.def("GetDriverPathCpp", &GetDriverPathCpp, "Get the path to the ODBC driver");
     m.def("_get_odbc_driver_path", &GetDriverPathForProviderCpp,
           "Get the ODBC driver path for an explicit provider without selecting it");
@@ -6750,6 +8858,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         .def_readwrite("paramCType", &ParamInfo::paramCType)
         .def_readwrite("paramSQLType", &ParamInfo::paramSQLType)
         .def_readwrite("columnSize", &ParamInfo::columnSize)
+        .def_readwrite("arrayBufferSize", &ParamInfo::arrayBufferSize)
         .def_readwrite("decimalDigits", &ParamInfo::decimalDigits)
         .def_readwrite("strLenOrInd", &ParamInfo::strLenOrInd)
         .def_property(
@@ -6775,15 +8884,42 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     // Define error info class
     py::class_<ErrorInfo>(m, "ErrorInfo")
         .def_readwrite("sqlState", &ErrorInfo::sqlState)
-        .def_readwrite("ddbcErrorMsg", &ErrorInfo::ddbcErrorMsg);
+        .def_readwrite("ddbcErrorMsg", &ErrorInfo::ddbcErrorMsg)
+        .def_readwrite("nativeError", &ErrorInfo::nativeError);
 
     py::class_<SqlHandle, SqlHandlePtr>(m, "SqlHandle")
         .def("free", &SqlHandle::free, "Free the handle")
+        .def("_free_checked", &SqlHandle::freeChecked,
+             "Internal: free an idle handle, raising on failure; caller must serialize use")
         .def("_close_cursor", &SqlHandle::close_cursor,
              "Internal: close the cursor without freeing the prepared statement")
         .def("_cancel", &SqlHandle::cancel,
              "Internal: cancel an in-progress statement (SQLCancel). "
              "Safe to call from another thread; idle cancellation may close the cursor.");
+
+    py::class_<StatementOperation, std::shared_ptr<StatementOperation>>(m, "_StatementOperation")
+        .def(py::init<SqlHandlePtr>())
+        .def("bind", &StatementOperation::bind)
+        .def("cancel", &StatementOperation::cancel)
+        .def("finish", &StatementOperation::finish)
+        .def_property_readonly("failed", &StatementOperation::failed)
+        .def_property_readonly("native", [](const std::shared_ptr<StatementOperation>& self) {
+            return self;
+        });
+
+    py::class_<QueryAdmission>(m, "_QueryAdmission")
+        .def(py::init<>())
+        .def("reserve", [](QueryAdmission& self) { return self.reserve(); })
+        .def("reserve_for", [](QueryAdmission& self, py::handle owner) {
+            return self.reserve(owner.ptr());
+        })
+        .def("release_for", [](QueryAdmission& self, py::handle owner) {
+            self.releaseFor(owner.ptr());
+        })
+        .def_readwrite("busy", &QueryAdmission::busy);
+    py::class_<QueryOperationSlot>(m, "_QueryOperationSlot")
+        .def(py::init<>())
+        .def_readwrite("active", &QueryOperationSlot::active);
 
     py::class_<ArrowReaderState, std::shared_ptr<ArrowReaderState>>(m, "_ArrowReaderState")
         .def(py::init<SqlHandlePtr>())
@@ -6791,10 +8927,29 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         .def("request_close", &ArrowReaderState::requestClose);
 
 #ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    m.def("_test_checked_fetch_buffer_bytes", &CheckedFetchBufferBytes);
+    m.def("_test_retained_binding_storage", [](const SqlHandlePtr& handle) {
+        auto storage = handle->bindingStorageForTest();
+        return py::cpp_function([storage] { return !storage.expired(); });
+    });
     py::dict arrowTestPointers;
     arrowTestPointers["SQLFetch_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFetch_ptr);
     arrowTestPointers["SQLCancel_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLCancel_ptr);
     arrowTestPointers["SQLGetDiagRec_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLGetDiagRec_ptr);
+    arrowTestPointers["SQLGetDiagField_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLGetDiagField_ptr);
+    arrowTestPointers["SQLPrepare_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLPrepare_ptr);
+    arrowTestPointers["SQLDescribeParam_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDescribeParam_ptr);
+    arrowTestPointers["SQLExecute_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLExecute_ptr);
+    arrowTestPointers["SQLParamData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLParamData_ptr);
+    arrowTestPointers["SQLPutData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLPutData_ptr);
+    arrowTestPointers["SQLGetData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLGetData_ptr);
+    arrowTestPointers["SQLFetchScroll_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFetchScroll_ptr);
+    arrowTestPointers["SQLBindCol_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLBindCol_ptr);
+    arrowTestPointers["SQLDescribeCol_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDescribeCol_ptr);
+    arrowTestPointers["SQLSetStmtAttr_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLSetStmtAttr_ptr);
+    arrowTestPointers["SQLSetConnectAttr_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLSetConnectAttr_ptr);
+    arrowTestPointers["SQLFreeStmt_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeStmt_ptr);
+    arrowTestPointers["SQLFreeHandle_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeHandle_ptr);
     m.attr("_arrow_test_pointer_addresses") = std::move(arrowTestPointers);
 #endif
 
@@ -6805,6 +8960,8 @@ PYBIND11_MODULE(ddbc_bindings, m) {
              py::arg("pool_key") = std::u16string(), py::arg("token_factory") = py::none())
         .def("close", &ConnectionHandle::close,
              py::arg("rollback_before_disconnect") = false, "Close the connection")
+        .def("discard", &ConnectionHandle::discard,
+             "Internal: retire an idle connection without returning it to the pool")
         .def("commit", &ConnectionHandle::commit, "Commit the current transaction")
         .def("rollback", &ConnectionHandle::rollback, "Rollback the current transaction")
         .def("set_autocommit", &ConnectionHandle::setAutocommit)
@@ -6829,8 +8986,8 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     }, "Disable global connection pooling and close all pools");
     m.def("DDBCSQLExecDirect", &SQLExecDirect_wrap, "Execute a SQL query directly");
     m.def("DDBCSQLExecute", &SQLExecute_wrap,
-          "DetectParamTypes + BindParameters + SQLExecute all in C++",
-          py::arg("statementHandle"), py::arg("query"), py::arg("params"),
+          "DetectParamTypes + BindParameters + SQLExecute all in C++", py::arg("statementHandle"),
+          py::arg("query"), py::arg("params"),
           py::arg("inputSizes"), py::arg("isStmtPrepared"), py::arg("usePrepare"),
           py::arg("encodingSettings"));
     m.def("SQLExecuteMany", &SQLExecuteMany_wrap, "Execute statement with multiple parameter sets",
@@ -6867,6 +9024,10 @@ PYBIND11_MODULE(ddbc_bindings, m) {
           "Fetch an arrow batch of given length from the result set", py::arg("StatementHandle"),
           py::arg("capsules"), py::arg("arrowBatchSize"), py::arg("charCtype"),
           py::arg("messages") = py::none(), py::arg("readerState") = nullptr);
+    m.def("_test_lob_buffer_growth", &TestLobBufferGrowth, py::arg("chunk_count"),
+          py::arg("chunk_size"));
+    m.def("_test_bound_decimal_rows", &TestBoundDecimalRows, py::arg("data_type"),
+          py::arg("indicator"));
     m.def("DDBCSQLFreeHandle", &SQLFreeHandle_wrap, "Free a handle");
     m.def("DDBCSQLResetStmt", &SQLResetStmt_wrap,
           "Close cursor without freeing HSTMT or its parameter bindings");

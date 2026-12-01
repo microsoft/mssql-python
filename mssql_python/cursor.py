@@ -16,10 +16,12 @@ from __future__ import annotations
 import decimal
 import logging
 import uuid
+import codecs
 import datetime
 import warnings
 import threading
 import weakref
+from collections import deque
 from collections.abc import Callable
 from types import FrameType, GeneratorType
 from importlib import import_module
@@ -36,10 +38,21 @@ from mssql_python.exceptions import (
     ProgrammingError,
     OperationalError,
     DatabaseError,
+    DataError,
 )
 from mssql_python.row import Row, OutputConverter, _ColumnNames
+from mssql_python.json import Json, _decode_json
+from mssql_python.vector import Vector, _vector_from_hint
+from mssql_python.table_valued_parameter import TableValuedParameter
 from mssql_python.perf_timer import perf_phase
 from mssql_python import get_settings
+from mssql_python.odbc_provider import ProviderManager, PROVIDER_MSSQL_ODBC
+from mssql_python._query_operation import (
+    QueryOperation,
+    QuerySlot,
+    cursor_operation,
+    uncancellable_cursor_operation,
+)
 from mssql_python.parameter_helper import (
     detect_and_convert_parameters,
     parse_pyformat_params,
@@ -48,7 +61,7 @@ from mssql_python.parameter_helper import (
 
 if TYPE_CHECKING:
     import pyarrow
-    from mssql_python._ddbc_types import ColumnMetadata, EncodingSettings
+    from mssql_python._ddbc_types import ColumnMetadata, EncodingSettings, ProcedureResult
     from mssql_python._pycore_types import (
         BulkCopyResult,
         CoreContext,
@@ -71,10 +84,41 @@ else:
 MAX_INLINE_CHAR: int = (
     4000  # NVARCHAR/VARCHAR inline limit; this triggers NVARCHAR(MAX)/VARCHAR(MAX) + DAE
 )
+MAX_INLINE_BINARY: int = 8000
 SMALLMONEY_MIN: decimal.Decimal = decimal.Decimal("-214748.3648")
 SMALLMONEY_MAX: decimal.Decimal = decimal.Decimal("214748.3647")
 MONEY_MIN: decimal.Decimal = decimal.Decimal("-922337203685477.5808")
 MONEY_MAX: decimal.Decimal = decimal.Decimal("922337203685477.5807")
+# Bound each native fetch allocation; Arrow initially reserves 42 bytes per variable-width row.
+MAX_NATIVE_ROW_COUNT: int = 1_000_000
+MAX_NATIVE_PARAMETER_SIZE: int = 256 * 1024 * 1024
+
+
+def _encoded_length_exceeds(value: str, encoding: str, limit: int) -> bool:
+    encoder = codecs.getincrementalencoder(encoding)(errors="strict")
+    total = 0
+    chunk_size = 4096
+    value_length = str.__len__(value)
+    for offset in range(0, value_length, chunk_size):
+        end = min(offset + chunk_size, value_length)
+        chunk = str.__getitem__(value, slice(offset, end))
+        total += len(encoder.encode(chunk, final=end == value_length))
+        if total > limit:
+            return True
+    if value_length == 0:
+        total += len(encoder.encode("", final=True))
+    return total > limit
+
+
+def _utf16_length_exceeds(value: str, limit: int) -> bool:
+    bounded_value = str.__getitem__(value, slice(0, limit + 1))
+    return len(str.encode(bounded_value, "utf-16-le")) // 2 > limit
+
+
+def _binary_length(value: bytes | bytearray) -> int:
+    return bytes.__len__(value) if isinstance(value, bytes) else bytearray.__len__(value)
+
+
 # SQL BIGINT is a signed 64-bit integer. Ints outside this range have no BIGINT
 # encoding and must be rejected at detect time on both paths (see _map_sql_type).
 BIGINT_MIN: int = -(2**63)
@@ -118,6 +162,71 @@ def _normalize_time_param(value: object, c_type: int) -> str | None:
     ):
         return value.isoformat(timespec="microseconds")
     return None
+
+
+def _quote_procedure_name(procname: str) -> str:
+    """Bracket-quote a 1-3 part procedure name, accepting already bracketed parts.
+
+    Unquoted parts split on ".". A part starting with "[" runs to its closing "]"
+    ("]]" escapes "]"), so it may contain ".". Malformed brackets raise ValueError.
+    """
+    shape = "procname must be a procedure, schema.procedure or database.schema.procedure"
+    parts: list[str] = []
+    index = 0
+    while True:
+        if procname.startswith("[", index):
+            chunks = []
+            start = index + 1
+            while True:
+                close = procname.find("]", start)
+                if close < 0:
+                    raise ValueError("procname has an unterminated [bracketed] part")
+                if procname.startswith("]", close + 1):
+                    chunks.append(procname[start : close + 1])
+                    start = close + 2
+                    continue
+                chunks.append(procname[start:close])
+                index = close + 1
+                break
+            part = "".join(chunks)
+            if index < len(procname) and procname[index] != ".":
+                raise ValueError("procname has characters after a closing ]")
+        else:
+            end = procname.find(".", index)
+            end = len(procname) if end < 0 else end
+            part = procname[index:end]
+            index = end
+        if not part:
+            raise ValueError(shape)
+        parts.append(part)
+        if index == len(procname):
+            break
+        index += 1  # skip "."
+        if index == len(procname):
+            raise ValueError(shape)
+    if len(parts) > 3:
+        raise ValueError(shape)
+    return ".".join("[" + part.replace("]", "]]") + "]" for part in parts)
+
+
+def _format_numeric_batch_parameter(value: Any, row_index: int, column_index: int) -> str:
+    if isinstance(value, decimal.Decimal):
+        return format(value, "f")
+
+    formatted = ""
+    conversion_failed = False
+    try:
+        formatted = format(decimal.Decimal(str(value)), "f")
+    except Exception:  # pylint: disable=broad-exception-caught
+        # User-defined str() can raise value-bearing exceptions of any type.
+        conversion_failed = True
+    if conversion_failed:
+        # Raise outside the handler so neither context nor message exposes values.
+        raise ValueError(
+            f"Failed to convert parameter to Decimal at row "
+            f"{row_index}, column {column_index} (value type: {type(value).__name__})"
+        ) from None
+    return formatted
 
 
 class _ArrowBatchIterator:
@@ -360,7 +469,8 @@ class _ArrowReader:
         Most of the actual cleanup work lives in the generator's ``finally``
         clause (see ``Cursor.arrow_reader``); this method just unblocks any
         in-flight fetch and closes the generator, which triggers that
-        ``finally`` block.
+        ``finally`` block. If a sibling cursor owns the connection, raises
+        ``ProgrammingError`` and retains pending cleanup for a later retry.
         """
         # Fast path: cleanup already completed on a previous call.  We use
         # the *generator* reference — not ``_closed`` — as the completion
@@ -393,6 +503,10 @@ class _ArrowReader:
                     self._cursor = None
                     self._inner = None
                     return
+            except ProgrammingError:
+                # Admission can fail after generator finalization. The iterator
+                # still owns the cleanup callback, so retain it for a retry.
+                raise
             except Exception as e:  # pylint: disable=broad-exception-caught
                 logger.debug("arrow_reader.close: generator.close raised: %s", e)
                 if getattr(gen, "gi_frame", None) is not None:
@@ -476,10 +590,17 @@ class Cursor:
         # an HSTMT exists.
         self.closed: bool = False
         self.hstmt: ddbc_bindings.SqlHandle | None = None
+        self._query_slot = QuerySlot()
 
         self._connection: "Connection" = connection  # Store as private attribute
         self._timeout: int = timeout
-        self._inputsizes: Optional[List[Tuple[int, int, int, int]]] = None
+        self._executing = False
+        self._inputsizes: list[tuple[int, int, int, int] | None] | None = None
+        self._json_output: Literal["text", "objects"] = "text"
+        self._execution_json_output: Literal["text", "objects"] = "text"
+        self._json_decode_indices: tuple[int, ...] = ()
+        self._procedure_results: deque[ProcedureResult] | None = None
+        self._procedure_rows: deque[list[Any]] | None = None
         # Check the retry policy type before the statement handle is allocated, so a wrong value
         # fails fast with nothing to release. Explicit only: a policy passed to connect() stays
         # on the connection and is never picked up here.
@@ -493,9 +614,7 @@ class Cursor:
         self._initialize_cursor()
         self.description: _Description | None = None
         self.rowcount: int = -1
-        self.arraysize: int = (
-            1  # Default number of rows to fetch at a time is 1, user can change it
-        )
+        self.arraysize = 1
         self.buffer_length: int = 1024  # Default buffer length for string data
         self._result_set_empty: bool = False  # Add this initialization
         self.last_executed_stmt: str = ""  # Stores the last statement executed by this cursor
@@ -537,6 +656,27 @@ class Cursor:
             False  # Track if we need to skip incrementing the row index
         )
         self.messages: List[Tuple[str, str]] = []  # Store diagnostic messages
+
+    @property
+    def json_output(self) -> Literal["text", "objects"]:
+        """JSON result representation; changes take effect on the next execution.
+
+        Registered converters (including str and SQL_WVARCHAR fallbacks) take
+        precedence. Object decoding uses json.loads and is not lossless for
+        arbitrary JSON numbers; use text mode when preserving numeric text.
+        """
+        return self._json_output
+
+    @json_output.setter
+    def json_output(self, value: Literal["text", "objects"]) -> None:
+        if not isinstance(value, str) or value not in ("text", "objects"):
+            raise ValueError("json_output must be 'text' or 'objects'")
+        self._json_output = value
+
+    @staticmethod
+    def _require_json_provider() -> None:
+        if ProviderManager.effective() != "msodbcsql18":
+            raise NotSupportedError("Native JSON requires a JSON-capable msodbcsql18 provider", "")
 
     def _is_unicode_string(self, param: str) -> bool:
         """
@@ -792,13 +932,21 @@ class Cursor:
             - i: The index of the parameter in the list.
             - decimal_as_numeric: When True, bind a Decimal as SQL_NUMERIC regardless of
               value, skipping the MONEY/SMALLMONEY-range VARCHAR shortcut. The execute()
-              path sets this so a money-range Decimal compared against a numeric column
-              does not overflow (GH-740). executemany() leaves it False because it
-              string-binds Decimals for the whole batch (GH-503).
+              and executemany() paths set this so a money-range Decimal compared
+              against a numeric column does not overflow (GH-740, GH-745).
         Returns:
             - A tuple containing the SQL type, C type, column size, and decimal digits.
         """
         logger.debug("_map_sql_type: Mapping param index=%d, type=%s", i, type(param).__name__)
+        if isinstance(param, Vector):
+            info = ddbc_bindings._detect_param_types([param])[0]
+            return (
+                info.paramSQLType,
+                info.paramCType,
+                info.columnSize,
+                info.decimalDigits,
+                False,
+            )
         if param is None:
             logger.debug("_map_sql_type: NULL parameter - index=%d", i)
             # GH-610: Send SQL_UNKNOWN_TYPE to C++ where the describe-cache
@@ -930,11 +1078,9 @@ class Cursor:
                     f"The maximum precision supported by SQL Server is 38, but got {precision}."
                 )
 
-            # Detect MONEY / SMALLMONEY range. Skipped on the execute() path
-            # (decimal_as_numeric=True), where a money-range Decimal must bind as
-            # SQL_NUMERIC so a comparison against a smaller numeric column returns no
-            # match instead of overflowing (GH-740). executemany keeps the VARCHAR
-            # shortcut because it string-binds Decimals for the batch (GH-503).
+            # Retain the legacy helper default; execution paths request NUMERIC
+            # so SQL compares numeric values rather than converting VARCHAR to
+            # the destination's potentially narrower precision (GH-740, GH-745).
             if not decimal_as_numeric and SMALLMONEY_MIN <= param <= SMALLMONEY_MAX:
                 logger.debug("_map_sql_type: DECIMAL -> SMALLMONEY - index=%d", i)
                 # smallmoney
@@ -1049,7 +1195,7 @@ class Cursor:
 
         if isinstance(param, (bytes, bytearray)):
             length = len(param)
-            if length > 8000:  # Use VARBINARY(MAX) for large blobs
+            if length > MAX_INLINE_BINARY:  # Use VARBINARY(MAX) for large blobs
                 return (
                     ddbc_sql_const.SQL_VARBINARY.value,
                     ddbc_sql_const.SQL_C_BINARY.value,
@@ -1114,6 +1260,9 @@ class Cursor:
         """
         self._allocate_statement_handle()
         self._set_timeout()
+        operation = self._query_slot.active
+        if operation is not None and operation.native is not None:
+            operation.native.bind(self.hstmt)
 
     def _allocate_statement_handle(self) -> None:
         """
@@ -1146,12 +1295,17 @@ class Cursor:
             except Exception as e:  # pylint: disable=broad-exception-caught
                 logger.warning("Failed to set query timeout: %s", str(e))
 
-    def _reset_cursor(self) -> None:
+    def _reset_cursor(self, *, checked: bool = False) -> None:
         """
         Reset the DDBC statement handle.
         """
+        self._procedure_results = None
+        self._procedure_rows = None
         if self.hstmt:
-            self.hstmt.free()
+            if checked:
+                self.hstmt._free_checked()
+            else:
+                self.hstmt.free()
             self.hstmt = None
             logger.debug("SQLFreeHandle succeeded")
 
@@ -1170,6 +1324,8 @@ class Cursor:
         parameter definitions are unchanged (so the driver keeps its prepared
         handle and sends sp_execute) and resets them otherwise.
         """
+        self._procedure_results = None
+        self._procedure_rows = None
         if self.hstmt:
             ret = ddbc_bindings.DDBCSQLResetStmt(self.hstmt)
             try:
@@ -1182,6 +1338,34 @@ class Cursor:
         self._clear_rownumber()
 
     def close(self) -> None:
+        """Close an idle cursor. An in-flight operation must finish first."""
+        if getattr(self, "closed", True):
+            return
+        with self.connection._query_state:
+            self._close()
+
+    def cancel(self) -> None:
+        """Request cancellation of this cursor's active synchronous operation.
+
+        Safe from another thread. Idle calls preserve unread results. Wait for
+        the worker to finish before reusing or closing the cursor/connection.
+        Cancellation does not roll back a transaction or guarantee that work
+        already completed on the server is undone.
+        """
+        with self.connection._query_state.lock:
+            if self.closed:
+                raise ProgrammingError("Operation cannot be performed: The cursor is closed.", "")
+            if self.connection.closed:
+                raise ProgrammingError("Connection is closed", "")
+            operation = self._query_slot.active
+        # Never hold the admission lock while SQLCancel or the worker waits.
+        if operation is not None:
+            operation.cancel()
+
+    def _query_operation(self, *, cancellable: bool = True) -> QueryOperation:
+        return QueryOperation(self, cancellable)
+
+    def _close(self) -> None:
         """
         Close the connection now (rather than whenever .__del__() is called).
         Idempotent: subsequent calls have no effect and will be no-ops.
@@ -1199,9 +1383,13 @@ class Cursor:
         if getattr(self, "closed", True):
             # Do nothing - not calling _check_closed() here since we want this to be idempotent
             return
+        if getattr(self, "_executing", False):
+            raise ProgrammingError("Cannot close a cursor while it is executing", "")
 
         # Clear messages per DBAPI
         self.messages = []
+        self._procedure_results = None
+        self._procedure_rows = None
 
         # Remove this cursor from the connection's tracking
         if hasattr(self, "connection") and self.connection and hasattr(self.connection, "_cursors"):
@@ -1224,6 +1412,8 @@ class Cursor:
         Raises:
             ProgrammingError: If the cursor is closed.
         """
+        if getattr(self, "_executing", False):
+            raise ProgrammingError("Cannot reuse a cursor while it is executing", "")
         if self.closed:
             raise ProgrammingError(
                 driver_error="Operation cannot be performed: The cursor is closed.",
@@ -1256,6 +1446,10 @@ class Cursor:
         """
         Import and return pyarrow or raise ImportError accordingly.
         """
+        if self._column_sql_types and ddbc_sql_const.SQL_SS_JSON.value in self._column_sql_types:
+            raise NotSupportedError(
+                "Native JSON Arrow results are not supported; use row fetch APIs", ""
+            )
         try:
             import pyarrow
 
@@ -1264,6 +1458,26 @@ class Cursor:
             raise ImportError(
                 "pyarrow is required for Arrow fetch methods. Please install pyarrow."
             ) from e
+
+    @staticmethod
+    def _validate_native_row_count(value: int, name: str, allow_zero: bool) -> int:
+        minimum = 0 if allow_zero else 1
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an integer")
+        if value < minimum or value > MAX_NATIVE_ROW_COUNT:
+            raise ValueError(
+                f"{name} must be between {minimum} and {MAX_NATIVE_ROW_COUNT}, got {value}"
+            )
+        return value
+
+    @property
+    def arraysize(self) -> int:
+        """Default fetchmany row count: an integer from 1 to 1,000,000, not bool."""
+        return self._arraysize
+
+    @arraysize.setter
+    def arraysize(self, value: int) -> None:
+        self._arraysize = self._validate_native_row_count(value, "arraysize", allow_zero=False)
 
     def setinputsizes(self, sizes: Sequence[int | tuple[int, ...]] | None) -> None:
         """
@@ -1279,6 +1493,11 @@ class Cursor:
         cursor.executemany(sql, params)
 
         Note:
+            SQL_SS_VECTOR hints use size as dimensions and decimal_digits as
+            base type (0=FLOAT32, 1=FLOAT16). They accept Vector, list, or None.
+            Lists use the same validation as Vector; a hint never changes an
+            existing Vector's base type. Successful execution consumes hints.
+
             SQL_SS_UDT parameters require a statement whose parameter metadata
             SQL Server can describe. The driver discovers the UDT identity before
             binding; this may require a metadata round trip. Temporary tables and
@@ -1303,6 +1522,13 @@ class Cursor:
         Args:
             sizes: A sequence of tuples, one for each parameter. Each tuple contains
                 (sql_type, size, decimal_digits) where size and decimal_digits are optional.
+                Non-numeric sizes must be integers from 0 to 268,435,456 in the SQL
+                type's size units; booleans and negative sizes/scales are rejected.
+                Numeric precision/scale hints retain normalization to SQL Server's
+                supported precision (up to 38), rather than being byte lengths.
+                Array-bound executemany buffers across all columns must fit within
+                256 MiB, including NULL slots and length indicators. Reduce batch
+                sizes or excessive size hints if this native allocation limit is hit.
         """
 
         # Get valid SQL types from centralized constants
@@ -1325,7 +1551,11 @@ class Cursor:
                         sql_type, column_size, decimal_digits = size_info
 
                     # Validate SQL type
-                    if not isinstance(sql_type, int) or sql_type not in valid_sql_types:
+                    if (
+                        isinstance(sql_type, bool)
+                        or not isinstance(sql_type, int)
+                        or sql_type not in valid_sql_types
+                    ):
                         raise ValueError(
                             f"Invalid SQL type: {sql_type}. Must be a valid SQL type constant."
                         )
@@ -1333,12 +1563,29 @@ class Cursor:
                     sql_type = ODBC3_TEMPORAL_SQL_TYPES.get(sql_type, sql_type)
 
                     # Validate size and precision
-                    if not isinstance(column_size, int) or column_size < 0:
+                    if (
+                        isinstance(column_size, bool)
+                        or not isinstance(column_size, int)
+                        or column_size < 0
+                        or (
+                            sql_type
+                            not in (
+                                ddbc_sql_const.SQL_DECIMAL.value,
+                                ddbc_sql_const.SQL_NUMERIC.value,
+                            )
+                            and column_size > MAX_NATIVE_PARAMETER_SIZE
+                        )
+                    ):
                         raise ValueError(
-                            f"Invalid column size: {column_size}. Must be a non-negative integer."
+                            f"Invalid column size: {column_size}. Must be a non-negative integer "
+                            f"no greater than {MAX_NATIVE_PARAMETER_SIZE}."
                         )
 
-                    if not isinstance(decimal_digits, int) or decimal_digits < 0:
+                    if (
+                        isinstance(decimal_digits, bool)
+                        or not isinstance(decimal_digits, int)
+                        or decimal_digits < 0
+                    ):
                         raise ValueError(
                             f"Invalid decimal digits: {decimal_digits}. "
                             f"Must be a non-negative integer."
@@ -1357,7 +1604,11 @@ class Cursor:
                     sql_type = size_info
 
                     # Validate SQL type
-                    if not isinstance(sql_type, int) or sql_type not in valid_sql_types:
+                    if (
+                        isinstance(sql_type, bool)
+                        or not isinstance(sql_type, int)
+                        or sql_type not in valid_sql_types
+                    ):
                         raise ValueError(
                             f"Invalid SQL type: {sql_type}. Must be a valid SQL type constant."
                         )
@@ -1410,7 +1661,9 @@ class Cursor:
                 ddbc_sql_const.SQL_TIMESTAMP.value: ddbc_sql_const.SQL_C_TYPE_TIMESTAMP.value,
                 ddbc_sql_const.SQL_GUID.value: ddbc_sql_const.SQL_C_GUID.value,
                 ddbc_sql_const.SQL_SS_XML.value: ddbc_sql_const.SQL_C_WCHAR.value,
+                ddbc_sql_const.SQL_SS_JSON.value: ddbc_sql_const.SQL_C_WCHAR.value,
                 ddbc_sql_const.SQL_SS_VARIANT.value: ddbc_sql_const.SQL_C_BINARY.value,
+                ddbc_sql_const.SQL_SS_VECTOR.value: ddbc_sql_const.SQL_C_SS_VECTOR.value,
             }
         return cls._SQL_TO_C_TYPE
 
@@ -1516,16 +1769,17 @@ class Cursor:
         This eliminates the need to look up converters for every row.
         """
         generation = self._connection._converters_generation
-        if (
-            not self.description
-            or not hasattr(self.connection, "_output_converters")
-            or not self.connection._output_converters
+        json_objects = getattr(self, "_execution_json_output", "text") == "objects"
+        self._json_decode_indices = ()
+        if not self.description or (
+            not json_objects and not getattr(self.connection, "_output_converters", None)
         ):
             self._cached_converters_generation = generation
             return ()
 
         sql_type_codes = self._column_sql_types
         converter_map: list[OutputConverter | None] = []
+        json_indices = []
 
         for i, desc in enumerate(self.description):
             if desc is None:
@@ -1547,10 +1801,29 @@ class Cursor:
                 if converter:
                     converter = _string_only_output_converter(converter)
 
+            if (
+                converter is None
+                and json_objects
+                and sql_type_codes is not None
+                and sql_type_codes[i] == ddbc_sql_const.SQL_SS_JSON.value
+            ):
+                json_indices.append(i)
             converter_map.append(converter)
 
+        self._json_decode_indices = tuple(json_indices)
         self._cached_converters_generation = generation
         return converter_map if any(converter is not None for converter in converter_map) else ()
+
+    def _decode_json_row(self, values: list[Any]) -> None:
+        for index in self._json_decode_indices:
+            if values[index] is not None:
+                try:
+                    values[index] = _decode_json(values[index])
+                except DataError as error:
+                    name = self.description[index][0] if self.description else None
+                    raise DataError(
+                        f"{error.driver_error} in column {index + 1} ({name!r})", ""
+                    ) from error
 
     def _compute_uuid_str_indices(self) -> tuple[int, ...] | None:
         """
@@ -1664,6 +1937,7 @@ class Cursor:
             ddbc_sql_const.SQL_FLOAT.value: float,
             ddbc_sql_const.SQL_DOUBLE.value: float,
             ddbc_sql_const.SQL_REAL.value: float,
+            ddbc_sql_const.SQL_SS_VECTOR.value: Vector,
             # Exact numeric types
             ddbc_sql_const.SQL_DECIMAL.value: decimal.Decimal,
             ddbc_sql_const.SQL_NUMERIC.value: decimal.Decimal,
@@ -1688,6 +1962,7 @@ class Cursor:
             ddbc_sql_const.SQL_GUID.value: uuid.UUID,
             # XML — driver reports SQL_SS_XML (-152), fetched as str
             ddbc_sql_const.SQL_SS_XML.value: str,
+            ddbc_sql_const.SQL_SS_JSON.value: str,
         }
         return sql_to_python_type.get(sql_type, str)
 
@@ -1784,6 +2059,7 @@ class Cursor:
         This should be called when the result set is cleared or when the cursor is reset.
         """
         ddbc_bindings._invalidate_native_fetch(self)
+        self._json_decode_indices = ()
         self._rownumber = -1
         self._has_result_set = False
         self._skip_increment_for_next_fetch = False
@@ -1919,7 +2195,25 @@ class Cursor:
             logger.debug(message, *details)
         return False
 
-    def execute(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    @cursor_operation
+    def execute(
+        self,
+        operation: str,
+        *parameters: Any,
+        use_prepare: bool = True,
+        reset_cursor: bool = True,
+        retry_policy: Optional[retry.RetryPolicy] = None,
+    ) -> Cursor:
+        """Prepare and execute a synchronous database operation."""
+        return self._execute(
+            operation,
+            *parameters,
+            use_prepare=use_prepare,
+            reset_cursor=reset_cursor,
+            retry_policy=retry_policy,
+        )
+
+    def _execute(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self,
         operation: str,
         *parameters: Any,
@@ -2020,11 +2314,14 @@ class Cursor:
             # the cursor associated with hstmt without destroying the
             # prepared statement, which is the standard ODBC pattern for
             # re-executing a prepared query.
+            self._procedure_results = None
+            self._procedure_rows = None
             if self.hstmt:
                 logger.debug("execute: Closing cursor for re-execution (reset_cursor=False)")
                 self.hstmt._close_cursor()
                 self._clear_rownumber()
 
+        self._execution_json_output = self._json_output
         # Clear any previous messages
         self.messages = []
 
@@ -2052,8 +2349,8 @@ class Cursor:
         #
         # Important: If you pass a tuple/list/dict as the ONLY argument,
         # it will be unwrapped for parameter binding. This means you cannot
-        # pass a tuple as a single parameter value (but SQL Server doesn't
-        # support tuple types as parameter values anyway).
+        # pass a tuple as a single scalar parameter value. A TVP is explicitly
+        # wrapped in TableValuedParameter and remains one parameter.
         with perf_phase("py::execute::param_prep"):
             if parameters:
                 # Check if single parameter is a nested container that should be unwrapped
@@ -2086,11 +2383,34 @@ class Cursor:
             else:
                 bound_parameters = []
 
+        # Classic-provider JSON validation belongs to the native binder. Only the
+        # alternate provider needs this pre-dispatch scan to reject JSON routing.
+        if (
+            (bound_parameters or self._inputsizes)
+            and ProviderManager.effective() != "msodbcsql18"
+            and (
+                any(isinstance(value, Json) for value in bound_parameters)
+                or (
+                    self._inputsizes
+                    and any(
+                        size and size[0] == ddbc_sql_const.SQL_SS_JSON.value
+                        for size in self._inputsizes
+                    )
+                )
+            )
+        ):
+            self._require_json_provider()
+
         # Getting encoding setting
         encoding_settings = self._get_encoding_settings()
 
         # Validate that inputsizes matches parameter count if both are present
         if bound_parameters and self._inputsizes:
+            if any(isinstance(parameter, TableValuedParameter) for parameter in bound_parameters):
+                raise NotSupportedError(
+                    "setinputsizes does not support table-valued parameters",
+                    "Remove setinputsizes for statements that pass TVP rows",
+                )
             if len(self._inputsizes) != len(bound_parameters):
 
                 warnings.warn(
@@ -2124,9 +2444,24 @@ class Cursor:
                 # execute an unprepared statement; prepare again on the fresh handle.
                 bound_parameters = list(pristine)
                 effective_use_prepare = True
+            sqlstate: Optional[str] = None
+            # An error the native layer raises, rather than returns, is never retried and
+            # keeps its own type.
+            returned = False
+            self._executing = True
             try:
                 with perf_phase("py::execute::cpp_call"):
                     if bound_parameters:
+                        if any(
+                            isinstance(parameter, TableValuedParameter)
+                            for parameter in bound_parameters
+                        ):
+                            if ProviderManager.effective() == PROVIDER_MSSQL_ODBC:
+                                raise NotSupportedError(
+                                    "Table-valued parameters are not supported by "
+                                    "the mssql-odbc provider",
+                                    "Use the default msodbcsql18 provider for TVP statements",
+                                )
                         ret = ddbc_bindings.DDBCSQLExecute(
                             self.hstmt,
                             operation,
@@ -2138,30 +2473,38 @@ class Cursor:
                         )
                     else:
                         ret = ddbc_bindings.DDBCSQLExecDirect(self.hstmt, operation)
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                # An error the native layer raises, rather than returns, is never retried and
-                # keeps its own type. After a retry the attempt that gave up is still logged.
-                if attempt > 1:
-                    logger.warning(
-                        "Statement failed on attempt %d of %d with SQLSTATE none; "
-                        "not retrying because the native call raised %s",
-                        attempt,
-                        max_attempts,
-                        type(e).__name__,
-                    )
-                raise
-            sqlstate = self._statement_sqlstate(ret) if max_attempts > 1 else None
-            # Check return code
-            try:
-
+                returned = True
+                sqlstate = self._statement_sqlstate(ret) if max_attempts > 1 else None
                 # Check for errors but don't raise exceptions for info/warning messages
                 check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
-            except Exception as e:  # pylint: disable=broad-exception-caught
+            except BaseException as e:  # Reset even when a TVP iterator raises KeyboardInterrupt.
                 logger.warning("Execute failed, resetting cursor: %s", e)
-                self._reset_cursor()
-                if not self._wait_to_retry_statement(policy, attempt, max_attempts, sqlstate):
+                recovered = True
+                try:
+                    self._reset_cursor()
+                except Exception as cleanup_error:
+                    # A callback may have closed the connection. Preserve its
+                    # original error instead of replacing it with an allocation error.
+                    logger.warning("Cursor recovery failed: %s", cleanup_error)
+                    recovered = False
+                if not returned or not isinstance(e, Exception):
+                    # After a retry the attempt that gave up is still logged.
+                    if attempt > 1:
+                        logger.warning(
+                            "Statement failed on attempt %d of %d with SQLSTATE none; "
+                            "not retrying because the native call raised %s",
+                            attempt,
+                            max_attempts,
+                            type(e).__name__,
+                        )
+                    raise
+                if not recovered or not self._wait_to_retry_statement(
+                    policy, attempt, max_attempts, sqlstate
+                ):
                     raise
                 continue
+            finally:
+                self._executing = False
             break
 
         # Capture any diagnostic messages (SQL_SUCCESS_WITH_INFO, etc.)
@@ -2305,6 +2648,7 @@ class Cursor:
         # Return the cursor itself for method chaining
         return self
 
+    @uncancellable_cursor_operation
     def getTypeInfo(self, sqlType: int | None = None) -> Cursor:
         """
         Executes SQLGetTypeInfo and creates a result set with information about
@@ -2328,6 +2672,7 @@ class Cursor:
             self._reset_cursor()
             raise e
 
+    @uncancellable_cursor_operation
     def procedures(
         self, procedure: str | None = None, catalog: str | None = None, schema: str | None = None
     ) -> Cursor:
@@ -2362,6 +2707,7 @@ class Cursor:
         # Use the helper method to prepare the result set
         return self._prepare_metadata_result_set(fallback_description=fallback_description)
 
+    @uncancellable_cursor_operation
     def primaryKeys(
         self, table: str, catalog: str | None = None, schema: str | None = None
     ) -> Cursor:
@@ -2397,6 +2743,7 @@ class Cursor:
         # Use the helper method to prepare the result set
         return self._prepare_metadata_result_set(fallback_description=fallback_description)
 
+    @uncancellable_cursor_operation
     def foreignKeys(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         table: str | None = None,
@@ -2454,6 +2801,7 @@ class Cursor:
         # Use the helper method to prepare the result set
         return self._prepare_metadata_result_set(fallback_description=fallback_description)
 
+    @uncancellable_cursor_operation
     def rowIdColumns(
         self,
         table: str,
@@ -2499,6 +2847,7 @@ class Cursor:
         # Use the helper method to prepare the result set
         return self._prepare_metadata_result_set(fallback_description=fallback_description)
 
+    @uncancellable_cursor_operation
     def rowVerColumns(
         self,
         table: str,
@@ -2544,6 +2893,7 @@ class Cursor:
         # Use the helper method to prepare the result set
         return self._prepare_metadata_result_set(fallback_description=fallback_description)
 
+    @uncancellable_cursor_operation
     def statistics(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         table: str,
@@ -2596,6 +2946,7 @@ class Cursor:
         # Use the helper method to prepare the result set
         return self._prepare_metadata_result_set(fallback_description=fallback_description)
 
+    @uncancellable_cursor_operation
     def columns(
         self,
         table: str | None = None,
@@ -2683,13 +3034,13 @@ class Cursor:
 
         Returns:
             sample_value: Representative value for type inference and modified_row.
+                A Json value takes precedence so mixed JSON columns are validated.
             min_val: Minimum for integers (None otherwise).
             max_val: Maximum for integers (None otherwise).
             max_decimal_formatted_len: Maximum len(format(d, 'f')) across all
                 Decimal values in the column (0 when no Decimals are present).
-                Used by executemany to correct the SQL_VARCHAR column size when
-                the sample value's formatted string is shorter than another
-                value's (e.g. positive sample vs negative row value) (GH-557).
+                Used by executemany to size numeric text buffers independently
+                of SQL precision (e.g. positive sample vs negative row value).
 
         Raises:
             ValueError: If any Decimal value is NaN or infinite.
@@ -2697,18 +3048,39 @@ class Cursor:
         non_nulls = [v for v in column if v is not None]
         if not non_nulls:
             return None, None, None, 0
+        # A vector-only column needs shape validation, not scalar inference.
+        if type(non_nulls[0]) is Vector:
+            sample = non_nulls[0]
+            if any(type(v) is not Vector for v in non_nulls):
+                raise TypeError("Vector batch columns must contain only Vector or None")
+            if any(
+                v.dimensions != sample.dimensions or v.base_type != sample.base_type
+                for v in non_nulls
+            ):
+                raise ValueError("Vector batch dimensions and subtype must agree")
+            return sample, None, None, 0
 
         int_values: list[int] = []
+        json_value: Json | None = None
         for v in non_nulls:
             if isinstance(v, int):
                 int_values.append(v)
-            elif isinstance(v, decimal.Decimal) and not v.is_finite():
-                raise ValueError(
-                    "Cannot infer precision/scale from non-finite Decimal (NaN/Infinity)"
-                )
+            elif type(v) is Vector:
+                raise TypeError("Vector batch columns must contain only Vector or None")
+            elif isinstance(v, decimal.Decimal):
+                if not v.is_finite():
+                    raise ValueError(
+                        "Cannot infer precision/scale from non-finite Decimal (NaN/Infinity)"
+                    )
+            elif isinstance(v, Json):
+                json_value = v
+        if json_value is not None:
+            return json_value, None, None, 0
         if int_values:
             min_val, max_val = min(int_values), max(int_values)
-            sample_value: Any = max(int_values, key=abs)
+            sample_value: Any = max(
+                int_values, key=lambda value: (abs(value), not isinstance(value, bool))
+            )
             return sample_value, min_val, max_val, 0
 
         sample_value = None
@@ -2773,6 +3145,7 @@ class Cursor:
 
         return sample_value, None, None, max_decimal_formatted_len
 
+    @cursor_operation
     def executemany(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self,
         operation: str,
@@ -2784,8 +3157,13 @@ class Cursor:
         Args:
             operation: SQL query or command.
             seq_of_parameters: Sequence of sequences or mappings of parameters.
+                Native array binding supports at most 1,000,000 parameter sets and
+                256 MiB of parameter buffers per call, depending on column widths
+                and length indicators (including NULL slots). Split larger inputs
+                into smaller calls. These limits do not bound total process memory.
         Raises:
             Error: If the operation fails.
+            ValueError: If formatted DECIMAL/NUMERIC text exceeds 4000 UTF-16 code units.
         """
         logger.debug(
             "executemany: Starting - operation_length=%d, batch_count=%d",
@@ -2795,6 +3173,7 @@ class Cursor:
 
         self._check_closed()
         self._reset_cursor()
+        self._execution_json_output = self._json_output
         self.messages = []
         logger.debug("executemany: Cursor reset complete")
 
@@ -2862,7 +3241,9 @@ class Cursor:
         param_count = len(sample_row)
         param_info = ddbc_bindings.ParamInfo
         parameters_type = []
-        any_dae = False
+        encoding_settings = self._get_encoding_settings()
+        json_columns: list[int] = []
+        requires_rowwise = False
 
         # Check if we have explicit input sizes set
         if self._inputsizes:
@@ -2875,18 +3256,78 @@ class Cursor:
                 )
 
         # Prepare parameter type information
+        if self._inputsizes:
+            vector_hints = [
+                (index, hint[2], hint[3])
+                for index, hint in enumerate(self._inputsizes)
+                if hint is not None
+                and hint[0] == ddbc_sql_const.SQL_SS_VECTOR.value
+                and index < param_count
+            ]
+            if vector_hints:
+                normalized_rows = []
+                for row in seq_of_parameters:
+                    normalized_row = list(row)
+                    for index, size, scale in vector_hints:
+                        normalized_row[index] = _vector_from_hint(
+                            normalized_row[index], size, scale
+                        )
+                    normalized_rows.append(normalized_row)
+                seq_of_parameters = normalized_rows
+                sample_row = seq_of_parameters[0]
+
         with perf_phase("py::executemany::param_type_detection"):
             for col_index in range(param_count):
+                requires_row_fallback = False
                 column = (
                     [row[col_index] for row in seq_of_parameters]
                     if hasattr(seq_of_parameters, "__getitem__")
                     else []
                 )
-                sample_value, min_val, max_val, _ = self._compute_column_type(column)
+                if any(isinstance(value, TableValuedParameter) for value in column):
+                    raise NotSupportedError(
+                        "executemany does not support table-valued parameters",
+                        "Use execute for each TVP operation",
+                    )
+                size_override = (
+                    self._inputsizes[col_index]
+                    if self._inputsizes and col_index < len(self._inputsizes)
+                    else None
+                )
+                sample_value, min_val, max_val, max_decimal_len = self._compute_column_type(column)
+                has_json = isinstance(sample_value, Json)
+                if has_json or (
+                    size_override and size_override[0] == ddbc_sql_const.SQL_SS_JSON.value
+                ):
+                    self._require_json_provider()
+                    if (
+                        has_json
+                        and size_override
+                        and size_override[0] != ddbc_sql_const.SQL_SS_JSON.value
+                    ):
+                        raise TypeError("Json requires SQL_JSON input sizing")
+                    max_units = 1
+                    for value in column:
+                        if value is None:
+                            continue
+                        if not isinstance(value, Json):
+                            raise TypeError("SQL_JSON requires Json or None")
+                        max_units = max(max_units, value._utf16_length)
+                    paraminfo = param_info()
+                    paraminfo.paramSQLType = ddbc_sql_const.SQL_SS_JSON.value
+                    paraminfo.paramCType = ddbc_sql_const.SQL_C_WCHAR.value
+                    paraminfo.columnSize = max_units
+                    paraminfo.inputOutputType = ddbc_sql_const.SQL_PARAM_INPUT.value
+                    paraminfo.isDAE = max_units > MAX_INLINE_CHAR
+                    if paraminfo.isDAE:
+                        requires_rowwise = True
+                    parameters_type.append(paraminfo)
+                    json_columns.append(col_index)
+                    continue
 
-                if self._inputsizes and col_index < len(self._inputsizes):
+                if size_override is not None:
                     # Use explicitly set input sizes
-                    sql_type, c_type, column_size, decimal_digits = self._inputsizes[col_index]
+                    sql_type, c_type, column_size, decimal_digits = size_override
 
                     # Default is_dae to False
                     is_dae = False
@@ -2898,12 +3339,47 @@ class Cursor:
                     ):
                         c_type = ddbc_sql_const.SQL_C_CHAR.value
 
-                    # Check if this should be a DAE (data at execution) parameter based on column size
-                    if sample_value is not None:
-                        if isinstance(sample_value, str) and column_size > MAX_INLINE_CHAR:
-                            is_dae = True
-                        elif isinstance(sample_value, (bytes, bytearray)) and column_size > 8000:
-                            is_dae = True
+                    # Text values stay on the driver's wide binding path. Bytes supplied
+                    # for narrow SQL text types use real SQL_C_CHAR in scalar execution.
+                    narrow_text_type = sql_type in (
+                        ddbc_sql_const.SQL_CHAR.value,
+                        ddbc_sql_const.SQL_VARCHAR.value,
+                        ddbc_sql_const.SQL_LONGVARCHAR.value,
+                    )
+                    wide_text_type = sql_type in (
+                        ddbc_sql_const.SQL_WCHAR.value,
+                        ddbc_sql_const.SQL_WVARCHAR.value,
+                        ddbc_sql_const.SQL_WLONGVARCHAR.value,
+                        ddbc_sql_const.SQL_SS_XML.value,
+                    )
+                    if narrow_text_type or wide_text_type:
+                        text_values = [value for value in column if isinstance(value, str)]
+                        binary_values = [
+                            value for value in column if isinstance(value, (bytes, bytearray))
+                        ]
+                        if c_type == ddbc_sql_const.SQL_CHAR.value:
+                            text_is_large = any(
+                                _encoded_length_exceeds(
+                                    value,
+                                    encoding_settings["encoding"],
+                                    MAX_INLINE_CHAR,
+                                )
+                                for value in text_values
+                            )
+                        else:
+                            text_is_large = any(
+                                _utf16_length_exceeds(value, MAX_INLINE_CHAR)
+                                for value in text_values
+                            )
+                        binary_is_large = narrow_text_type and any(
+                            _binary_length(value) > MAX_INLINE_BINARY for value in binary_values
+                        )
+                        requires_row_fallback = bool(
+                            narrow_text_type and text_values and binary_values
+                        )
+                        if narrow_text_type and binary_values and not text_values:
+                            c_type = ddbc_sql_const.SQL_CHAR.value
+                        is_dae = text_is_large or binary_is_large
 
                     # Sanitize precision/scale for numeric types
                     if sql_type in (
@@ -2918,22 +3394,27 @@ class Cursor:
                         ddbc_sql_const.SQL_BINARY.value,
                         ddbc_sql_const.SQL_VARBINARY.value,
                         ddbc_sql_const.SQL_LONGVARBINARY.value,
+                        ddbc_sql_const.SQL_SS_UDT.value,
                     ):
                         # Find the maximum size needed for any row's binary data
                         max_binary_size = 0
                         for row in seq_of_parameters:
                             value = row[col_index]
                             if value is not None and isinstance(value, (bytes, bytearray)):
-                                max_binary_size = max(max_binary_size, len(value))
+                                max_binary_size = max(max_binary_size, _binary_length(value))
 
                         # For SQL Server VARBINARY(MAX), we need to use large object binding
-                        if column_size > 8000 or max_binary_size > 8000:
-                            sql_type = ddbc_sql_const.SQL_LONGVARBINARY.value
+                        if max_binary_size > MAX_INLINE_BINARY:
+                            if sql_type != ddbc_sql_const.SQL_SS_UDT.value:
+                                sql_type = ddbc_sql_const.SQL_LONGVARBINARY.value
                             is_dae = True
 
                         # Update column_size to actual maximum size if it's larger
                         # Always ensure at least a minimum size of 1 for empty strings
                         column_size = max(max_binary_size, 1)
+
+                    if is_dae:
+                        column_size = 0
 
                     paraminfo = param_info()
                     paraminfo.paramCType = c_type
@@ -2941,6 +3422,13 @@ class Cursor:
                     paraminfo.inputOutputType = ddbc_sql_const.SQL_PARAM_INPUT.value
                     paraminfo.columnSize = column_size
                     paraminfo.decimalDigits = decimal_digits
+                    if sql_type == ddbc_sql_const.SQL_SS_VECTOR.value:
+                        from mssql_python.vector import _check_shape
+
+                        if decimal_digits not in (0, 1):
+                            raise ValueError("Vector subtype must be 0 (FLOAT32) or 1 (FLOAT16)")
+                        _check_shape(column_size, "float16" if decimal_digits else "float32")
+                        paraminfo.columnSize = ddbc_bindings._vector_buffer_size(column_size)
                     paraminfo.isDAE = is_dae
 
                     # Ensure we never have SQL_C_DEFAULT (0) for C-type
@@ -2950,14 +3438,31 @@ class Cursor:
                     parameters_type.append(paraminfo)
                 else:
                     # Use auto-detection for columns without explicit types
-                    column = (
-                        [row[col_index] for row in seq_of_parameters]
-                        if hasattr(seq_of_parameters, "__getitem__")
-                        else []
+                    column_types = {type(value) for value in column if value is not None}
+                    if len(column_types) > 1:
+                        column_types = {
+                            str if issubclass(value_type, str) else value_type
+                            for value_type in column_types
+                        }
+                    mixed_types = (
+                        len(column_types) > 1
+                        and not column_types <= {int, bool}
+                        and not column_types <= {bytes, bytearray}
                     )
-                    sample_value, min_val, max_val, max_decimal_len = self._compute_column_type(
-                        column
+                    mixed_timezones = (
+                        isinstance(sample_value, datetime.datetime)
+                        and len(
+                            {
+                                value.tzinfo is not None
+                                for value in column
+                                if isinstance(value, datetime.datetime)
+                            }
+                        )
+                        > 1
                     )
+                    if mixed_types or mixed_timezones:
+                        requires_rowwise = True
+                        continue
 
                     dummy_row = list(sample_row)
                     paraminfo = self._create_parameter_types_list(
@@ -2967,37 +3472,52 @@ class Cursor:
                         col_index,
                         min_val=min_val,
                         max_val=max_val,
+                        decimal_as_numeric=isinstance(sample_value, decimal.Decimal),
                     )
+
+                    if isinstance(sample_value, str):
+                        # The longest Python string need not require Unicode or
+                        # have the largest UTF-16 representation (GH-906).
+                        needs_unicode, max_utf16_len = ddbc_bindings._batch_text_metadata(column)
+                        if needs_unicode:
+                            paraminfo.paramSQLType = ddbc_sql_const.SQL_WVARCHAR.value
+                        paraminfo.isDAE = max_utf16_len > MAX_INLINE_CHAR
+                        paraminfo.columnSize = 0 if paraminfo.isDAE else max_utf16_len
 
                     # GH-610: all-NULL columns now pass SQL_UNKNOWN_TYPE to C++,
                     # where BindParameterArray resolves the correct type via the
                     # SQLDescribeParam cache.  The previous SQL_VARCHAR hardcoded
                     # fallback was removed because it broke VARBINARY columns.
 
-                    # Override DECIMAL/NUMERIC to use SQL_C_CHAR string binding.
-                    # _map_sql_type may return SQL_C_NUMERIC (expecting NumericData structs)
-                    # but the conversion loop below converts all Decimal values to strings.
-                    # The C type must match the actual data to avoid:
-                    #   RuntimeError: Parameter's object type does not match parameter's C type
-                    if paraminfo.paramSQLType in (
-                        ddbc_sql_const.SQL_DECIMAL.value,
-                        ddbc_sql_const.SQL_NUMERIC.value,
-                    ):
+                    if isinstance(sample_value, decimal.Decimal):
+                        max_integer_digits = 0
+                        max_scale = 0
+                        for value in column:
+                            if value is None:
+                                continue
+                            value_tuple = value.as_tuple()
+                            exponent = cast(int, value_tuple.exponent)
+                            integer_digits = max(0, len(value_tuple.digits) + exponent)
+                            scale = max(0, -exponent)
+                            if max(1, integer_digits + scale) > 38:
+                                raise ValueError(
+                                    "Precision of the numeric value is too high. "
+                                    "The maximum precision supported by SQL Server is 38."
+                                )
+                            if not any(value_tuple.digits):
+                                integer_digits = 0
+                            max_integer_digits = max(max_integer_digits, integer_digits)
+                            max_scale = max(max_scale, scale)
+                        precision = max(1, max_integer_digits + max_scale)
+                        if precision > 38:
+                            requires_rowwise = True
+                            continue
+                        # SQL precision is not the text buffer capacity: signs,
+                        # decimal points and leading zeros occupy extra space.
+                        paraminfo.columnSize = precision
+                        paraminfo.decimalDigits = max_scale
                         paraminfo.paramCType = ddbc_sql_const.SQL_C_CHAR.value
-                        # Ensure columnSize accommodates the longest string representation
-                        if max_decimal_len > paraminfo.columnSize:
-                            paraminfo.columnSize = max_decimal_len
-
-                    # Correct column size for Decimal columns sent as SQL_VARCHAR (GH-557).
-                    # The sample value's formatted string may be shorter than another
-                    # row's (e.g. positive sample "1.0" = 3 chars vs negative "-0.1" = 4).
-                    # max_decimal_len was already computed during _compute_column_type
-                    # so no extra iteration is needed.
-                    if (
-                        paraminfo.paramSQLType == ddbc_sql_const.SQL_VARCHAR.value
-                        and max_decimal_len > paraminfo.columnSize
-                    ):
-                        paraminfo.columnSize = max_decimal_len
+                        paraminfo.arrayBufferSize = max_decimal_len
 
                     # Special handling for binary data in auto-detected types
                     if paraminfo.paramSQLType in (
@@ -3010,10 +3530,10 @@ class Cursor:
                         for row in seq_of_parameters:
                             value = row[col_index]
                             if value is not None and isinstance(value, (bytes, bytearray)):
-                                max_binary_size = max(max_binary_size, len(value))
+                                max_binary_size = max(max_binary_size, _binary_length(value))
 
                         # For SQL Server VARBINARY(MAX), we need to use large object binding
-                        if max_binary_size > 8000:
+                        if max_binary_size > MAX_INLINE_BINARY:
                             paraminfo.paramSQLType = ddbc_sql_const.SQL_LONGVARBINARY.value
                             paraminfo.isDAE = True
 
@@ -3022,21 +3542,55 @@ class Cursor:
                         paraminfo.columnSize = max(max_binary_size, 1)
 
                     parameters_type.append(paraminfo)
-                if paraminfo.isDAE:
-                    any_dae = True
+                if paraminfo.isDAE or requires_row_fallback:
+                    requires_rowwise = True
 
-        if any_dae:
+        if requires_rowwise:
             logger.debug(
-                "DAE parameters detected. Falling back to row-by-row execution with streaming.",
+                "Batch parameters require row-by-row execution to preserve their types and sizes.",
             )
             input_sizes = self._inputsizes
+            if json_columns:
+                if any(len(row) != param_count for row in seq_of_parameters):
+                    raise ValueError("Inconsistent parameter row size in executemany()")
+                # Preserve inferred JSON NULLs during row-wise fallback.
+                # None entries leave companion parameters on their ordinary detection path.
+                input_sizes = [
+                    (
+                        (ddbc_sql_const.SQL_SS_JSON.value, ddbc_sql_const.SQL_C_WCHAR.value, 0, 0)
+                        if i in json_columns
+                        else input_sizes[i] if input_sizes and i < len(input_sizes) else None
+                    )
+                    for i in range(param_count)
+                ]
+            numeric_overrides = [
+                i
+                for i, size in enumerate(input_sizes or [])
+                if i < param_count
+                and size is not None
+                and size[0] in (ddbc_sql_const.SQL_DECIMAL.value, ddbc_sql_const.SQL_NUMERIC.value)
+            ]
+            total_rowcount = 0
             try:
-                for row in seq_of_parameters:
-                    # execute() consumes overrides; every streamed row needs them.
+                for row_index, row in enumerate(seq_of_parameters):
+                    if numeric_overrides:
+                        processed_row = list(row)
+                        for i in numeric_overrides:
+                            if processed_row[i] is not None:
+                                processed_row[i] = _format_numeric_batch_parameter(
+                                    processed_row[i], row_index, i
+                                )
+                        row = processed_row
+                    # execute() consumes overrides; every row needs them.
                     self._inputsizes = input_sizes
-                    self.execute(operation, row)
+                    self._execute(operation, tuple(row))
+                    if self.rowcount < 0:
+                        total_rowcount = -1
+                    elif total_rowcount >= 0:
+                        total_rowcount += self.rowcount
             finally:
                 self._reset_inputsizes()
+            self.rowcount = total_rowcount
             return
 
         # Process parameters into column-wise format with possible type conversions
@@ -3062,28 +3616,16 @@ class Cursor:
                         ddbc_sql_const.SQL_DECIMAL.value,
                         ddbc_sql_const.SQL_NUMERIC.value,
                     ):
-                        if isinstance(val, decimal.Decimal):
-                            processed_row[i] = format(val, "f")
-                        else:
-                            # Do not embed the parameter value or the full row in the
-                            # message: rows may contain PII (SSNs, emails, balances)
-                            # that would leak into caller error handlers, tracebacks,
-                            # and log/APM stores. Report metadata only (row index,
-                            # column index, value type).
-                            err_msg = (
-                                f"Failed to convert parameter to Decimal at row "
-                                f"{row_index}, column {i} (value type: {type(val).__name__})"
-                            )
-                            # Raise outside the handler so conversion exceptions are
-                            # not retained as context with rejected input.
-                            conversion_failed = False
-                            try:
-                                val_text = str(val)
-                                processed_row[i] = format(decimal.Decimal(val_text), "f")
-                            except Exception:  # pylint: disable=broad-exception-caught
-                                conversion_failed = True
-                            if conversion_failed:
-                                raise ValueError(err_msg) from None
+                        processed_row[i] = _format_numeric_batch_parameter(val, row_index, i)
+                        if _utf16_length_exceeds(processed_row[i], MAX_INLINE_CHAR):
+                            raise ValueError("numeric parameter text is too large")
+                        parameters_type[i].arrayBufferSize = max(
+                            parameters_type[i].arrayBufferSize, len(processed_row[i])
+                        )
+                for i in json_columns:
+                    value = processed_row[i]
+                    if value is not None:
+                        processed_row[i] = value._text
                 processed_parameters.append(processed_row)
 
         # Now transpose the processed parameters
@@ -3091,9 +3633,6 @@ class Cursor:
             columnwise_params, row_count = self._transpose_rowwise_to_columnwise(
                 processed_parameters
             )
-
-        # Get encoding settings
-        encoding_settings = self._get_encoding_settings()
 
         # Debug logging: emit batch metadata only. Never log parameter values or
         # row representations here -- rows may contain PII (SSNs, emails,
@@ -3159,6 +3698,7 @@ class Cursor:
             # Reset input sizes after execution
             self._reset_inputsizes()
 
+    @cursor_operation
     def fetchone(self) -> Union[None, Row]:
         """
         Fetch the next row of a query result set.
@@ -3167,6 +3707,11 @@ class Cursor:
             Single Row object or None if no more data is available.
         """
         self._check_closed()  # Check if the cursor is closed
+
+        procedure_rows: deque[list[Any]] | None = getattr(self, "_procedure_rows", None)
+        if procedure_rows is not None:
+            rows = self._fetch_procedure_rows(procedure_rows, 1)
+            return rows[0] if rows else None
 
         if self._cached_decoding_generation != self._connection._decoding_generation:
             self._refresh_decoding_cache()
@@ -3216,6 +3761,8 @@ class Cursor:
                 self._increment_rownumber()
             self.rowcount = self._next_row_index
             column_map, converter_map, column_map_lower = self._get_column_and_converter_maps()
+            if self._json_decode_indices:
+                self._decode_json_row(row_data)
             if deferred_text and not converter_map:
                 ddbc_bindings.restore_output_converter_text(row_data)
                 deferred_text = False
@@ -3266,6 +3813,8 @@ class Cursor:
 
     def _wrap_fetchone(self, row_data: list[Any]) -> Row:
         column_map, converter_map, column_map_lower = self._get_column_and_converter_maps()
+        if self._json_decode_indices:
+            self._decode_json_row(row_data)
         with perf_phase("py::fetchone::row_wrap"):
             if not converter_map and not self._uuid_str_indices:
                 return Row._fast_create(
@@ -3281,12 +3830,21 @@ class Cursor:
                 column_names=self._cached_result_columns,
             )
 
+    @cursor_operation
     def fetchmany(self, size: Optional[int] = None) -> List[Row]:
         """
         Fetch the next set of rows of a query result.
 
         Args:
-            size: Number of rows to fetch at a time.
+            size: Integer from 0 to 1,000,000, not bool. None uses arraysize.
+                Zero returns an empty list without fetching. Native fetch buffers
+                must also fit within 256 MiB; reduce size for wide columns.
+                When recovering pending Arrow rows, a call may return fewer than
+                size rows before the result is exhausted. Continue until empty.
+
+        Raises:
+            TypeError: If size is a boolean or another non-integer.
+            ValueError: If size is negative or exceeds 1,000,000.
 
         Returns:
             List of Row objects.
@@ -3297,9 +3855,15 @@ class Cursor:
 
         if size is None:
             size = self.arraysize
+        else:
+            size = self._validate_native_row_count(size, "size", allow_zero=True)
 
-        if size <= 0:
+        if size == 0:
             return []
+
+        procedure_rows: deque[list[Any]] | None = getattr(self, "_procedure_rows", None)
+        if procedure_rows is not None:
+            return self._fetch_procedure_rows(procedure_rows, size)
 
         if self._cached_decoding_generation != self._connection._decoding_generation:
             self._refresh_decoding_cache()
@@ -3358,8 +3922,41 @@ class Cursor:
             return self._wrap_fetchmany(rows_data, deferred_text=True)
         return self._wrap_fetchmany(rows_data)
 
+    def _fetch_procedure_rows(self, procedure_rows: deque[list[Any]], size: int) -> list[Row]:
+        if not self.description:
+            raise ProgrammingError("The current procedure result has no rows", "")
+        if not procedure_rows:
+            self.rowcount = self._next_row_index
+            return []
+
+        column_map, converter_map, lower_map = self._get_column_and_converter_maps()
+        uuid_indices = self._uuid_str_indices
+        column_names = self._cached_result_columns
+        rows = []
+        for _ in range(min(size, len(procedure_rows))):
+            buffered_row = procedure_rows.popleft()
+            if self._json_decode_indices:
+                self._decode_json_row(buffered_row)
+            self._increment_rownumber()
+            self.rowcount = self._next_row_index
+            rows.append(
+                Row(
+                    buffered_row,
+                    column_map,
+                    cursor=self,
+                    converter_map=converter_map,
+                    uuid_str_indices=uuid_indices,
+                    column_map_lower=lower_map,
+                    column_names=column_names,
+                )
+            )
+        return rows
+
     def _wrap_fetchmany(self, rows_data: list[list[Any]], deferred_text: bool = False) -> list[Row]:
         column_map, converter_map, column_map_lower = self._get_column_and_converter_maps()
+        if self._json_decode_indices:
+            for row_data in rows_data:
+                self._decode_json_row(row_data)
         if deferred_text and not converter_map:
             for row_data in rows_data:
                 ddbc_bindings.restore_output_converter_text(row_data)
@@ -3398,6 +3995,7 @@ class Cursor:
                 for row_data in rows_data
             ]
 
+    @cursor_operation
     def fetchall(self) -> List[Row]:
         """
         Fetch all (remaining) rows of a query result.
@@ -3406,6 +4004,9 @@ class Cursor:
             List of Row objects.
         """
         self._check_closed()  # Check if the cursor is closed
+        procedure_rows: deque[list[Any]] | None = getattr(self, "_procedure_rows", None)
+        if procedure_rows is not None:
+            return self._fetch_procedure_rows(procedure_rows, max(1, len(procedure_rows)))
         if not self._has_result_set and self.description:
             self._reset_rownumber()
 
@@ -3458,6 +4059,9 @@ class Cursor:
 
             # Get column and converter maps
             column_map, converter_map, column_map_lower = self._get_column_and_converter_maps()
+            if self._json_decode_indices:
+                for row_data in rows_data:
+                    self._decode_json_row(row_data)
             if deferred_text and not converter_map:
                 for row_data in rows_data:
                     ddbc_bindings.restore_output_converter_text(row_data)
@@ -3502,11 +4106,17 @@ class Cursor:
 
     def arrow_batch(self, batch_size: int = 8192) -> "pyarrow.RecordBatch":
         """
-        Fetch a single pyarrow Record Batch of the specified size from the
+        Fetch a single pyarrow Record Batch of up to the specified size from the
         query result set.
 
         Args:
-            batch_size: Maximum number of rows to fetch in the Record Batch.
+            batch_size: Maximum rows, an integer from 0 to 1,000,000, not bool.
+                Zero returns schema only, without advancing the result set.
+                Native fetch buffers must fit within 256 MiB. A batch may be
+                shorter to stay within this budget; subsequent fetches resume
+                without losing rows. This does not bound total process memory.
+                If one row cannot fit, an error leaves it pending for recovery
+                by a row-wise fetch when its source buffers fit the budget.
 
         Returns:
             A pyarrow RecordBatch object containing up to batch_size rows.
@@ -3515,10 +4125,19 @@ class Cursor:
         assert batch is not None
         return batch
 
+    @uncancellable_cursor_operation
     def _fetch_arrow_batch(
         self, batch_size: int, reader_state: ddbc_bindings._ArrowReaderState | None = None
     ) -> Optional["pyarrow.RecordBatch"]:
         self._check_closed()  # Check if the cursor is closed
+        batch_size = self._validate_native_row_count(batch_size, "batch_size", allow_zero=True)
+        if getattr(self, "_procedure_rows", None) is not None or any(
+            column[1] is Vector for column in (self.description or ())
+        ):
+            raise NotSupportedError(
+                driver_error="Use row fetch methods for vectors and buffered callproc results",
+                ddbc_error="Arrow vector conversion is not implemented",
+            )
         pa = self._ensure_pyarrow()
 
         if not self._has_result_set and self.description:
@@ -3528,7 +4147,7 @@ class Cursor:
         char_decoding = self._get_decoding_settings(ddbc_sql_const.SQL_CHAR.value)
         char_c_type = char_decoding.get("ctype", ddbc_sql_const.SQL_WCHAR.value)
         ret = ddbc_bindings.DDBCSQLFetchArrowBatch(
-            self.hstmt, capsules, max(batch_size, 0), char_c_type, self.messages, reader_state
+            self.hstmt, capsules, batch_size, char_c_type, self.messages, reader_state
         )
         check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
         if reader_state is not None and ret == _SQL_NO_DATA:
@@ -3555,7 +4174,10 @@ class Cursor:
         Fetch the entire result as a pyarrow Table.
 
         Args:
-            batch_size: Size of the Record Batches which make up the Table.
+            batch_size: Maximum rows per Record Batch, from 0 to 1,000,000, not bool.
+                Zero returns schema only. Each batch is subject to the native
+                fetch buffer budget described by arrow_batch; the complete
+                Table's memory consumption is not bounded by that budget.
 
         Returns:
             A pyarrow Table containing all remaining rows from the result set.
@@ -3566,7 +4188,7 @@ class Cursor:
         batches: list["pyarrow.RecordBatch"] = []
         while True:
             batch = self.arrow_batch(batch_size)
-            if batch.num_rows < batch_size or batch_size <= 0:
+            if batch.num_rows == 0 or batch_size <= 0:
                 if not batches or batch.num_rows > 0:
                     batches.append(batch)
                 break
@@ -3576,7 +4198,7 @@ class Cursor:
     def arrow_reader(self, batch_size: int = 8192) -> "_ArrowReader":
         """
         Fetch the result as a pyarrow-compatible RecordBatchReader, which
-        yields Record Batches of the specified size until the current result
+        yields Record Batches of up to the specified size until the current result
         set is exhausted.
 
         The returned object is an ``_ArrowReader`` wrapper that behaves like
@@ -3595,9 +4217,15 @@ class Cursor:
         is **not** closed and can be re-executed; old readers cannot consume or
         clean up its newer result. A close called reentrantly on the reading
         thread defers cleanup until that advancement exits. ``close()`` is idempotent.
+        If a sibling cursor owns the connection, ``close()`` raises
+        ``ProgrammingError``; retry after that operation finishes to release
+        the pending server-side resources.
 
         Args:
-            batch_size: Size of the Record Batches produced by the reader.
+            batch_size: Maximum rows per Record Batch, from 0 to 1,000,000, not bool.
+                Zero yields no data batches. Validation occurs when reading.
+                Each batch uses the native fetch budget described by arrow_batch;
+                retaining batches can still grow total process memory.
 
         Returns:
             A pyarrow-compatible RecordBatchReader for the result set.
@@ -3628,6 +4256,10 @@ class Cursor:
             cur = cursor_ref[0]
             if cur is None:
                 return
+            with cur.connection._query_state:
+                cleanup_result(cur)
+
+        def cleanup_result(cur: Cursor) -> None:
             cursor_ref[0] = None
             if (
                 not cur.closed
@@ -3709,6 +4341,7 @@ class Cursor:
         inner = pa.RecordBatchReader.from_batches(schema, gen)
         return _ArrowReader(self, inner, gen, pa.ArrowInvalid, close_requested)
 
+    @cursor_operation
     def nextset(self) -> Optional[bool]:
         """
         Skip to the next available result set.
@@ -3726,10 +4359,15 @@ class Cursor:
         logger.debug("nextset: Moving to next result set")
         self._check_closed()  # Check if the cursor is closed
 
+        if getattr(self, "_procedure_results", None) is not None:
+            self.messages = []
+            return self._next_procedure_result()
+
         # Clear messages per DBAPI
         self.messages = []
 
         # Clear cached column and converter maps for the new result set
+        self._json_decode_indices = ()
         self._cached_column_map = None
         self._cached_column_map_lower = None
         self._cached_converter_map = None
@@ -3960,12 +4598,14 @@ class Cursor:
             logger.error("bulkcopy: Invalid table_name parameter")
             raise ValueError("table_name must be a non-empty string")
 
-        if not isinstance(batch_size, int):
+        if not isinstance(batch_size, int) or isinstance(batch_size, bool):
             raise TypeError(
                 f"batch_size must be a non-negative integer, got {type(batch_size).__name__}"
             )
-        if batch_size < 0:
-            raise ValueError(f"batch_size must be non-negative, got {batch_size}")
+        if batch_size < 0 or batch_size > MAX_NATIVE_ROW_COUNT:
+            raise ValueError(
+                f"batch_size must be between 0 and {MAX_NATIVE_ROW_COUNT}, got {batch_size}"
+            )
 
         if not isinstance(timeout, int) or isinstance(timeout, bool):
             raise TypeError(f"timeout must be a non-negative integer, got {type(timeout).__name__}")
@@ -3996,6 +4636,7 @@ class Cursor:
                         cleanup_error,
                     )
 
+    @uncancellable_cursor_operation
     def bulkcopy(
         self,
         table_name: str,
@@ -4030,7 +4671,9 @@ class Cursor:
                 - The number of values in each row must match the number of columns
                   in the target table
 
-            batch_size: Number of rows to send per batch. Default 0 uses server optimal.
+            batch_size: Rows per batch/commit, an integer from 0 to 1,000,000,
+                not bool. Default 0 uses native core defaults. This does not
+                limit the total number of input rows or total process memory.
 
             timeout: Operation timeout in seconds. Default is 30. 0 disables the
                 bulk copy operation timeout.
@@ -4109,6 +4752,18 @@ class Cursor:
 
         pycore_connection = None
         pycore_cursor = None
+        vector_validation_error: NotSupportedError | None = None
+
+        def _validated_vector_rows(
+            rows: Iterable[tuple[Any, ...]],
+        ) -> Iterator[tuple[Any, ...]]:
+            nonlocal vector_validation_error
+            try:
+                yield from self._validate_bulkcopy_vectors(rows)
+            except NotSupportedError as error:
+                vector_validation_error = error
+                raise
+
         try:
             # Only pass logger to Rust if logging is enabled (performance optimization)
             pycore_connection = mssql_py_core.PyCoreConnection(
@@ -4122,8 +4777,7 @@ class Cursor:
             # Rust (mssql_py_core) requires PyTuple via cast::<PyTuple>() and
             # rejects all other types including list. Row objects are converted
             # using direct _values access (4x faster than __iter__ protocol).
-            # Uses itertools.chain for C-level iteration (avoids Python
-            # generator frame overhead on the tuple passthrough path).
+            # itertools.chain avoids a Python generator frame for ordinary tuple rows.
             def _prepare_row_iterator(
                 iterable: Iterable[tuple[Any, ...]] | Iterable[Row],
             ) -> Iterator[tuple[Any, ...]]:
@@ -4134,11 +4788,13 @@ class Cursor:
                 if first is None:
                     return iter(())
                 if isinstance(first, tuple):
-                    return chain((first,), cast("Iterator[tuple[Any, ...]]", it))
+                    rows = chain((first,), cast("Iterator[tuple[Any, ...]]", it))
+                    return _validated_vector_rows(rows)
                 if isinstance(first, Row):
-                    return (
+                    row_values = (
                         tuple(item._values) for item in chain((first,), cast("Iterator[Row]", it))
                     )
+                    return _validated_vector_rows(row_values)
                 raise TypeError(
                     f"bulkcopy data rows must be tuples or Row objects, "
                     f"got {type(first).__name__}"
@@ -4160,6 +4816,8 @@ class Cursor:
                 use_internal_transaction=use_internal_transaction,
                 python_logger=logger if is_logging_enabled else None,  # Only pass logger if enabled
             )
+            if vector_validation_error is not None:
+                raise vector_validation_error
 
             logger.info(
                 "_bulkcopy: Bulk copy completed successfully - rows_copied=%s, batch_count=%s, elapsed_time=%s",
@@ -4178,6 +4836,18 @@ class Cursor:
                 type(e).__name__,
                 str(e),
             )
+            # Rust can replace Python iterator exceptions with RuntimeError.
+            if vector_validation_error is not None and vector_validation_error is not e:
+                raise vector_validation_error from e
+            # The pinned Rust core validates every cell, including later iterator rows.
+            # Translate only its exact unsupported-Json diagnostic; do not scan rows twice.
+            if (
+                isinstance(e, ValueError)
+                and str(e) == "Unsupported Python type for bulk copy: Json"
+            ):
+                raise NotSupportedError(
+                    "Json parameters are not supported by bulk copy", str(e)
+                ) from e
             # Re-raise the original exception, preserving its type, args, and
             # traceback. The finally block scrubs credentials, and Python
             # tracebacks don't expose local values, so no reconstruction is needed.
@@ -4186,6 +4856,7 @@ class Cursor:
         finally:
             self._bulkcopy_teardown(pycore_context, pycore_cursor, pycore_connection)
 
+    @uncancellable_cursor_operation
     def bulkcopy_arrow(
         self,
         table_name: str,
@@ -4223,7 +4894,9 @@ class Cursor:
         Args:
             table_name: Target table name (may include schema, e.g. 'dbo.MyTable').
             source: Arrow source (see above).
-            batch_size: Rows per TDS commit. Default 0 uses server optimal.
+            batch_size: Rows per TDS commit, an integer from 0 to 1,000,000,
+                not bool. Default 0 uses native core defaults. This does not
+                limit the total source rows or total process memory.
             timeout: Operation timeout in seconds. Default 30. 0 disables the
                 bulk copy operation timeout.
             column_mappings: Same two formats as :meth:`bulkcopy`. When omitted,
@@ -4453,11 +5126,12 @@ class Cursor:
                 if logger is not None:
                     logger.debug("Exception during cursor cleanup in __del__: %s", e)
 
+    @uncancellable_cursor_operation
     def scroll(
         self, value: int, mode: str = "relative"
     ) -> None:  # pylint: disable=too-many-branches
         """
-        Scroll using SQLFetchScroll only, matching test semantics:
+        Advance a forward-only cursor without materializing skipped rows:
           - relative(N>0): consume N rows; rownumber = previous + N;
             next fetch returns the following row.
           - absolute(-1): before first (rownumber = -1), no data consumed.
@@ -4504,8 +5178,6 @@ class Cursor:
                 f"Cannot move backward by {value} rows on a forward-only cursor",
             )
 
-        row_data: list[Any] = []
-
         # Absolute positioning not supported with forward-only cursors
         if mode == "absolute":
             raise NotSupportedError(
@@ -4518,20 +5190,31 @@ class Cursor:
                 if value == 0:
                     return
 
-                # For forward-only cursors, use multiple SQL_FETCH_NEXT calls
-                # This matches pyodbc's approach for skip operations
-                for i in range(value):
-                    ret = ddbc_bindings.DDBCSQLFetchScroll(
-                        self.hstmt, ddbc_sql_const.SQL_FETCH_NEXT.value, 0, row_data
-                    )
-                    if ret == ddbc_sql_const.SQL_NO_DATA.value:
+                # callproc() buffered this result and already drained its native rows.
+                procedure_rows: deque[list[Any]] | None = getattr(self, "_procedure_rows", None)
+                if procedure_rows is not None:
+                    if value > len(procedure_rows):
+                        procedure_rows.clear()
                         raise IndexError(
                             "Cannot scroll to specified position: end of result set reached"
                         )
+                    for _ in range(value):
+                        procedure_rows.popleft()
+                else:
+                    # Select logical rows without materializing pending Arrow payloads.
+                    for i in range(value):
+                        ret = ddbc_bindings.DDBCSQLFetch(self.hstmt)
+                        check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
+                        if ret == ddbc_sql_const.SQL_NO_DATA.value:
+                            raise IndexError(
+                                "Cannot scroll to specified position: end of result set reached"
+                            )
 
                 # Update position tracking
                 self._rownumber = self._rownumber + value
                 self._next_row_index = self._rownumber + 1
+                if procedure_rows is not None:
+                    self.rowcount = self._next_row_index
                 logger.debug(
                     "scroll: Scroll complete - new_rownumber=%d, next_row_index=%d",
                     self._rownumber,
@@ -4602,6 +5285,7 @@ class Cursor:
         ):
             self.messages.extend(ddbc_bindings.DDBCSQLGetAllDiagRecords(stmt_handle))
 
+    @uncancellable_cursor_operation
     def tables(
         self,
         table: str | None = None,
@@ -4661,6 +5345,42 @@ class Cursor:
             logger.error(f"Error executing tables query: {e}")
             raise
 
+    @staticmethod
+    def _validate_bulkcopy_vectors(
+        rows: Iterable[tuple[Any, ...]],
+    ) -> Iterator[tuple[Any, ...]]:
+        for row in rows:
+            if any(type(value) is Vector for value in row):
+                raise NotSupportedError(
+                    driver_error="Vector bulk copy requires the developing pycore vector contract",
+                    ddbc_error="No vector serialization is performed by the Python wrapper",
+                )
+            yield row
+
+    def _next_procedure_result(self) -> bool:
+        self._json_decode_indices = ()
+        self._cached_column_map = None
+        self._cached_column_map_lower = None
+        self._cached_converter_map = None
+        self._cached_converters_generation = -1
+        self._uuid_str_indices = None
+        self._clear_rownumber()
+        if not self._procedure_results:
+            self.description = None
+            self._column_sql_types = None
+            self._procedure_rows = deque()
+            self.rowcount = -1
+            return False
+        metadata, rows, rowcount = self._procedure_results.popleft()
+        self._initialize_description(metadata)
+        self._procedure_rows = deque(rows)
+        self.rowcount = rowcount
+        if self.description:
+            self._reset_rownumber()
+            self._uuid_str_indices = self._compute_uuid_str_indices()
+        return True
+
+    @uncancellable_cursor_operation
     def callproc(
         self, procname: str, parameters: Optional[Sequence[Any]] = None
     ) -> Optional[Sequence[Any]]:
@@ -4675,13 +5395,50 @@ class Cursor:
             A sequence containing the result parameters (input parameters unchanged,
             output parameters with their new values)
 
-        Raises:
-            NotSupportedError: This method is not yet implemented
+        Vector outputs use OutputParameter(SQL_SS_VECTOR, dimensions, subtype) or
+        InputOutputParameter(Vector(...)). Results are buffered so output values
+        are available on return; fetch methods and nextset() expose those results.
+        procname may be 1-3 parts; parts may already be bracket-quoted.
+        Use execute() to pass table-valued parameters.
         """
-        raise NotSupportedError(
-            driver_error="callproc() is not yet implemented",
-            ddbc_error="Stored procedure calls are not currently supported",
-        )
+        self._check_closed()
+        self._execution_json_output = self._json_output
+        self._executing = True
+        try:
+            if not isinstance(procname, str) or not procname or "\0" in procname:
+                raise ValueError("procname must be a non-empty procedure name")
+            name = _quote_procedure_name(procname)
+            if isinstance(parameters, (str, bytes, bytearray)):
+                raise TypeError("parameters must be a sequence of parameter values")
+            values = list(parameters) if parameters is not None else []
+            if any(isinstance(value, TableValuedParameter) for value in values):
+                raise NotSupportedError(
+                    "callproc() does not support table-valued parameters",
+                    "Use execute() for statements that pass table-valued parameters",
+                )
+            query = "{CALL " + name + "(" + ",".join("?" for _ in values) + ")}"
+            self._soft_reset_cursor()
+            self.messages = []
+            if self._cached_decoding_generation != self._connection._decoding_generation:
+                self._refresh_decoding_cache()
+            self.last_executed_stmt = ""
+            self.is_stmt_prepared = [False]
+            outputs, results = ddbc_bindings.DDBCCallProc(
+                self.hstmt,
+                query,
+                values,
+                self._get_encoding_settings(),
+                self.messages,
+                self._cached_char_encoding,
+                self._cached_wchar_encoding,
+                self._cached_char_ctype,
+            )
+            self._reset_inputsizes()
+            self._procedure_results = deque(results)
+            self._next_procedure_result()
+            return outputs
+        finally:
+            self._executing = False
 
     def setoutputsize(self, size: int, column: Optional[int] = None) -> None:
         """
