@@ -129,7 +129,7 @@ jobs:
       set -euo pipefail
       rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       python -m pip install --no-deps --require-hashes -r "$(buildRequirements)"
-      python -m pip install --config-settings=build-args=--locked -r eng/requirements-async-entra.txt
+      python -m pip install -r eng/requirements-async-entra.txt
     displayName: 'Build pinned test-only mock TDS server and install async test dependencies'
 
   - bash: |
