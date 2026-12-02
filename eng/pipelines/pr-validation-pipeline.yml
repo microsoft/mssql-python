@@ -134,7 +134,7 @@ jobs:
   - bash: |
       set -euo pipefail
       python -m pip install --no-deps --require-hashes -r "$(buildRequirements)"
-      python -m pip install --config-settings=build-args=--locked -r eng/requirements-async-entra.txt
+      python -m pip install -r eng/requirements-async-entra.txt
     displayName: 'Install async authentication test dependencies'
 
   - bash: |
