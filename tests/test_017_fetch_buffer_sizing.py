@@ -5,6 +5,7 @@
 
 import ctypes as ct
 import gc
+import mmap
 import os
 from pathlib import Path
 import subprocess
@@ -23,10 +24,12 @@ _POINTER_NAMES = (
     "SQLDescribeCol_ptr",
     "SQLFreeHandle_ptr",
     "SQLFetch_ptr",
+    "SQLGetData_ptr",
 )
 
 _RETAINED_CASES = (
     "persistent-unbind-failure",
+    "paged-unbind-failure",
     "persistent-rows-fetched-failure",
     "rowset-reset-failure",
     "partial-bind-cleanup-failure",
@@ -56,6 +59,7 @@ def test_checked_fetch_buffer_preconditions(item_size, terminator):
         "initial-boundary",
         "growth",
         "wide",
+        "sparse-pages",
         "unicode",
         "narrow",
         "mixed",
@@ -68,6 +72,7 @@ def test_checked_fetch_buffer_preconditions(item_size, terminator):
         "bind-failure",
         "partial-bind-failure",
         "persistent-unbind-failure",
+        "paged-unbind-failure",
         "persistent-rows-fetched-failure",
         "rowset-reset-failure",
         "partial-bind-cleanup-failure",
@@ -108,6 +113,31 @@ def test_fetchall_buffer_contract(conn_str, case):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def _resident_pages(address, length):
+    page = mmap.PAGESIZE
+    start = address - address % page
+    count = (address + length - start + page - 1) // page
+    if sys.platform == "win32":
+
+        class PageInfo(ct.Structure):
+            _fields_ = [("address", ct.c_void_p), ("flags", ct.c_size_t)]
+
+        pages = (PageInfo * count)()
+        for i, entry in enumerate(pages):
+            entry.address = start + i * page
+        query = ct.WinDLL("psapi", use_last_error=True).QueryWorkingSetEx
+        query.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_ulong]
+        if not query(ct.c_void_p(-1), pages, ct.sizeof(pages)):
+            raise ct.WinError(ct.get_last_error())
+        return sum(entry.flags & 1 for entry in pages), count
+    flags = (ct.c_ubyte * count)()
+    query = ct.CDLL(None, use_errno=True).mincore
+    query.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p]
+    if query(start, count * page, flags) != 0:
+        raise OSError(ct.get_errno(), "mincore")
+    return sum(value & 1 for value in flags), count
+
+
 def _run_case(case):
     addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
     library = ct.CDLL(str(Path(ddbc_bindings.module.__file__).resolve()))
@@ -122,6 +152,8 @@ def _run_case(case):
     original_addresses = {}
     callbacks = []
     bindings = []
+    residency = []
+    text_binding = None
     rowsets = []
     fetches = []
     events = []
@@ -148,10 +180,12 @@ def _run_case(case):
         pointer.value = ct.cast(callback, ct.c_void_p).value
 
     def bind(original, handle, col, ctype, data, length, indicator):
-        nonlocal statement
+        nonlocal statement, text_binding
         statement = handle
         bindings.append((col, ctype, length))
         events.append("bind")
+        if case in ("sparse-pages", "paged-unbind-failure") and col == 2:
+            text_binding = (data, length)
         if case == "bind-failure" and fetches:
             return -2
         if (
@@ -188,6 +222,7 @@ def _run_case(case):
                 return -2
             if case in (
                 "persistent-unbind-failure",
+                "paged-unbind-failure",
                 "fetchmany-cleanup-failure",
                 "parent-cleanup-failure",
             ):
@@ -205,11 +240,22 @@ def _run_case(case):
     def fetch(original, handle, orientation, offset):
         fetches.append(current_size)
         events.append("fetch")
+        if text_binding is not None and not residency:
+            data, stride = text_binding
+            # Query residency without reading the data (a read would touch the pages).
+            try:
+                residency.append(_resident_pages(data, stride * current_size))
+            except OSError as exc:
+                residency.append(exc)  # ctypes callbacks cannot propagate exceptions.
         return original(handle, orientation, offset)
 
     def arrow_fetch(original, handle):
         fetches.append(current_size)
         return original(handle)
+
+    def get_data(original, *args):
+        events.append("get-data")
+        return original(*args)
 
     def describe(original, handle, col, name, capacity, actual, dtype, size, scale, nullable):
         result = original(handle, col, name, capacity, actual, dtype, size, scale, nullable)
@@ -231,7 +277,15 @@ def _run_case(case):
             connection.setdecoding(ms.SQL_CHAR, encoding="cp1252", ctype=ms.SQL_CHAR)
         columns = ["CAST('x' AS varchar(32))"]
         expected = ["x"]
-        if case in ("wide", "narrow"):
+        if case == "paged-unbind-failure":
+            columns = ["CAST('x' AS varchar(8000))"]
+        elif case == "sparse-pages":
+            columns = [
+                "CAST(CASE WHEN a.n+10*b.n+100*c.n+1000*e.n=101 THEN REPLICATE('x',8000) "
+                "ELSE 'x' END AS varchar(8000))"
+            ] * 8
+            expected = ["x"] * 8
+        elif case in ("wide", "narrow"):
             columns = [
                 "CAST(REPLICATE(CAST(NCHAR(233) AS nvarchar(max)), 8000) "
                 "COLLATE Latin1_General_100_BIN2 AS varchar(8000))"
@@ -295,6 +349,12 @@ def _run_case(case):
                 install("SQLFreeHandle_ptr", [ct.c_short, ct.c_void_p], free_handle)
                 if case == "arrow-cleanup-failure":
                     install("SQLFetch_ptr", [ct.c_void_p], arrow_fetch)
+                if case == "sparse-pages":
+                    install(
+                        "SQLGetData_ptr",
+                        [ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_void_p, sql_len, ct.c_void_p],
+                        get_data,
+                    )
                 install("SQLFetchScroll_ptr", [ct.c_void_p, ct.c_short, sql_len], fetch)
                 install(
                     "SQLDescribeCol_ptr",
@@ -351,6 +411,8 @@ def _run_case(case):
                         lifetime = ddbc_bindings.module._test_retained_binding_storage(cursor.hstmt)
                         gc.collect()
                         assert lifetime(), "ODBC still holds pointers into this native storage"
+                        if case == "paged-unbind-failure":
+                            assert ct.string_at(text_binding[0], 2) == "x".encode("utf-16le")
                     if case == "parent-cleanup-failure":
                         cursor.close()
                         gc.collect()
@@ -360,7 +422,18 @@ def _run_case(case):
                         assert not lifetime(), "successful disconnect must release the storage"
                 else:
                     rows = cursor.fetchall()
-                    assert [tuple(row) for row in rows] == [(i, *expected) for i in range(count)]
+                    if case == "sparse-pages":
+                        assert "get-data" not in events
+                        assert len(rows) == count
+                        for i, row in enumerate(rows):
+                            assert tuple(row) == (i, *(["x" * 8000] * 8 if i == 101 else expected))
+                        assert len(residency) == 1 and not isinstance(residency[0], OSError)
+                        resident, available = residency[0]
+                        assert resident < available // 4, residency
+                    else:
+                        assert [tuple(row) for row in rows] == [
+                            (i, *expected) for i in range(count)
+                        ]
                     assert cursor.fetchall() == []
             finally:
                 for name, address in original_addresses.items():
