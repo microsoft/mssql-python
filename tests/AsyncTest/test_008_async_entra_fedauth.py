@@ -8,6 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
+if sys.platform == "win32":
+    pytest.skip(
+        "Native FedAuth coverage is deferred on Windows: the pinned mock server's TDS 7.4 "
+        "TLS fails before token acquisition. Windows runs test_002_async_connection.py "
+        "authentication contract tests instead.",
+        allow_module_level=True,
+    )
+
 mock_tds = pytest.importorskip("mssql_mock_tds", exc_type=ImportError)
 aio = pytest.importorskip("azure.identity.aio", exc_type=ImportError)
 pytest.importorskip("aiohttp", exc_type=ImportError)

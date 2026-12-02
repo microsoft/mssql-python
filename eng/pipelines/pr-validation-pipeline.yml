@@ -85,7 +85,7 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
     RUSTUP_TOOLCHAIN: '1.95'
     CARGO_BUILD_JOBS: '2'
-  displayName: 'Async Entra native FedAuth regressions'
+  displayName: 'Async Entra authentication regressions'
   timeoutInMinutes: 45
   pool:
     vmImage: '$(imageName)'
@@ -128,9 +128,14 @@ jobs:
   - bash: |
       set -euo pipefail
       rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
+    displayName: 'Install Rust for the native FedAuth mock server'
+
+  - bash: |
+      set -euo pipefail
       python -m pip install --no-deps --require-hashes -r "$(buildRequirements)"
       python -m pip install --config-settings=build-args=--locked -r eng/requirements-async-entra.txt
-    displayName: 'Build pinned test-only mock TDS server and install async test dependencies'
+    displayName: 'Install async authentication test dependencies'
 
   - bash: |
       set -euo pipefail
@@ -156,16 +161,25 @@ jobs:
       python -c "import aiohttp, azure.identity.aio, mssql_mock_tds"
       python eng/scripts/mssql_python_rs.py --verify
       python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
+    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
     displayName: 'Gate native FedAuth login, ownership, failure, cancellation, and timeout'
+
+  - bash: |
+      set -euo pipefail
+      python -c "import aiohttp, azure.identity.aio"
+      python eng/scripts/mssql_python_rs.py --verify
+      python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
+    condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
+    displayName: 'Gate Windows async authentication contracts (native FedAuth deferred)'
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
     inputs:
       testResultsFiles: 'async-entra-test-results.xml'
-      testRunTitle: 'Async Entra native FedAuth ($(Agent.OS), Python 3.12)'
+      testRunTitle: 'Async Entra authentication ($(Agent.OS), Python 3.12)'
       failTaskOnFailedTests: true
       failTaskOnMissingResultsFile: true
-    displayName: 'Publish native FedAuth regression results'
+    displayName: 'Publish async authentication regression results'
 
 - job: CodeQLAnalysis
   timeoutInMinutes: 90

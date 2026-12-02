@@ -204,13 +204,20 @@ until credential tasks settle. Async cancellation propagates as
 
 Regular pytest jobs run mocked authentication contract tests and local SQL Server
 query integration tests using `DB_CONNECTION_STRING`, like synchronous testing.
-A dedicated Linux, Windows, and macOS/Python 3.12 `AsyncEntraNative` matrix also runs the real
-mssql-python → py-core FedAuth connection path against a mock TDS server, mocking
+A dedicated Python 3.12 `AsyncEntraNative` matrix runs authentication regressions
+on Linux, Windows, and macOS. Linux/macOS exercise the real mssql-python → py-core
+FedAuth connection path against a mock TDS server, mocking
 only the Azure credentials. It verifies built-in modes, custom providers, scope
 and tenant forwarding, ownership, acquisition/cleanup failures, cancellation,
 login timeout, and concurrent identity isolation. Neither approach needs Azure
 credentials or changes to synchronous execution or pooling, but neither proves
 that a real Azure identity can log in.
+
+Windows runs the authentication contract tests instead. Native FedAuth coverage
+is explicitly deferred there because the pinned mock server's TDS 7.4 TLS
+handshake fails before token acquisition; upstream documents the
+[Windows mock-server TLS limitation](https://github.com/microsoft/mssql-rs/commit/74973a86e70840fcf9bb87f8a46e6df4777fa8f9).
+This defers mock-server test coverage, not the Windows async authentication API.
 
 The test-only mock server is built from an immutable mssql-rs revision listed in
 `eng/requirements-async-entra.txt`; no py-core source changes are needed. With a
@@ -222,13 +229,17 @@ RUSTUP_TOOLCHAIN=1.95 python -m pip install --config-settings=build-args=--locke
 python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v
 ```
 
-On Windows PowerShell, set `$env:RUSTUP_TOOLCHAIN = "1.95"` before running the
-same `python -m pip install` command without the Bash environment prefix.
+On Windows, Rust and the mock server are not required for the contract tests:
 
-Tests generate short-lived TLS certificates in pytest's temporary directories:
-PKCS#12 on Windows and PEM on Linux/macOS.
+```powershell
+python -m pip install -r eng/requirements-async-entra.txt
+python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v
+```
+
+Native tests generate short-lived TLS certificates in pytest's temporary directories.
 Other jobs skip this module when its optional mock-server/Azure dependencies are
-absent; each dedicated matrix leg installs and checks those dependencies before
+absent; Windows explicitly skips it for the known TLS limitation. Each dedicated
+matrix leg installs and checks the dependencies for its chosen test suite before
 pytest, so missing dependencies fail that leg rather than silently skipping coverage.
 
 To run the opt-in live authentication tests, set
