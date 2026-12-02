@@ -40,8 +40,12 @@ def build_async_connection_context(connection_str: str, timeout: int) -> dict[st
         )
 
     context = connstr_to_pycore_params(params, strict=True)
-    if authentication.lower() == "activedirectorymanagedidentity":
-        context["authentication"] = "ActiveDirectoryMSI"
+    if "authentication" in context:
+        context["authentication"] = (
+            "ActiveDirectoryMSI"
+            if authentication.lower() == "activedirectorymanagedidentity"
+            else authentication
+        )
     context["application_name"] = _resolve_app_name(context.get("application_name"))
     if timeout > 0:
         context["connect_timeout"] = timeout
