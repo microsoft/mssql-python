@@ -159,16 +159,14 @@ jobs:
   - bash: |
       set -euo pipefail
       python -c "import aiohttp, azure.identity.aio, mssql_mock_tds"
-      python eng/scripts/mssql_python_rs.py --verify
-      python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
     condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
     displayName: 'Gate native FedAuth login, ownership, failure, cancellation, and timeout'
 
   - bash: |
       set -euo pipefail
       python -c "import aiohttp, azure.identity.aio"
-      python eng/scripts/mssql_python_rs.py --verify
-      python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
     condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
     displayName: 'Gate Windows async authentication contracts (native FedAuth deferred)'
 
