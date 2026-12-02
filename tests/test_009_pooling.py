@@ -3963,6 +3963,7 @@ class TestNativeTokenFactory:
         import time
 
         from mssql_python import ddbc_bindings
+        from mssql_python.auth import AADAuth
 
         # ConstantsDDBC.SQL_COPT_SS_ACCESS_TOKEN — the attr id the C++ scans for.
         SQL_COPT_SS_ACCESS_TOKEN = 1256
@@ -3977,7 +3978,9 @@ class TestNativeTokenFactory:
                 return {}, near_expiry
             # Refresh on checkout: hand back a token so extractAccessToken()
             # iterates its loop body and pulls the bytes out.
-            return {SQL_COPT_SS_ACCESS_TOKEN: b"rotated-token-bytes"}, near_expiry
+            return {
+                SQL_COPT_SS_ACCESS_TOKEN: AADAuth.get_token_struct("rotated-token")
+            }, near_expiry
 
         pool_key = conn_str + "\x00mssql_test_token_bytes"
 
