@@ -87,6 +87,20 @@ pytest log to distinguish a first-pass success from a recovered failure.
 Collection errors are not retried, and a case that fails all four attempts
 still fails the run. Local pytest runs do not retry by default.
 
+### Arrow allocation-budget stress tests
+
+The large-dataset Arrow native allocation-budget tests use the `stress` marker
+and are excluded from default pytest runs, including PR validation. The scheduled
+or manually triggered stress pipeline runs these cases on Windows and Linux and
+publishes separate JUnit results. Lightweight LOB-probe and wide-schema checks
+remain in the default suite.
+
+To run the budget cases locally with `DB_CONNECTION_STRING` configured:
+
+```console
+python -m pytest tests/test_004_cursor_arrow.py -v -m stress -k native_budget
+```
+
 ### Install Local Formatting Hooks
 
 From the repository root, with your Python 3.10+ development virtual environment
