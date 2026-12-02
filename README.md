@@ -225,7 +225,7 @@ native extension build and a working Rust 1.95 toolchain (plus OpenSSL developme
 libraries on Linux/macOS):
 
 ```bash
-RUSTUP_TOOLCHAIN=1.95 python -m pip install --config-settings=build-args=--locked -r eng/requirements-async-entra.txt
+RUSTUP_TOOLCHAIN=1.95 python -m pip install -r eng/requirements-async-entra.txt
 python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v
 ```
 
