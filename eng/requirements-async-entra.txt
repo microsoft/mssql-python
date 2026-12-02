@@ -1,0 +1,7 @@
+# Test-only FedAuth server from the immutable source revision containing mssql-rs#805.
+pytest
+pytest-asyncio
+pytest-rerunfailures
+azure-identity>=1.25.3
+aiohttp>=3.12
+mssql-mock-tds @ git+https://github.com/microsoft/mssql-rs.git@f20124fdd032a2ac9f8327e869f461befc216c37#subdirectory=mssql-mock-tds-py

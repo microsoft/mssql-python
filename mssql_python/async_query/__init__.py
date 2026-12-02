@@ -15,6 +15,7 @@ Warning:
 from typing import Any
 
 from ._native import load_py_core
+from .async_connection import AsyncTokenProvider as AsyncTokenProvider
 from .async_connection import _AsyncConnection as _AsyncConnection
 from .async_cursor import _AsyncCursor as _AsyncCursor
 from .exception_translator import (
@@ -65,6 +66,7 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "AsyncTokenProvider",
     "DataError",
     "DatabaseError",
     "Error",
