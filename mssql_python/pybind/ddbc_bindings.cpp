@@ -6138,7 +6138,7 @@ SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Meta
                 case SQL_SS_VECTOR: {
                     if constexpr (std::is_same_v<Metadata, py::list>) {
                         const auto& elements = buffers.realBuffers[col - 1];
-                        const auto metadata = columnNames[col - 1].template cast<py::dict>();
+                        const py::dict metadata = columnNames[col - 1].template cast<py::dict>();
                         const int subtype = metadata["DecimalDigits"].cast<int>();
                         ValidateVectorShape(elements.size(), subtype);
                         py::tuple values(elements.size());
