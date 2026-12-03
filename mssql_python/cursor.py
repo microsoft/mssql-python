@@ -2201,25 +2201,7 @@ class Cursor:
         reset_cursor: bool = True,
         retry_policy: Optional[retry.RetryPolicy] = None,
     ) -> Cursor:
-        """Prepare and execute a synchronous database operation."""
-        return self._execute(
-            operation,
-            *parameters,
-            use_prepare=use_prepare,
-            reset_cursor=reset_cursor,
-            retry_policy=retry_policy,
-        )
-
-    def _execute(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
-        self,
-        operation: str,
-        *parameters: Any,
-        use_prepare: bool = True,
-        reset_cursor: bool = True,
-        retry_policy: Optional[retry.RetryPolicy] = None,
-    ) -> "Cursor":
-        """
-        Prepare and execute a database operation (query or command).
+        """Prepare and execute a synchronous database operation.
 
         Note:
             Statement retry, when a ``retry_policy`` is active, works as follows. A retried
@@ -2238,9 +2220,12 @@ class Cursor:
             Autocommit on does not make the statement exactly once. A stored procedure or a
             multi statement batch commits each statement as it goes, so work that completed
             before the failure runs again, and a query timeout can land after the server
-            committed the statement but before the client saw it. Callers who need exactly
-            once keep autocommit off and retry the whole transaction themselves. A
-            transaction opened in SQL text (BEGIN TRANSACTION or SET IMPLICIT_TRANSACTIONS
+            committed the statement but before the client saw it. Keeping autocommit off and
+            retrying the whole transaction in the application avoids replaying part of a
+            transaction, but it is not exactly once either: when the acknowledgement of a
+            commit is lost the transaction may have committed, so a write that must not repeat
+            needs an idempotency key, or a check of what was committed, before it runs again.
+            A transaction opened in SQL text (BEGIN TRANSACTION or SET IMPLICIT_TRANSACTIONS
             ON) while autocommit is on is invisible to the driver.
 
             Only codes accepted by ``RetryPolicy.is_retriable_on_same_connection()`` are
@@ -2287,6 +2272,32 @@ class Cursor:
 
         Raises:
             TypeError: If ``retry_policy`` is neither None nor a ``RetryPolicy``.
+        """
+        return self._execute(
+            operation,
+            *parameters,
+            use_prepare=use_prepare,
+            reset_cursor=reset_cursor,
+            retry_policy=retry_policy,
+        )
+
+    def _execute(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+        self,
+        operation: str,
+        *parameters: Any,
+        use_prepare: bool = True,
+        reset_cursor: bool = True,
+        retry_policy: Optional[retry.RetryPolicy] = None,
+    ) -> "Cursor":
+        """
+        Prepare and execute a database operation (query or command).
+
+        Args:
+            operation: SQL query or command.
+            parameters: Sequence of parameters to bind.
+            use_prepare: Whether to use SQLPrepareW (default) or SQLExecDirectW.
+            reset_cursor: Whether to reset the cursor before execution.
+            retry_policy: See ``execute()``.
         """
         logger.debug(
             "execute: Starting - operation_length=%d, param_count=%d, use_prepare=%s",
