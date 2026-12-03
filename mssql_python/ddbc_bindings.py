@@ -8,8 +8,6 @@ module based on the current platform, architecture, and Python version.
 import os
 import importlib.util
 import sys
-import platform
-import sysconfig
 import warnings
 from typing import TYPE_CHECKING
 
@@ -79,7 +77,7 @@ def normalize_architecture(platform_name_param: str, architecture_param: str) ->
 
     if platform_name_param == "darwin":
         # For macOS, return runtime architecture
-        return platform.machine().lower()
+        return get_interpreter_architecture(platform_name_param)
 
     if platform_name_param == "linux":
         arch_map = {
@@ -123,8 +121,12 @@ def get_interpreter_architecture(platform_name_param: str) -> str:
         str: Lower case architecture string accepted by normalize_architecture()
     """
     if platform_name_param == "windows":
+        import sysconfig
+
         # 'win-amd64' -> 'amd64', 'win-arm64' -> 'arm64', 'win32' -> 'win32'
         return sysconfig.get_platform().lower().removeprefix("win-")
+    import platform
+
     return platform.machine().lower()
 
 
@@ -215,7 +217,13 @@ def find_module_path(
 # Get current Python version and architecture
 python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
 
-platform_name = platform.system().lower()
+if sys.platform == "win32":
+    # The interpreter already identifies Windows; platform.system() also probes the host.
+    platform_name = "windows"
+else:
+    import platform
+
+    platform_name = platform.system().lower()
 architecture = get_module_architecture(platform_name)
 
 # Validate supported platforms

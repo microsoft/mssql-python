@@ -21,6 +21,36 @@ from mssql_python.ddbc_bindings import (
 )
 
 
+def test_default_import_does_not_load_optional_feature_dependencies():
+    program = """
+import builtins
+import sys
+
+sys.path.insert(0, sys.argv[1])
+original_import = builtins.__import__
+optional = {"logging.handlers", "hashlib", "random"}
+if sys.platform == "win32":
+    optional.add("platform")
+requests = []
+
+def observe(name, globals=None, *args, **kwargs):
+    if name in optional and globals and globals.get("__name__", "").startswith("mssql_python."):
+        requests.append(name)
+    return original_import(name, globals, *args, **kwargs)
+
+builtins.__import__ = observe
+try:
+    import mssql_python
+finally:
+    builtins.__import__ = original_import
+assert not requests, requests
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", program, str(Path(__file__).resolve().parents[1])],
+        check=True,
+    )
+
+
 def test_native_typing_exports_match_extension() -> None:
     from mssql_python import ddbc_bindings
 

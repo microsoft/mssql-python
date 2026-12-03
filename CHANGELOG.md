@@ -18,6 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   size, issuing extra fetches, or truncating later full-width values (#455).
   Full declared-width address space is still required, as is the corresponding
   Windows commit charge. LOB streaming is unchanged.
+- Ordinary connections no longer import file logging, token hashing, or retry
+  jitter dependencies until those features are used. On Windows the driver
+  also selects its binary from the interpreter's architecture without probing
+  the host OS for its name.
 - Batch fetch cleanup failures retire the statement and retain native column,
   indicator, and rows-fetched storage until successful statement release or
   connection disconnect, including partially rebound batches.

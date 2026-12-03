@@ -4,9 +4,7 @@ Licensed under the MIT license.
 This module handles authentication for the mssql_python package.
 """
 
-import hashlib
 import inspect
-import platform
 import struct
 import sys
 import threading
@@ -426,6 +424,8 @@ class ServicePrincipalAuth:
 
         # Hash once at factory-creation time; client_secret is fixed for the
         # lifetime of the closure so there is no need to recompute per call.
+        import hashlib
+
         secret_hash = hashlib.sha256(client_secret.encode("utf-8")).hexdigest()
 
         def _factory(spn: str, sts_url: str, _auth_method: str) -> bytes:
@@ -559,7 +559,7 @@ def process_auth_parameters(parsed_params: Dict[str, str]) -> Optional[str]:
         return None
 
     # On Windows, Interactive auth is handled natively by the ODBC driver.
-    if auth_type == _AuthInternal.INTERACTIVE and platform.system().lower() == "windows":
+    if auth_type == _AuthInternal.INTERACTIVE and sys.platform == "win32":
         logger.debug("process_auth_parameters: Windows platform - using native AADInteractive")
         return None
 
@@ -603,7 +603,7 @@ def get_auth_token_info(
     if not auth_type:
         return None
 
-    if auth_type == _AuthInternal.INTERACTIVE and platform.system().lower() == "windows":
+    if auth_type == _AuthInternal.INTERACTIVE and sys.platform == "win32":
         logger.debug("get_auth_token_info: Windows interactive auth - delegating to native handler")
         return None
 
@@ -626,6 +626,8 @@ def compute_token_identity(token_struct: Optional[bytes]) -> Optional[str]:
     """
     if not token_struct:
         return None
+    import hashlib
+
     return "tok:" + hashlib.sha256(token_struct).hexdigest()
 
 
