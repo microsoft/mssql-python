@@ -1528,7 +1528,7 @@ def test_bulk_json_native_snapshots_and_mutable_legacy_cells(json_bulk_connectio
             cursor.execute(f"DROP TABLE {table}")
 
 
-def test_bulk_json_native_mapping_and_wrong_destination(qualified_bulk_runtime, conn_str):
+def test_bulk_json_native_mapping_and_wrong_destination(json_bulk_runtime, conn_str):
     table = "json_bulk_mapping_" + uuid.uuid4().hex
     with connect(conn_str, autocommit=True) as connection, connection.cursor() as cursor:
         cursor.execute(f"CREATE TABLE {table} (id INT, doc NVARCHAR(MAX))")
@@ -1549,7 +1549,7 @@ def test_bulk_json_native_mapping_and_wrong_destination(qualified_bulk_runtime, 
 
 
 @pytest.mark.parametrize("value", [Json("{}"), "{}"], ids=["typed-json", "text"])
-def test_bulk_json_native_rejects_later_list_row(qualified_bulk_runtime, conn_str, value):
+def test_bulk_json_native_rejects_later_list_row(json_bulk_runtime, conn_str, value):
     table = "json_bulk_row_shape_" + uuid.uuid4().hex
     tail_consumed = []
 

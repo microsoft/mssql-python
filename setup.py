@@ -183,7 +183,7 @@ setup(
         f"mssql-python-rs=={_read_mssql_python_rs_version()}",
     ],
     extras_require={
-        "pyarrow": ["pyarrow>=21.0.0"],
+        "pyarrow": ["pyarrow>=14.0.0"],
     },
     classifiers=[
         "Operating System :: Microsoft :: Windows",

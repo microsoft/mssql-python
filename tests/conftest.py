@@ -85,15 +85,20 @@ def cursor(db_connection):
 
 
 @pytest.fixture
-def qualified_bulk_runtime():
+def json_bulk_runtime(monkeypatch):
+    """Exercise candidate runtimes without enabling the bridge in production."""
     from mssql_python import cursor as cursor_module
 
-    if not cursor_module._BULKCOPY_JSON_RUNTIME_QUALIFIED:
-        pytest.skip("Requires a runtime qualified for JSON bulk and fail-fast source handling")
+    core = pytest.importorskip("mssql_py_core")
+    if not hasattr(core, "BulkCopyJson"):
+        pytest.skip("Installed Rust runtime has no JSON bulk carrier")
+    # Carrier presence admits the runtime to the tests, not to production.
+    # The source-failure cases must still verify its fail-fast behavior.
+    monkeypatch.setattr(cursor_module, "_BULKCOPY_JSON_RUNTIME_QUALIFIED", True)
 
 
 @pytest.fixture
-def json_bulk_connection(qualified_bulk_runtime, conn_str):
+def json_bulk_connection(json_bulk_runtime, conn_str):
     from mssql_python import ProgrammingError
 
     if not conn_str:

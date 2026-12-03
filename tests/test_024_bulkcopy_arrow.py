@@ -42,7 +42,7 @@ SAMPLE_TOKEN = secrets.token_hex(44)
 @pytest.mark.parametrize("good_rows", [0, 1, 2, 3, 4])
 @LIVE_DB
 def test_bulk_source_failure_preserves_committed_batches(
-    qualified_bulk_runtime, conn_str, kind, batch_size, good_rows
+    json_bulk_runtime, conn_str, kind, batch_size, good_rows
 ):
     from mssql_python import connect
 
@@ -93,7 +93,7 @@ def test_bulk_source_failure_preserves_committed_batches(
 
 
 def _json_arrow_types():
-    if not hasattr(pa, "json_"):
+    if int(pa.__version__.split(".")[0]) < 21:
         return []
     return [
         pa.string(),
@@ -105,11 +105,17 @@ def _json_arrow_types():
     ]
 
 
+@pytest.fixture
+def json_arrow_connection(json_bulk_connection):
+    pytest.importorskip("pyarrow", minversion="21.0.0")
+    return json_bulk_connection
+
+
 @pytest.mark.parametrize("arrow_type", _json_arrow_types())
 @pytest.mark.parametrize(
     "producer", ["table", "batch", "reader", "iterable", "c_array", "c_stream"]
 )
-def test_bulk_arrow_json_producers_slices_nulls(json_bulk_connection, arrow_type, producer):
+def test_bulk_arrow_json_producers_slices_nulls(json_arrow_connection, arrow_type, producer):
     table = "bulk_arrow_json_" + uuid.uuid4().hex
     values = ['{"text":"\\u03bb\\ud83d\\ude00"}', None]
     batch = pa.record_batch(
@@ -123,7 +129,7 @@ def test_bulk_arrow_json_producers_slices_nulls(json_bulk_connection, arrow_type
         "c_array": lambda: _CArrayOnly(batch),
         "c_stream": lambda: _CStreamOnly(pa.Table.from_batches([batch])),
     }[producer]()
-    with json_bulk_connection.cursor() as cursor:
+    with json_arrow_connection.cursor() as cursor:
         cursor.execute(f"CREATE TABLE {table} (doc JSON)")
         try:
             assert cursor.bulkcopy_arrow(table, source, keep_nulls=True)["rows_copied"] == 2
@@ -135,9 +141,9 @@ def test_bulk_arrow_json_producers_slices_nulls(json_bulk_connection, arrow_type
 
 @pytest.mark.parametrize("arrow_type", _json_arrow_types())
 @pytest.mark.parametrize("values", [[], [None, None]])
-def test_bulk_arrow_json_empty_and_null(json_bulk_connection, arrow_type, values):
+def test_bulk_arrow_json_empty_and_null(json_arrow_connection, arrow_type, values):
     table = "bulk_arrow_empty_" + uuid.uuid4().hex
-    with json_bulk_connection.cursor() as cursor:
+    with json_arrow_connection.cursor() as cursor:
         cursor.execute(f"CREATE TABLE {table} (doc JSON)")
         try:
             result = cursor.bulkcopy_arrow(
@@ -150,7 +156,7 @@ def test_bulk_arrow_json_empty_and_null(json_bulk_connection, arrow_type, values
 
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("drift", ["name", "storage", "extension"])
-def test_bulk_arrow_json_checks_later_reader_schema(json_bulk_connection, empty, drift):
+def test_bulk_arrow_json_checks_later_reader_schema(json_arrow_connection, empty, drift):
     table = "bulk_arrow_schema_" + uuid.uuid4().hex
     first = pa.record_batch({"doc": ["{}"]})
     field = pa.field(
@@ -162,7 +168,7 @@ def test_bulk_arrow_json_checks_later_reader_schema(json_bulk_connection, empty,
         [pa.array([] if empty else ["{}"], type=field.type)], schema=pa.schema([field])
     )
     source = pa.RecordBatchReader.from_batches(first.schema, [first, later])
-    with json_bulk_connection.cursor() as cursor:
+    with json_arrow_connection.cursor() as cursor:
         cursor.execute(f"CREATE TABLE {table} (doc JSON)")
         try:
             with pytest.raises(
@@ -175,9 +181,9 @@ def test_bulk_arrow_json_checks_later_reader_schema(json_bulk_connection, empty,
 
 
 @pytest.mark.parametrize("bad_text", ["123", "true", "null", "{"])
-def test_bulk_arrow_json_server_rejects_non_documents(json_bulk_connection, bad_text):
+def test_bulk_arrow_json_server_rejects_non_documents(json_arrow_connection, bad_text):
     table = "bulk_arrow_invalid_" + uuid.uuid4().hex
-    with json_bulk_connection.cursor() as cursor:
+    with json_arrow_connection.cursor() as cursor:
         cursor.execute(f"CREATE TABLE {table} (doc JSON)")
         try:
             with pytest.raises(RuntimeError):

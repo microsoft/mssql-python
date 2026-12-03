@@ -392,6 +392,11 @@ pinned; finding a `BulkCopyJson` symbol is not enough. On the current pin, publi
 `Json` cells remain untouched and only the core's exact mapped unsupported-`Json`
 diagnostic becomes `NotSupportedError`. Other errors propagate unchanged.
 
+Integration tests admit installed runtimes with `BulkCopyJson` and enable the
+bridge only within each test. The same selection runs the producer-failure and
+partial-commit tests; carrier presence alone does not qualify a runtime for
+production. CI records the exact selected Rust nightly and wheel hashes.
+
 With a qualified runtime, the bridge passes each mapped `Json` value's immutable
 serialized snapshot to the core without parsing or serializing it again.
 Unmapped cells are untouched, and bare string/dict/list conversions keep their
@@ -399,6 +404,14 @@ existing behavior. Rows are consumed lazily, without look-ahead or replay;
 mutable legacy cells may be reused between yields.
 
 JSON Arrow bulk input requires that qualified runtime and **PyArrow >= 21.0.0**.
+The general `[pyarrow]` extra retains its **14.0.0** minimum: ordinary Arrow
+fetching, including JSON output as `large_string()`, does not require 21.
+The JSON-input qualification minimum is 21 because PyArrow 19/20 JSON
+`string_view()` input failed in the Rust Arrow 55 importer; a Python-only Arrow
+round trip did not expose that failure. JSON Arrow tests therefore require 21.
+Unlike the typed-row bridge, `bulkcopy_arrow()` delegates directly to the
+installed Rust runtime; it does not enforce the JSON runtime or PyArrow minimum.
+Do not use JSON Arrow input with an unqualified runtime/PyArrow combination.
 It accepts serialized `string()`, `large_string()` and `string_view()` values,
 plain or wrapped in canonical `pa.json_()`. Struct, List and Dictionary JSON
 serialization is not supported. Mapped field names, storage types and logical

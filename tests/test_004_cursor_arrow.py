@@ -265,15 +265,31 @@ def test_arrow_native_budget_lossless_batches(conn_str, sql_type, method, column
     )
 
 
-@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
-@pytest.mark.parametrize("remaining", ["mixed", "fetchall", "arrow_reader"])
+@pytest.mark.parametrize(
+    "sql_type,remaining",
+    [
+        (sql_type, remaining)
+        for sql_type in ("nvarchar(4000)", "nvarchar(max)")
+        for remaining in ("mixed", "fetchall", "arrow_reader")
+    ]
+    + [("json", "mixed")],
+)
 def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining):
     """A quota boundary preserves the overflow row and the rest of its native rowset."""
+    if sql_type == "json":
+        _require_arrow_interposition()
     _run_arrow_budget_script(
         conn_str,
-        """
+        r"""
+        import ctypes
+        import json
+        from contextlib import ExitStack
+        from mssql_python import SQL_SS_JSON, ddbc_bindings
+
         sql_type = sys.argv[1]
         remaining = sys.argv[2]
+        is_json = sql_type == "json"
+        document = json.dumps({"text": "\u03bb\U0001f600" + "A" * 3970}, ensure_ascii=False)
         row_count = 8192
         extra = '''
             , CAST('123.45' AS DECIMAL(10,2)) amount
@@ -285,26 +301,62 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
         '''
         def check_row(row, expected):
             assert row[0] == expected
-            assert all(value == "A" * 4000 for value in row[1:10])
+            assert row[1] == (document if is_json else "A" * 4000)
+            assert all(value == "A" * 4000 for value in row[2:10])
             assert row[10] == Decimal("123.45")
             assert row[11] == date(2025, 1, 2)
             assert row[12] == UUID("58185E0D-3A91-44D8-BC46-7107217E0A6D")
-            assert row[13] == b"\\x01\\x02\\x03"
+            assert row[13] == b"\x01\x02\x03"
             assert row[14] is None
             assert row[15] is True
 
-        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    wide_query(sql_type, 9, count=row_count, identifiers=True, extra=extra)
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn, ExitStack() as restore:
+            if is_json:
+                # Only the JSON metadata is interposed; data and quota handling stay native.
+                callback = ctypes.WINFUNCTYPE if os.name == "nt" else ctypes.CFUNCTYPE
+                short_pointer = ctypes.POINTER(ctypes.c_short)
+                describe_type = callback(
+                    ctypes.c_short, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_void_p,
+                    ctypes.c_short, short_pointer, short_pointer,
+                    ctypes.POINTER(ctypes.c_size_t), short_pointer, short_pointer,
                 )
+                address = ddbc_bindings.module._arrow_test_pointer_addresses["SQLDescribeCol_ptr"]
+                describe_pointer = ctypes.c_void_p.from_address(address)
+                original_describe = describe_pointer.value
+                restore.callback(setattr, describe_pointer, "value", original_describe)
+                describe = describe_type(original_describe)
+
+                @describe_type
+                def describe_json(stmt, ordinal, name, size, name_length, data_type, width, scale, nullable):
+                    result = describe(stmt, ordinal, name, size, name_length, data_type, width, scale, nullable)
+                    if result in (0, 1) and ordinal == 2:
+                        data_type[0] = SQL_SS_JSON
+                        width[0] = 1
+                    return result
+
+                describe_pointer.value = ctypes.cast(describe_json, ctypes.c_void_p).value
+            with conn.cursor() as cur:
+                query = wide_query(
+                    "nvarchar(max)" if is_json else sql_type,
+                    9, count=row_count, identifiers=True, extra=extra,
+                )
+                if is_json:
+                    query = query.replace(
+                        "CAST(REPLICATE(N'A', 4000) AS nvarchar(max)) AS c0",
+                        "CAST(? AS nvarchar(max)) AS c0",
+                    )
+                    cur.execute(query, document)
+                    assert cur._column_sql_types[1] == SQL_SS_JSON
+                else:
+                    cur.execute(query)
                 first = cur.arrow_batch(8192)
                 n = first.num_rows
                 assert 0 < n < row_count
                 assert first.column(0).to_pylist() == list(range(1, n + 1))
+                if is_json:
+                    assert first.column(1).to_pylist() == [document] * n
                 del first
                 assert cur.arrow_batch(0).num_rows == 0
-                from mssql_python import ddbc_bindings
                 from mssql_python.constants import ConstantsDDBC
                 # Updating the timeout invalidates metadata, not pending result rows.
                 assert ddbc_bindings.DDBCSQLSetStmtAttr(
@@ -323,6 +375,8 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
                     n += 5
                     small = cur.arrow_batch(1)
                     assert small.column(0).to_pylist() == [n + 1]
+                    if is_json:
+                        assert small.column(1).to_pylist() == [document]
                     n += 1
                     del small, rows
                     rows = cur.fetchmany(100)
@@ -333,6 +387,8 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
                     del rows
                     rest = cur.arrow()
                     assert rest.column(0).to_pylist() == list(range(n + 1, row_count + 1))
+                    if is_json:
+                        assert rest.column(1).to_pylist() == [document] * (row_count - n)
                     del rest
                 elif remaining == "fetchall":
                     rows = cur.fetchall()
