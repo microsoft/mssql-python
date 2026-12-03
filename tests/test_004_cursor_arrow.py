@@ -212,6 +212,7 @@ def test_wide_lob_probe_respects_native_budget(conn_str):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 @pytest.mark.parametrize("method", ["arrow", "arrow_batch"])
 @pytest.mark.parametrize("columns", [7, 9])
@@ -265,6 +266,7 @@ def test_arrow_native_budget_lossless_batches(conn_str, sql_type, method, column
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize(
     "sql_type,remaining",
     [
@@ -416,6 +418,7 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 def test_arrow_native_budget_pending_scroll_skip(conn_str, sql_type):
     """Forward skips consume logical pending rows before advancing the driver."""
@@ -476,6 +479,7 @@ def test_arrow_native_budget_pending_scroll_skip(conn_str, sql_type):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
     """Raw Fetch/FetchScroll select rows; GetData reads the selected cached row."""
@@ -613,6 +617,7 @@ def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 def test_arrow_native_budget_pending_fetchall_after_raw_fetch(conn_str, sql_type):
     """Fetchall resumes after a raw fetch selects a pending row."""
@@ -647,6 +652,7 @@ def test_arrow_native_budget_pending_fetchall_after_raw_fetch(conn_str, sql_type
     )
 
 
+@pytest.mark.stress
 def test_arrow_native_budget_native_scroll_orientations(conn_str):
     """Driver-rejected forward-only orientations raise and leave the result untouched."""
     _run_arrow_budget_script(
@@ -687,6 +693,7 @@ def test_arrow_native_budget_native_scroll_orientations(conn_str):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("recovery", ["arrow_batch", "fetchone", "raw_fetch"])
 def test_arrow_native_budget_resumes_partial_lob(conn_str, recovery):
     """Resume SQLGetData when source growth, rather than Arrow growth, hits the budget."""
@@ -741,6 +748,7 @@ def test_arrow_native_budget_resumes_partial_lob(conn_str, recovery):
     )
 
 
+@pytest.mark.stress
 def test_arrow_native_budget_single_row_recovery(conn_str):
     """A row that cannot coexist with its Arrow output stays available to row-wise fetches."""
     _run_arrow_budget_script(
@@ -791,6 +799,7 @@ def test_arrow_native_budget_single_row_recovery(conn_str):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 @pytest.mark.parametrize(
     "operation", ["execute", "nextset", "close", "reader_close", "connection_close"]
@@ -833,6 +842,7 @@ def test_arrow_native_budget_pending_reset_cleanup(conn_str, sql_type, operation
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 @pytest.mark.parametrize("autocommit", [0, 1])
 def test_arrow_native_budget_pending_set_attr_autocommit(conn_str, sql_type, autocommit):
@@ -873,6 +883,7 @@ def test_arrow_native_budget_pending_set_attr_autocommit(conn_str, sql_type, aut
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("autocommit", [0, 1])
 def test_arrow_native_budget_idempotent_autocommit_preserves_rows(conn_str, autocommit):
     _run_arrow_budget_script(
