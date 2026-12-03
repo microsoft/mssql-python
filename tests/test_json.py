@@ -12,7 +12,7 @@ from dataclasses import FrozenInstanceError
 from datetime import date
 from decimal import Decimal
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -1499,6 +1499,42 @@ def test_json_bulk_runtime_namespace_package(monkeypatch, request, has_carrier):
             request.getfixturevalue("json_bulk_runtime")
         except pytest.skip.Exception as error:
             pytest.fail(f"Native carrier was available but qualification skipped: {error}")
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "Type JSON is not a defined system type.",
+        "Type json is not a defined system type.",
+        None,
+        "The SELECT permission was denied.",
+    ],
+)
+def test_json_bulk_connection_capability_diagnostic(monkeypatch, diagnostic):
+    import conftest
+    from mssql_python import ProgrammingError
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    error = ProgrammingError(diagnostic, "42000") if diagnostic else None
+    cursor.execute.side_effect = error
+    connect_mock = MagicMock()
+    connect_mock.return_value.__enter__.return_value = connection
+    monkeypatch.setattr(conftest, "connect", connect_mock)
+    probe = conftest.json_bulk_connection.__wrapped__(None, "unused")
+    try:
+        if diagnostic and "not a defined system type" in diagnostic:
+            with pytest.raises(pytest.skip.Exception, match="does not support native JSON"):
+                next(probe)
+        elif error:
+            with pytest.raises(ProgrammingError) as caught:
+                next(probe)
+            assert caught.value is error
+        else:
+            assert next(probe) is connection
+    finally:
+        probe.close()
+    connect_mock.return_value.__exit__.assert_called_once()
 
 
 def test_bulk_json_native_snapshots_and_mutable_legacy_cells(json_bulk_connection, monkeypatch):

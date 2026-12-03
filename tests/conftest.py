@@ -108,7 +108,7 @@ def json_bulk_connection(json_bulk_runtime, conn_str):
             try:
                 cursor.execute("SELECT CAST(N'{}' AS JSON) OPTION (RECOMPILE)")
             except ProgrammingError as error:
-                if "Type JSON is not a defined system type" not in str(error):
+                if "type json is not a defined system type" not in str(error).casefold():
                     raise
                 pytest.skip("The test server does not support native JSON")
         yield connection
