@@ -134,9 +134,10 @@ class FakeNative:
         self.rows_sent = []
         self.check_error_calls = 0
         self.check_error_handles = []
-        # Index, counting from 1, of the call that raises a RuntimeError instead of failing
-        # with a SQLSTATE; None for never.
+        # Index, counting from 1, of the call that raises instead of failing with a SQLSTATE;
+        # None for never. It raises ``raise_error``, or a RuntimeError when that is None.
         self.raise_on_call = None
+        self.raise_error = None
 
     def install(self, monkeypatch):
         bindings = mssql_python.cursor.ddbc_bindings
@@ -190,6 +191,8 @@ class FakeNative:
             )
         )
         if len(self.calls) == self.raise_on_call:
+            if self.raise_error is not None:
+                raise self.raise_error
             raise RuntimeError("native layer raised")
 
     def _outcome(self):
@@ -647,6 +650,43 @@ def test_native_error_on_the_first_attempt_is_raised_as_before(native, sleeps, d
     # Reset like any failed execute, exactly as without a policy.
     assert cur._connection.handles[0].freed
     assert cur.hstmt is cur._connection.handles[1]
+
+
+class RuntimeErrorWithASqlstate(RuntimeError):
+    """Not an error the driver raised, though it carries a SQLSTATE the policy lists."""
+
+    sqlstate = "40001"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(TypeError("a parameter could not be converted"), id="TypeError"),
+        pytest.param(KeyboardInterrupt(), id="KeyboardInterrupt"),
+        pytest.param(RuntimeErrorWithASqlstate("not a driver error"), id="sqlstate_attribute"),
+    ],
+)
+@pytest.mark.parametrize(
+    "sql, parameters",
+    [pytest.param("SELECT 1", (), id="direct"), pytest.param("SELECT ?", (1,), id="prepared")],
+)
+def test_only_errors_the_driver_raised_are_retried(
+    native, sleeps, driver_log, error, sql, parameters
+):
+    # The SQLSTATE that is checked comes only from a driver Error; any other exception, even
+    # one with a sqlstate attribute, is raised at once after the usual reset.
+    native.raise_on_call = 1
+    native.raise_error = error
+    connection = FakeConnection()
+    cur = make_cursor(connection, RetryPolicy(max_attempts=3, jitter=False))
+    with pytest.raises(type(error)) as exc_info:
+        cur.execute(sql, *parameters)
+    assert exc_info.value is error
+    assert len(native.calls) == 1
+    assert sleeps == []
+    assert connection.autocommit_reads == 0
+    assert retry_lines(driver_log) == []
+    assert connection.handles[0].freed
 
 
 @pytest.mark.parametrize(
