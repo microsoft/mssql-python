@@ -655,7 +655,7 @@ jobs:
   dependsOn: SelectRsRuntime
   displayName: 'macOS x86_64'
   # Colima setup plus the full covered suite can exceed 90 minutes on hosted runners.
-  timeoutInMinutes: 120
+  timeoutInMinutes: 180
   pool:
     vmImage: 'macos-latest'
 
