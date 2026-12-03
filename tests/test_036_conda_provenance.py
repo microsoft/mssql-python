@@ -701,11 +701,66 @@ def chain(release_sources):
     producer_run["resources"]["pipelines"] = {
         "buildPipeline": {"pipeline": {"id": 173176}, "version": "26250.2"}
     }
+    wheel["reason"] = "manual"
+    wheel_run["templateParameters"] = {
+        "oneBranchType": "Official",
+        "runSdlTasks": True,
+        "signWindowsBinaries": True,
+        "windowsConfigs": [{"pyVer": "312", "arch": "x64"}, {"pyVer": "312", "arch": "arm64"}],
+        "macosConfigs": [{"pyVer": "312"}],
+        "linuxConfigs": [{"tag": "manylinux_2_28", "arch": "aarch64"}],
+    }
+    timeline = []
+    for identifier in (
+        "Win_py312_x64.BuildWheel.__default",
+        "Win_py312_arm64.BuildWheel.__default",
+        "MacOS_py312.BuildWheel.__default",
+        "Linux_manylinux_2_28_aarch64.BuildWheels.__default",
+        "ODBC_BuildAll.BuildWheel.__default",
+    ):
+        timeline.append(
+            {
+                "id": identifier,
+                "identifier": identifier,
+                "type": "Job",
+                "state": "completed",
+                "result": "succeeded",
+                "attempt": 1,
+            }
+        )
+        label = "ODBC" if identifier.startswith("ODBC_") else "Python"
+        tasks = [
+            (f"ESRP MalwareScanning - {label} Wheels (Official)", "EsrpMalwareScanning"),
+            ("Component Governance Detection", "ComponentGovernanceComponentDetection"),
+        ]
+        if identifier.startswith("Win_"):
+            tasks.extend(
+                [
+                    ("ESRP MalwareScanning - Native extension", "EsrpMalwareScanning"),
+                    ("ESRP CodeSigning - Native extension (.pyd)", "EsrpCodeSigning"),
+                    ("Verify Authenticode signature (native extension)", "PowerShell"),
+                    ("Verify signed .pyd inside built wheel", "PowerShell"),
+                ]
+            )
+        timeline.extend(
+            {
+                "id": f"{identifier}-{index}",
+                "parentId": identifier,
+                "type": "Task",
+                "name": name,
+                "task": {"name": task},
+                "state": "completed",
+                "result": "succeeded",
+                "attempt": 1,
+            }
+            for index, (name, task) in enumerate(tasks)
+        )
     records = {
         "build/builds/174195?api-version=7.1": producer,
         "pipelines/2318/runs/174195?api-version=7.1": producer_run,
         "build/builds/173176?api-version=7.1": wheel,
         "pipelines/2199/runs/173176?api-version=7.1": wheel_run,
+        "build/builds/173176/timeline?api-version=7.1": {"records": timeline},
     }
     records.update(_source_record(path, content) for path, content in release_sources.items())
     return records
@@ -735,6 +790,201 @@ def test_exact_recorded_wheel_run_is_verified_not_packaging_mode_or_build_number
     }
     assert result["producer"]["commit"] == "a" * 40  # Recipe and wheel commits can differ.
     assert result["versions"] == {"mssql-python": "1.15.0", "mssql-python-odbc": "18.6.2.1"}
+
+
+@pytest.mark.parametrize("problem", [None, "false", "numeric", "duplicate-key", "missing-scan"])
+def test_manual_wheel_run_requires_unambiguous_matrix_and_successful_checks(chain, problem):
+    params = chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"]
+    params.update(
+        runSdlTasks="True",
+        signWindowsBinaries="True",
+        windowsConfigs="- pyVer: 312\r\n  arch: x64\r\n- pyVer: 312\r\n  arch: arm64",
+        macosConfigs="- pyVer: 312",
+        linuxConfigs="- tag: manylinux_2_28\n  arch: aarch64\n  pythonBins: cp310 cp311",
+    )
+    if problem is None:
+        assert _verify(chain)["productionEligible"]
+        return
+    if problem in ("false", "numeric"):
+        params["runSdlTasks"] = "False" if problem == "false" else 1
+        error = "runSdlTasks was not enabled"
+    elif problem == "duplicate-key":
+        params["windowsConfigs"] += "\n  arch: x64"
+        error = "invalid|Invalid"
+    else:
+        records = chain["build/builds/173176/timeline?api-version=7.1"]["records"]
+        records.remove(
+            next(r for r in records if r["id"] == "Win_py312_arm64.BuildWheel.__default-0")
+        )
+        error = "lacks completed/succeeded"
+    with pytest.raises(ValueError, match=error):
+        _verify(chain)
+
+
+@pytest.mark.parametrize("selection", ["all", "x64"])
+@pytest.mark.parametrize("problem", [None, "missing-job", "missing-scan"])
+def test_sharded_linux_matrix_requires_each_selected_jobs_security(chain, selection, problem):
+    yaml = pytest.importorskip("yaml")
+    pipeline = yaml.safe_load(
+        (_PATH.parents[2] / "OneBranchPipelines/build-release-package-pipeline.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    configs = next(p["default"] for p in pipeline["parameters"] if p["name"] == "linuxConfigs")
+    if selection == "x64":
+        configs = [c for c in configs if c["arch"] == "x86_64"]
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "linuxConfigs"
+    ] = configs
+    timeline = chain["build/builds/173176/timeline?api-version=7.1"]["records"]
+    legacy = "Linux_manylinux_2_28_aarch64.BuildWheels.__default"
+    linux_records = [r for r in timeline if r.get("id") == legacy or r.get("parentId") == legacy]
+    timeline[:] = [r for r in timeline if r not in linux_records]
+    for config in configs:
+        identifier = (
+            f"Linux_{config['tag']}_{config['arch']}_{config['shard']}.BuildWheels.__default"
+        )
+        timeline.extend(
+            {
+                key: (
+                    value.replace(legacy, identifier)
+                    if key in {"id", "identifier", "parentId"}
+                    else value
+                )
+                for key, value in record.items()
+            }
+            for record in linux_records
+        )
+    if problem:
+        timeline.remove(
+            next(
+                r
+                for r in timeline
+                if (
+                    r.get("id") == identifier
+                    if problem == "missing-job"
+                    else r.get("parentId") == identifier
+                )
+            )
+        )
+        with pytest.raises(ValueError, match="missing or did not succeed|lacks completed"):
+            _verify(chain)
+    else:
+        assert _verify(chain)["productionEligible"] is True
+
+
+@pytest.mark.parametrize("shard", [None, "", "invalid-shard", 1])
+def test_invalid_linux_shard_is_not_treated_as_legacy(chain, shard):
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"]["linuxConfigs"][0][
+        "shard"
+    ] = shard
+    with pytest.raises(ValueError, match="linuxConfigs evidence is invalid"):
+        _verify(chain)
+
+
+def test_duplicate_linux_shards_are_rejected(chain):
+    configs = chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "linuxConfigs"
+    ]
+    configs[0]["shard"] = "py310_312"
+    configs.append(dict(configs[0]))
+    with pytest.raises(ValueError, match="linuxConfigs contains duplicate jobs"):
+        _verify(chain)
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "nonofficial",
+        "missing-parameters",
+        "sdl-disabled",
+        "signing-disabled",
+        "empty-matrix",
+        "missing-timeline",
+        "missing-job",
+        "missing-wheel-scan",
+        "missing-odbc-scan",
+        "missing-signing",
+        "missing-signature-verification",
+        "failed-task",
+        "skipped-task",
+        "wrong-task-kind",
+        "wrong-job",
+        "previous-attempt",
+    ],
+)
+def test_wheel_security_evidence_required_for_production(chain, problem):
+    run = chain["pipelines/2199/runs/173176?api-version=7.1"]
+    timeline = chain["build/builds/173176/timeline?api-version=7.1"]["records"]
+    params = run["templateParameters"]
+    scan = next(
+        record
+        for record in timeline
+        if record.get("name") == "ESRP MalwareScanning - Python Wheels (Official)"
+        and record["parentId"].startswith("Win_py312_arm64.")
+    )
+    if problem == "nonofficial":
+        params["oneBranchType"] = "NonOfficial"
+    elif problem == "missing-parameters":
+        del run["templateParameters"]
+    elif problem == "sdl-disabled":
+        params["runSdlTasks"] = False
+    elif problem == "signing-disabled":
+        params["signWindowsBinaries"] = False
+    elif problem == "empty-matrix":
+        params["windowsConfigs"] = []
+    elif problem == "missing-timeline":
+        timeline.clear()
+    elif problem == "missing-job":
+        timeline[:] = [record for record in timeline if record.get("id") != scan["parentId"]]
+    elif problem == "missing-wheel-scan":
+        timeline.remove(scan)
+    elif problem in {"missing-odbc-scan", "missing-signing", "missing-signature-verification"}:
+        label = {
+            "missing-odbc-scan": "ESRP MalwareScanning - ODBC Wheels (Official)",
+            "missing-signing": "ESRP CodeSigning - Native extension (.pyd)",
+            "missing-signature-verification": "Verify signed .pyd inside built wheel",
+        }[problem]
+        timeline.remove(next(record for record in timeline if record.get("name") == label))
+    elif problem in {"failed-task", "skipped-task"}:
+        scan["result"] = problem.removesuffix("-task")
+    elif problem == "wrong-task-kind":
+        scan["task"]["name"] = "CmdLine"
+    elif problem == "wrong-job":
+        scan["parentId"] = "unrelated-job"
+    elif problem == "previous-attempt":
+        next(record for record in timeline if record["id"] == scan["parentId"])["attempt"] = 2
+    with pytest.raises(ValueError, match="Production publication is ineligible"):
+        _verify(chain)
+    result = _verify(chain, publish=False)
+    assert result["productionEligible"] is False
+    assert result["productionIneligibilityReasons"]
+
+
+@pytest.mark.parametrize("reason", ["schedule", "individualCI", "batchedCI"])
+def test_forced_official_wheel_run_still_requires_completed_security_checks(chain, reason):
+    chain["build/builds/173176?api-version=7.1"]["reason"] = reason
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "oneBranchType"
+    ] = "NonOfficial"
+    assert _verify(chain)["productionEligible"] is True
+    chain["build/builds/173176/timeline?api-version=7.1"]["records"].clear()
+    with pytest.raises(ValueError, match="Production publication is ineligible"):
+        _verify(chain)
+
+
+@pytest.mark.parametrize("reason", ["individualCI", "batchedCI"])
+def test_feature_branch_ci_cannot_claim_forced_official_mode(chain, reason):
+    chain["build/builds/173176?api-version=7.1"]["reason"] = reason
+    chain["build/builds/173176?api-version=7.1"]["sourceBranch"] = "refs/heads/feature"
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "oneBranchType"
+    ] = "NonOfficial"
+    assert provenance._wheel_security_reasons(
+        chain.__getitem__,
+        chain["build/builds/173176?api-version=7.1"],
+        chain["pipelines/2199/runs/173176?api-version=7.1"],
+    ) == ["wheel producer did not use Official mode"]
 
 
 @pytest.mark.parametrize(
@@ -1002,6 +1252,31 @@ def test_provenance_cli_executes_same_chain_in_both_modes(monkeypatch, chain, ca
     )
 
 
+@pytest.mark.parametrize("publish", ["true", "false"])
+def test_provenance_cli_cannot_promote_unsigned_wheels(
+    monkeypatch, provenance_cli_env, chain, capsys, publish
+):
+    monkeypatch.setenv("PUBLISH_TO_CONDA", publish)
+    monkeypatch.setattr(provenance, "ado_get_json", chain.__getitem__)
+    chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
+        "signWindowsBinaries"
+    ] = False
+    status = provenance.cli()
+    output = capsys.readouterr()
+    if publish == "true":
+        assert status == 1
+        assert "Production publication is ineligible" in output.err
+        assert "##vso[task.setvariable" not in output.out
+    else:
+        assert status == 0
+        result = json.loads(output.out.splitlines()[0].split(": ", 1)[1])
+        assert result["productionEligible"] is False
+        assert (
+            "wheel producer signWindowsBinaries was not enabled"
+            in result["productionIneligibilityReasons"]
+        )
+
+
 def test_invalid_publish_flag_is_not_treated_as_dry_run(monkeypatch):
     monkeypatch.setenv("PUBLISH_TO_CONDA", "perhaps")
     with pytest.raises(ValueError, match="true or false"):
@@ -1251,7 +1526,8 @@ def test_recorded_rs_source_is_read_only_at_verified_wheel_commit(release_source
         with pytest.raises((ValueError, KeyError, HTTPError)):
             _verify(chain, get_json=get_json)
         assert reads[-1] == key
-    assert len(reads) == 8
+    assert reads[4] == "build/builds/173176/timeline?api-version=7.1"
+    assert len(reads) == 9
 
 
 @pytest.mark.parametrize(

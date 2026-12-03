@@ -49,9 +49,15 @@ def test_cursor_consumer_call_shapes(tmp_path: Path, module: str) -> None:
     usage = tmp_path / "cursor_consumer.py"
     usage.write_text(
         f"""\
-from {module} import Cursor
+from {module} import Cursor, Json, SQL_JSON, SQL_SS_JSON, SQL_INTEGER, TableValuedParameter
 
 def supported_calls(cursor: Cursor) -> None:
+    cursor.json_output = "objects"
+    cursor.execute("SELECT CAST(? AS JSON)", Json({{"items": [1, None]}}))
+    cursor.execute("SELECT ?", Json('{{"items":[1,null]}}'))
+    cursor.setinputsizes([SQL_JSON])
+    cursor.setinputsizes([SQL_SS_JSON])
+    cursor.cancel()
     cursor.setinputsizes(None)
     cursor.executemany("INSERT INTO example VALUES (?, ?)", [(1, "one"), (2, "two")])
     cursor.executemany("INSERT INTO example VALUES (?, ?)", [[1, "one"], [2, "two"]])
@@ -59,6 +65,40 @@ def supported_calls(cursor: Cursor) -> None:
         "INSERT INTO example VALUES (%(id)s, %(name)s)",
         [{{"id": 1, "name": "one"}}, {{"id": 2, "name": "two"}}],
     )
+    rows: list[tuple[int]] = [(1,), (2,)]
+    TableValuedParameter("dbo.IntValues", [("value", SQL_INTEGER)], rows)
+""",
+        encoding="utf-8",
+    )
+    _check_typing(tmp_path, str(usage))
+
+
+@pytest.mark.parametrize(
+    "module", ["mssql_python", "mssql_python.mssql_python", "mssql_python.exceptions"]
+)
+def test_exception_consumer_call_shapes(tmp_path: Path, module: str) -> None:
+    usage = tmp_path / "exception_consumer.py"
+    usage.write_text(
+        f"""\
+from {module} import (
+    Warning, Error, InterfaceError, DatabaseError, DataError, OperationalError,
+    IntegrityError, InternalError, ProgrammingError, NotSupportedError,
+)
+
+def supported_calls() -> None:
+    for exception_type in (
+        Warning, Error, InterfaceError, DatabaseError, DataError, OperationalError,
+        IntegrityError, InternalError, ProgrammingError, NotSupportedError,
+    ):
+        legacy = exception_type("driver msg", "ddbc msg")
+        diagnostic = exception_type(
+            driver_error="driver msg", ddbc_error="ddbc msg", sqlstate="42000",
+            native_error=208,
+        )
+        state: str | None = diagnostic.sqlstate
+        legacy_state: str | None = legacy.sqlstate
+        native_error: int | None = diagnostic.native_error
+        legacy_native_error: int | None = legacy.native_error
 """,
         encoding="utf-8",
     )
@@ -78,6 +118,13 @@ from mssql_python.row import OutputConverter
 def reset_inputsizes(wrapper: _AsyncCursor, native: AsyncCoreCursor) -> None:
     wrapper.setinputsizes(None)
     native.setinputsizes(None)
+
+def diagnostic_metadata(error: ddbc_bindings.NativeDatabaseError) -> None:
+    info = ddbc_bindings.DDBCSQLCheckError(3, None, -2)
+    native_number: int | None = info.nativeError
+    state: str | None = error.sqlstate
+    number: int | None = error.native_error
+    message: str = error.ddbc_error
 
 def fetch_with_converters(
     handle: ddbc_bindings.SqlHandle,

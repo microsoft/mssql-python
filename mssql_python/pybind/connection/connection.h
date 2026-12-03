@@ -4,6 +4,7 @@
 #pragma once
 #include "../ddbc_bindings.h"
 #include <memory>
+#include <optional>
 #include <string>
 #include <mutex>
 #include <unordered_map>
@@ -94,7 +95,7 @@ class Connection {
     // Get information about the driver and data source
     py::object getInfo(SQLUSMALLINT infoType) const;
 
-    SQLRETURN setAttribute(SQLINTEGER attribute, py::object value);
+    SQLRETURN setAttribute(SQLINTEGER attribute, py::object value, bool& odbcCalled);
 
     // Add getter for DBC handle for error reporting
     const SqlHandlePtr& getDbcHandle() const { return _dbcHandle; }
@@ -103,7 +104,8 @@ class Connection {
     void allocateDbcHandle();
     void checkError(SQLRETURN ret) const;
     void applyAttrsBefore(const py::dict& attrs_before);
-    void clearResultMetadata();
+    void clearResultMetadata(bool discardPendingRows = false,
+                             std::optional<int64_t> requestedAutocommit = std::nullopt);
 
     std::u16string _connStr;
     bool _fromPool = false;
@@ -161,6 +163,7 @@ class ConnectionHandle {
     ~ConnectionHandle();
 
     void close(bool rollbackBeforeDisconnect = false);
+    void discard();
     void commit();
     void rollback();
     void setAutocommit(bool enabled);

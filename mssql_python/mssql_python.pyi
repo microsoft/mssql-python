@@ -21,6 +21,7 @@ from typing import (
 from ._ddbc_types import EncodingSettings
 from ._pycore_types import BulkCopyResult
 from .logging import MSSQLLogger
+from .json import Json as Json
 import datetime
 import logging
 import pyarrow
@@ -31,6 +32,26 @@ from .vector import (
 )
 
 SQL_SS_VECTOR: int
+
+_TVPRow = Union[List[Any], Tuple[Any, ...]]
+
+class TableValuedParameter:
+    def __init__(
+        self,
+        type_name: str,
+        columns: Sequence[Union[Tuple[str, int], Tuple[str, int, int], Tuple[str, int, int, int]]],
+        rows: Union[Sequence[_TVPRow], Iterator[_TVPRow]],
+        *,
+        schema: Optional[str] = None,
+    ) -> None: ...
+    @property
+    def type_name(self) -> str: ...
+    @property
+    def schema(self) -> str: ...
+    @property
+    def columns(self) -> Tuple[Tuple[str, int, int, int], ...]: ...
+    @property
+    def rows(self) -> Union[Sequence[_TVPRow], Iterator[_TVPRow]]: ...
 
 # GLOBALS - DB-API 2.0 Required Module Globals
 # https://www.python.org/dev/peps/pep-0249/#module-interface
@@ -110,40 +131,114 @@ def Binary(value: Union[str, bytes, bytearray, memoryview]) -> bytes: ...
 # DB-API 2.0 Exception Hierarchy
 # https://www.python.org/dev/peps/pep-0249/#exceptions
 class Warning(Exception):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
     driver_error: str
     ddbc_error: str
     message: str
+    sqlstate: Optional[str]
+    native_error: Optional[int]
 
 class Error(Exception):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
     driver_error: str
     ddbc_error: str
     message: str
+    sqlstate: Optional[str]
+    native_error: Optional[int]
 
 class InterfaceError(Error):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
 
 class DatabaseError(Error):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
 
 class DataError(DatabaseError):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
 
 class OperationalError(DatabaseError):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
 
 class IntegrityError(DatabaseError):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
 
 class InternalError(DatabaseError):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
 
 class ProgrammingError(DatabaseError):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
 
 class NotSupportedError(DatabaseError):
-    def __init__(self, driver_error: str, ddbc_error: str) -> None: ...
+    def __init__(
+        self,
+        driver_error: str,
+        ddbc_error: str,
+        *,
+        sqlstate: Optional[str] = None,
+        native_error: Optional[int] = None,
+    ) -> None: ...
 
 # Row Object
 class Row:
@@ -215,6 +310,10 @@ class Cursor:
     @property
     def rownumber(self) -> int: ...
     @property
+    def json_output(self) -> Literal["text", "objects"]: ...
+    @json_output.setter
+    def json_output(self, value: Literal["text", "objects"]) -> None: ...
+    @property
     def connection(self) -> "Connection": ...
     def __init__(self, connection: "Connection", timeout: int = 0) -> None: ...
 
@@ -223,6 +322,7 @@ class Cursor:
         self, procname: str, parameters: Optional[Sequence[Any]] = None
     ) -> Optional[Sequence[Any]]: ...
     def close(self) -> None: ...
+    def cancel(self) -> None: ...
     def execute(
         self,
         operation: str,
@@ -293,6 +393,11 @@ class _ArrowReader:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> Literal[False]: ...
     def __getattr__(self, name: str) -> Any: ...
 
+# Types used by the connect() / Connection signatures below, re-exported from the
+# annotated implementations so they stay the single source of truth.
+from .retry import RetryPolicy as RetryPolicy
+from .connection import TokenProvider as TokenProvider
+
 # DB-API 2.0 Connection Object
 # https://www.python.org/dev/peps/pep-0249/#connection-objects
 class Connection:
@@ -332,6 +437,8 @@ class Connection:
         attrs_before: Optional[Dict[int, Union[int, str, bytes]]] = None,
         timeout: int = 0,
         native_uuid: Optional[bool] = None,
+        token_provider: Optional[TokenProvider] = None,
+        retry_policy: Optional[RetryPolicy] = None,
         **kwargs: Any,
     ) -> None: ...
 
@@ -377,6 +484,8 @@ def connect(
     attrs_before: Optional[Dict[int, Union[int, str, bytes]]] = None,
     timeout: int = 0,
     native_uuid: Optional[bool] = None,
+    token_provider: Optional[TokenProvider] = None,
+    retry_policy: Optional[RetryPolicy] = None,
     **kwargs: Any,
 ) -> Connection: ...
 
@@ -406,6 +515,8 @@ SQL_TIMESTAMP: int
 # SQL Server-specific type constants (pyodbc parity)
 SQL_SS_TIME2: int
 SQL_SS_XML: int
+SQL_SS_JSON: int
+SQL_JSON: int
 SQL_SS_VARIANT: int
 SQL_WMETADATA: int
 

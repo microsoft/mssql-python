@@ -17,6 +17,8 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -53,11 +55,18 @@ using py::literals::operator""_a;
 #define MAX_DIGITS_IN_NUMERIC 64
 #define SQL_MAX_NUMERIC_LEN 16
 #define SQL_SS_XML (-152)
+#ifndef SQL_SS_JSON
+#define SQL_SS_JSON (-157)
+#endif
 #define SQL_SS_UDT (-151)
 #define SQL_SS_VARIANT (-150)
+#define SQL_SS_TABLE (-153)
 #define SQL_CA_SS_VARIANT_TYPE (1215)
 #define SQL_SS_VECTOR (-156)
 #define SQL_C_SS_VECTOR (0x4002)
+#define SQL_SOPT_SS_PARAM_FOCUS (1236)
+#define SQL_CA_SS_SCHEMA_NAME (1226)
+#define SQL_CA_SS_TYPE_NAME (1227)
 
 // Include logger bridge for LOG macros
 #include "logger_bridge.hpp"
@@ -292,6 +301,22 @@ struct DescribedParamInfo {
     SQLSMALLINT decimalDigits;
 };
 
+class FailedBindingBuffers {
+  public:
+    explicit FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers);
+    ~FailedBindingBuffers();
+    void release() { _buffers.reset(); }
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    std::weak_ptr<void> firstBufferForTest() const {
+        if (_buffers && !_buffers->empty()) return _buffers->front();
+        return {};
+    }
+#endif
+
+  private:
+    std::unique_ptr<std::vector<std::shared_ptr<void>>> _buffers;
+};
+
 // The SQLBindParameter arguments that define a parameter (direction, C type, SQL
 // type, size, digits and data-at-execution), excluding the data pointers.
 struct ParamBindSignature {
@@ -313,10 +338,14 @@ struct ParamBindSignature {
 struct ConnectionCleanupState {
     std::mutex mutex;
     bool disconnected = false;  // Protected by mutex, shared with every child.
+    std::vector<std::shared_ptr<FailedBindingBuffers>> failedBindingBuffers;
     // Unlike weak_ptr expiration, this count includes destructors still freeing handles.
     std::atomic<size_t> childStatementCount{0};
     std::atomic<bool> childFreeFailed{false};  // Sticky for this physical connection.
 };
+
+struct PendingArrowRows;
+struct ErrorInfo;
 
 class SqlHandle {
   public:
@@ -326,7 +355,8 @@ class SqlHandle {
     SQLHANDLE get() const;
     SQLSMALLINT type() const;
     void free();
-    SQLRETURN freeHandle();
+    void freeChecked();
+    SQLRETURN freeHandle(ErrorInfo* error = nullptr);
     void close_cursor();
     // Cancel an in-progress statement (SQLCancel). Safe to call from a
     // thread other than the one running the fetch — this is the *only*
@@ -336,6 +366,15 @@ class SqlHandle {
     // unavailable.
     void cancel();
     bool isImplicitlyFreed() const { return _implicitly_freed; }
+    void retainFailedParameters(std::vector<std::shared_ptr<void>> buffers);
+    void retainFailedBindings(std::shared_ptr<FailedBindingBuffers> buffers);
+    bool cleanupFailed() const { return _cleanupState && _cleanupState->childFreeFailed; }
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    std::weak_ptr<void> bindingStorageForTest() const {
+        return _failedBindingBuffers ? _failedBindingBuffers->firstBufferForTest()
+                                     : std::weak_ptr<void>{};
+    }
+#endif
 
     // Mark this handle as implicitly freed (freed by parent handle)
     // This prevents double-free attempts when the ODBC driver automatically
@@ -358,7 +397,36 @@ class SqlHandle {
     // thread-safe by spec (same assumption as the rest of the driver).
     std::unordered_map<int, DescribedParamInfo> describeCache;
     void clearDescribeCache() { describeCache.clear(); }
+    // A failed DAE reset retains native binding storage until unbind or handle release.
+    // The row guard removes Python references before leaving it here.
+    std::shared_ptr<void> retainedDaeBindings;
     ResultMetadataCache resultMetadata;
+    std::shared_ptr<PendingArrowRows> pendingArrowRows() const {
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        return _pendingArrowRows;
+    }
+    std::pair<uint64_t, std::shared_ptr<PendingArrowRows>> pendingArrowSnapshot() const {
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        return {_pendingRowsGeneration, _pendingArrowRows};
+    }
+    bool publishPendingArrowRows(uint64_t generation, std::shared_ptr<PendingArrowRows> rows) {
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        if (generation != _pendingRowsGeneration) {
+            return false;
+        }
+        _pendingArrowRows = std::move(rows);
+        return true;
+    }
+    void setPendingArrowRows(std::shared_ptr<PendingArrowRows> rows) {
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        _pendingArrowRows = std::move(rows);
+    }
+    void clearResult() {
+        resultMetadata.clear();
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        ++_pendingRowsGeneration;
+        _pendingArrowRows.reset();
+    }
     // Only fetch calls under the GIL access this flag. Batch bindings are
     // invalidated before installation and become reusable only after unbinding.
     bool fetchColumnsUnbound = false;
@@ -386,20 +454,127 @@ class SqlHandle {
     bool cursorAttrsApplied = false;
 
   private:
+    mutable std::mutex _pendingRowsMutex;
+    uint64_t _pendingRowsGeneration = 0;
+    std::shared_ptr<PendingArrowRows> _pendingArrowRows;
     // The caller must release the GIL before waiting for native cleanup.
     std::unique_lock<std::mutex> lockForCleanup() const;
     SQLSMALLINT _type;
     SQLHANDLE _handle;
     bool _implicitly_freed = false;  // Tracks if handle was freed by parent
     std::shared_ptr<ConnectionCleanupState> _cleanupState;
+    // Native parameter or fetch storage left installed after failed cleanup.
+    // The connection also retains this native storage if the wrapper is dropped.
+    std::shared_ptr<FailedBindingBuffers> _failedBindingBuffers;
 };
 using SqlHandlePtr = std::shared_ptr<SqlHandle>;
+
+// One logical Python operation can contain multiple blocking ODBC calls.
+// Only its owner changes the binding or finishes; other threads may cancel.
+class StatementOperation {
+  public:
+    explicit StatementOperation(SqlHandlePtr handle, bool cancellable = true);
+    ~StatementOperation();
+    void bind(SqlHandlePtr handle);
+    void cancel();
+    bool finish();
+    bool finishUncaptured();
+    bool failed() const { return cancelFailed || (handle && handle->cleanupFailed()); }
+    void restartUnreferenced(bool cancellable = true);
+    bool matches(const SqlHandlePtr& statement) const { return handle == statement; }
+    static StatementOperation* current(SQLHSTMT handle);
+    bool beginCall();
+    void endCall();
+    SQLRETURN checkResult(SQLHSTMT handle, SQLRETURN result, bool attempted);
+
+  private:
+    std::mutex mutex;
+    SqlHandlePtr handle;
+    StatementOperation* previous;
+    std::atomic<bool> running{false};
+    std::atomic<bool> requested{false};
+    std::atomic<bool> finished{false};
+    bool cancelFailed = false;
+    bool cancellable = true;
+};
+
+// Accessed with the GIL held, including the Python admission fallback.
+struct QueryAdmission {
+    bool busy = false;
+    bool reserve(const void* owner = nullptr) {
+        if (busy)
+            return false;
+        reservationOwner = owner;
+        busy = true;
+        return true;
+    }
+    void releaseFor(const void* owner) {
+        if (busy && reservationOwner == owner) {
+            busy = false;
+            reservationOwner = nullptr;
+        }
+    }
+
+  private:
+    // Identity only; the Python admission frame or active slot keeps it alive.
+    const void* reservationOwner = nullptr;
+};
+
+struct QueryOperationSlot {
+    std::shared_ptr<StatementOperation> active;
+    std::shared_ptr<StatementOperation> idle;
+};
+
+template <typename Call>
+SQLRETURN CancellableCallWithoutGIL(StatementOperation* operation, Call&& call,
+                                   bool& admitted) {
+    SQLRETURN result = SQL_ERROR;
+    admitted = !operation || operation->beginCall();
+    if (admitted) {
+        try {
+            result = call();
+        } catch (...) {
+            if (operation)
+                operation->endCall();
+            throw;
+        }
+        if (operation)
+            operation->endCall();
+    }
+    return result;
+}
+
+template <typename Call>
+SQLRETURN CancellableCall(SQLHSTMT handle, Call&& call) {
+    auto* operation = StatementOperation::current(handle);
+    SQLRETURN result;
+    bool admitted;
+    {
+        py::gil_scoped_release release;
+        result = CancellableCallWithoutGIL(operation, std::forward<Call>(call), admitted);
+    }
+    return operation ? operation->checkResult(handle, result, admitted) : result;
+}
 
 // This struct is used to relay error info obtained from SQLDiagRec API to the
 // Python module
 struct ErrorInfo {
     std::string sqlState;
     std::string ddbcErrorMsg;
+    std::optional<SQLINTEGER> nativeError;
+};
+class NativeDatabaseError : public std::runtime_error {
+  public:
+    explicit NativeDatabaseError(const ErrorInfo& error)
+        : std::runtime_error(error.sqlState.length() == 5
+                                 ? "SQLSTATE:" + error.sqlState + ":" + error.ddbcErrorMsg
+                                 : error.ddbcErrorMsg),
+          diagnostic(error) {}
+    NativeDatabaseError(const ErrorInfo& error, const std::string& message)
+        : std::runtime_error(message), diagnostic(error), mapSqlState(false) {}
+    ErrorInfo diagnostic;
+    // Some connection operations historically use a generic Python exception.
+    bool mapSqlState = true;
 };
 ErrorInfo SQLCheckError_Wrap(SQLSMALLINT handleType, SqlHandlePtr handle, SQLRETURN retcode);
 // Driver must be initialized; reads diagnostics without Python logging/callbacks.
@@ -500,6 +675,26 @@ struct ColumnBuffers {
           indicators(numCols, std::vector<SQLLEN>(fetchSize)) {}
 };
 
+// No Python objects: cancellation and connection cleanup can release this without the GIL.
+struct PendingArrowRows {
+    ColumnBuffers buffers;
+    int fetchSize;
+    int charCtype;
+    bool hasLobs;
+    SQLULEN count = 0;
+    SQLULEN next = 0;
+    SQLULEN selectedRow = 0;
+    bool hasSelectedRow = false;
+    size_t reservedBytes = 0;
+    SQLUSMALLINT lobColumn = 0;
+    size_t lobStart = 0;
+    size_t lobRequired = 0;
+
+    PendingArrowRows(SQLSMALLINT columns, int fetchSize, int charCtype, bool hasLobs)
+        : buffers(columns, fetchSize), fetchSize(fetchSize), charCtype(charCtype),
+          hasLobs(hasLobs) {}
+};
+
 // Performance: Column processor function type for fast type conversion
 // Using function pointers eliminates switch statement overhead in the hot loop
 typedef void (*ColumnProcessor)(PyObject* row, ColumnBuffers& buffers, const void* colInfo,
@@ -523,7 +718,7 @@ struct ColumnInfoExt {
 // outside namespace
 py::object FetchLobColumnData(SQLHSTMT hStmt, SQLUSMALLINT col, SQLSMALLINT cType, bool isWideChar,
                               bool isBinary, const std::string& charEncoding = "utf-8",
-                              py::handle messages = {});
+                              py::handle messages = {}, bool sizeWideConversion = false);
 
 // Specialized column processors for each data type (eliminates switch in hot
 // loop)
@@ -671,6 +866,9 @@ inline void ProcessChar(PyObject* row, ColumnBuffers& buffers, const void* colIn
     }
 
     if (colInfo->useWideChar) {
+        if (dataLen % sizeof(SQLWCHAR) != 0) {
+            ThrowStdException("Wide-character data has an invalid byte length");
+        }
         // Wide-char path: data was bound as SQL_C_WCHAR, lives in wcharBuffers
         uint64_t numCharsInData = dataLen / sizeof(SQLWCHAR);
         if (!colInfo->isLob && numCharsInData < colInfo->fetchBufferSize) {
@@ -705,7 +903,7 @@ inline void ProcessChar(PyObject* row, ColumnBuffers& buffers, const void* colIn
             // LOB / truncated: stream with SQL_C_WCHAR
             PyList_SET_ITEM(row, col - 1,
                             FetchLobColumnData(hStmt, col, SQL_C_WCHAR, true, false, "utf-16le",
-                                               py::handle(colInfo->messages))
+                                               py::handle(colInfo->messages), true)
                                 .release()
                                 .ptr());
         }
@@ -793,6 +991,9 @@ inline void ProcessWChar(PyObject* row, ColumnBuffers& buffers, const void* colI
     }
 
     uint64_t numCharsInData = dataLen / sizeof(SQLWCHAR);
+    if (dataLen % sizeof(SQLWCHAR) != 0) {
+        ThrowStdException("Wide-character data has an invalid byte length");
+    }
     // Fast path: Data fits in buffer (not LOB or truncated)
     // fetchBufferSize includes null-terminator, numCharsInData doesn't. Hence
     // '<'

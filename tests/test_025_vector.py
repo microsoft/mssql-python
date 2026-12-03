@@ -6,11 +6,15 @@ Live tests require the Microsoft ODBC provider and a server advertising the
 vector type. No live operation is mocked; connection/backend errors fail.
 """
 
+import datetime
+import decimal
 import json
 import math
 import os
 import struct
+import sys
 import uuid
+from abc import ABCMeta
 from collections import deque
 from itertools import repeat
 from types import SimpleNamespace
@@ -165,6 +169,39 @@ def test_native_vector_detection(dtype, dimensions, subtype):
         assert info.columnSize > 8000
 
 
+def test_native_scalar_detection_skips_vector_instance_checks(monkeypatch):
+    checks = []
+    original_instancecheck = ABCMeta.__instancecheck__
+
+    def count_vector_checks(cls, value):
+        if cls is Vector:
+            checks.append(type(value).__name__)
+        return original_instancecheck(cls, value)
+
+    monkeypatch.setattr(ABCMeta, "__instancecheck__", count_vector_checks)
+    scalars = [
+        None,
+        True,
+        42,
+        1.25,
+        "text",
+        b"bytes",
+        bytearray(b"bytes"),
+        datetime.datetime(2026, 1, 1),
+        datetime.date(2026, 1, 1),
+        datetime.time(12, 30),
+        decimal.Decimal("1.25"),
+        uuid.UUID(int=1),
+    ]
+    vector = Vector([1, 2, 3], "float16")
+    *scalar_infos, vector_info = ddbc_bindings._detect_param_types([*scalars, vector])
+
+    assert checks == []
+    assert all(info.paramSQLType != mssql_python.SQL_SS_VECTOR for info in scalar_infos)
+    assert vector_info.paramSQLType == mssql_python.SQL_SS_VECTOR
+    assert vector_info.decimalDigits == 1
+
+
 @pytest.mark.parametrize("value", [None, Vector([1, 2, 3], "float16"), [1, 2, 3]])
 def test_native_vector_input_sizes(value):
     hints = [(mssql_python.SQL_SS_VECTOR, ConstantsDDBC.SQL_C_SS_VECTOR.value, 3, 1)]
@@ -305,8 +342,12 @@ def test_vector_negotiation_is_opt_in():
 
 @pytest.fixture
 def unit_cursor(monkeypatch):
+    from mssql_python._query_operation import QueryConnectionState
+
     monkeypatch.setattr(Cursor, "_initialize_cursor", lambda self: None)
     connection = SimpleNamespace(
+        _query_state=QueryConnectionState(),
+        closed=False,
         _converters_generation=0,
         _decoding_generation=0,
         _output_converters={},
@@ -368,6 +409,91 @@ def test_callproc_buffered_results_and_cursor_reuse(unit_cursor, monkeypatch):
     unit_cursor._soft_reset_cursor()
     assert unit_cursor._procedure_rows is None
     assert unit_cursor._procedure_results is None
+
+
+def test_callproc_skip_and_scroll_consume_buffered_rows(unit_cursor, monkeypatch):
+    vectors = [Vector([i, 2, 3]) for i in range(5)]
+
+    def callproc(handle, sql, params, settings, messages, *decoding):
+        return [], [
+            (vector_metadata(), [[value] for value in vectors], -1),
+            (vector_metadata(), [[value] for value in vectors[:2]], -1),
+        ]
+
+    def native_scroll(*args):
+        raise AssertionError("buffered procedure results must not fetch from ODBC")
+
+    monkeypatch.setattr(ddbc_bindings, "DDBCCallProc", callproc)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLFetchScroll", native_scroll)
+    unit_cursor.callproc("p")
+    unit_cursor.skip(1)
+    assert unit_cursor.rownumber == 0
+    assert unit_cursor.fetchone()[0] == vectors[1]
+    unit_cursor.scroll(2)
+    assert unit_cursor.rownumber == 3
+    assert unit_cursor.rowcount == 4
+    assert unit_cursor.fetchone()[0] == vectors[4]
+    assert unit_cursor.fetchone() is None
+    assert unit_cursor.nextset()
+    with pytest.raises(IndexError, match="end of result set"):
+        unit_cursor.skip(3)
+    assert unit_cursor.fetchone() is None
+
+
+@pytest.mark.parametrize("method", ["fetchmany", "fetchall"])
+@pytest.mark.parametrize("mutation", ["replace", "remove"])
+def test_callproc_batch_keeps_converter_snapshot(unit_cursor, monkeypatch, method, mutation):
+    value = Vector([1, 2, 3])
+    connection = unit_cursor._connection
+    seen_positions = []
+
+    def original(_):
+        seen_positions.append(unit_cursor.rownumber)
+        if mutation == "replace":
+            connection._output_converters[mssql_python.SQL_SS_VECTOR] = lambda _: "new"
+        else:
+            connection._output_converters.pop(mssql_python.SQL_SS_VECTOR, None)
+        connection._converters_generation += 1
+        return "old"
+
+    connection._output_converters[mssql_python.SQL_SS_VECTOR] = original
+    monkeypatch.setattr(
+        ddbc_bindings,
+        "DDBCCallProc",
+        lambda *args: ([], [(vector_metadata(), [[value] for _ in range(3)], -1)]),
+    )
+    unit_cursor.callproc("p")
+    rows = unit_cursor.fetchmany(2) if method == "fetchmany" else unit_cursor.fetchall()
+    batch_size = 2 if method == "fetchmany" else 3
+    assert [row.embedding for row in rows] == ["old"] * batch_size
+    assert seen_positions == list(range(batch_size))
+    if method == "fetchmany":
+        assert len(rows) == unit_cursor.rowcount == 2
+        assert unit_cursor.rownumber == 1
+        assert unit_cursor.fetchone().embedding == ("new" if mutation == "replace" else value)
+    assert unit_cursor.fetchone() is None
+    assert unit_cursor.rowcount == 3
+    assert unit_cursor.rownumber == 2
+
+
+def test_callproc_refreshes_decoding_after_connection_change(unit_cursor, monkeypatch):
+    seen = []
+
+    def callproc(handle, sql, params, settings, messages, *decoding):
+        seen.append(decoding)
+        return [], []
+
+    monkeypatch.setattr(ddbc_bindings, "DDBCCallProc", callproc)
+    unit_cursor.callproc("p")
+    connection = unit_cursor._connection
+    connection.getdecoding = lambda sql_type: (
+        {"encoding": "latin-1", "ctype": mssql_python.SQL_CHAR}
+        if sql_type == mssql_python.SQL_CHAR
+        else {"encoding": "utf-16le", "ctype": -8}
+    )
+    connection._decoding_generation += 1
+    unit_cursor.callproc("p")
+    assert seen == [("utf-16le", "utf-16le", -8), ("latin-1", "utf-16le", mssql_python.SQL_CHAR)]
 
 
 @pytest.mark.parametrize("name", ["", "a..b", "a.b.c.d", "a\0b"])
@@ -458,8 +584,69 @@ def test_callproc_propagates_backend_errors(unit_cursor, monkeypatch):
     assert unit_cursor._procedure_rows is None
 
 
+def test_callproc_owns_connection_and_rejects_cancellation(unit_cursor, monkeypatch):
+    def native_call(_statement, _query, values, *_args):
+        assert unit_cursor.connection._query_state.busy
+        with pytest.raises(mssql_python.NotSupportedError, match="not supported"):
+            unit_cursor.cancel()
+        with pytest.raises(mssql_python.ProgrammingError, match="operation in progress"):
+            with unit_cursor.connection._query_state:
+                pytest.fail("Concurrent connection operation was admitted")
+        return values, []
+
+    monkeypatch.setattr(ddbc_bindings, "DDBCCallProc", native_call)
+    assert unit_cursor.callproc("dbo.p", [1]) == [1]
+    assert not unit_cursor.connection._query_state.busy
+    assert unit_cursor._query_slot.active is None
+
+
+@pytest.mark.parametrize("operation", ["close", "execute"])
+def test_callproc_blocks_cursor_reentry_during_parameter_conversion(
+    unit_cursor, monkeypatch, operation
+):
+    class Parameter:
+        def __str__(self):
+            if operation == "close":
+                unit_cursor.close()
+            else:
+                unit_cursor.execute("SELECT 1")
+            return "parameter"
+
+    def native_call(_statement, _query, values, *_args):
+        str(values[0])
+        return values, []
+
+    monkeypatch.setattr(ddbc_bindings, "DDBCCallProc", native_call)
+    with pytest.raises(
+        mssql_python.ProgrammingError, match="operation in progress|while it is executing"
+    ):
+        unit_cursor.callproc("dbo.p", [Parameter()])
+
+    assert unit_cursor.callproc("dbo.p", [1]) == [1]
+    unit_cursor.close()
+
+
+def test_callproc_rejects_tvp_before_native_execution(unit_cursor, monkeypatch):
+    native_call = Mock(return_value=([], []))
+    monkeypatch.setattr(ddbc_bindings, "DDBCCallProc", native_call)
+
+    def rows():
+        pytest.fail("callproc must not consume TVP rows")
+        yield (1,)
+
+    tvp = mssql_python.TableValuedParameter("dbo.Items", [("id", mssql_python.SQL_INTEGER)], rows())
+    with pytest.raises(mssql_python.NotSupportedError, match="callproc.*table-valued parameters"):
+        unit_cursor.callproc("dbo.p", [tvp])
+    native_call.assert_not_called()
+
+
 def test_failing_callproc_invalidates_prepared_query(unit_cursor, monkeypatch):
     unit_cursor.hstmt = Mock()
+    monkeypatch.setattr(
+        ddbc_bindings,
+        "_StatementOperation",
+        lambda statement: SimpleNamespace(finish=lambda: False),
+    )
     monkeypatch.setattr(ddbc_bindings, "DDBCSQLResetStmt", lambda *args: 0)
     monkeypatch.setattr(ddbc_bindings, "DDBCSQLRowCount", lambda *args: -1)
     monkeypatch.setattr(ddbc_bindings, "DDBCSQLDescribeCol", lambda *args: 0)
@@ -601,9 +788,18 @@ def test_executemany_hinted_lists_validate_before_execution(
         ([Vector([1]), 1], TypeError),
     ],
 )
-def test_executemany_rejects_mixed_vector_columns(unit_cursor, values, error):
-    with pytest.raises(error):
+@pytest.mark.parametrize("reverse", [False, True])
+def test_executemany_rejects_mixed_vector_columns(unit_cursor, monkeypatch, values, error, reverse):
+    execute = Mock()
+    execute_many = Mock()
+    monkeypatch.setattr(unit_cursor, "execute", execute)
+    monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", execute_many)
+    if reverse:
+        values = values[::-1]
+    with pytest.raises(error, match="Vector batch"):
         unit_cursor.executemany("INSERT INTO v VALUES (?)", [(value,) for value in values])
+    execute.assert_not_called()
+    execute_many.assert_not_called()
 
 
 def test_bulkcopy_does_not_invent_pycore_serialization():
@@ -964,6 +1160,17 @@ def test_live_vector_procedure_outputs(live_vector_connection, with_results):
             assert cursor.fetchone()[0] is None
             assert cursor.nextset()
             assert cursor.fetchone()[0] is None
+        # Reusing the wrapper after a NULL result binds a typed NULL input.
+        cursor.execute(
+            f"CREATE PROCEDURE #vector_inout_null @io VECTOR(3, {dtype}) OUTPUT AS "
+            "BEGIN SET NOCOUNT ON; "
+            "SELECT CAST(CASE WHEN @io IS NULL THEN 1 ELSE 0 END AS BIT) AS was_null; "
+            f"SET @io = CAST('[4, 5, 6]' AS VECTOR(3, {dtype})); END"
+        )
+        expected = Vector([4, 5, 6], dtype)
+        assert cursor.callproc("#vector_inout_null", [inout]) == [expected]
+        assert inout.value == expected
+        assert cursor.fetchone()[0] is True
         cursor.execute("SELECT 1", reset_cursor=False)
         assert cursor.fetchone()[0] == 1
 
@@ -993,7 +1200,7 @@ def test_live_failing_callproc_reprepares_previous_query(live_vector_connection,
 
 @pytest.mark.parametrize(
     "invalid,error",
-    [(None, ValueError), (1, TypeError), (True, TypeError), ("abc", TypeError), ([1], TypeError)],
+    [(1, TypeError), (True, TypeError), ("abc", TypeError), ([1], TypeError)],
 )
 def test_live_vector_rejects_mutated_inout(live_vector_connection, invalid, error):
     connection, base_type = live_vector_connection
@@ -1064,6 +1271,29 @@ def test_live_callproc_bracketed_names(live_vector_connection, name):
         )
         assert cursor.callproc(name, [value]) == [value]
         assert cursor.fetchone()[0] == value
+
+
+def test_live_callproc_uses_decoding_changed_after_cursor_creation(live_vector_connection):
+    connection, _ = live_vector_connection
+    query = "SELECT CAST(0x80 AS VARCHAR(1)) COLLATE SQL_Latin1_General_CP1_CI_AS AS value"
+    with connection.cursor() as cursor:
+        cursor.execute(f"CREATE PROCEDURE #varchar_probe AS BEGIN SET NOCOUNT ON; {query}; END")
+        connection.setdecoding(
+            mssql_python.SQL_CHAR, encoding="latin-1", ctype=mssql_python.SQL_CHAR
+        )
+        assert cursor.callproc("#varchar_probe") == []
+        actual = cursor.fetchone()[0]
+        assert (cursor._cached_char_encoding, cursor._cached_char_ctype) == (
+            "latin-1",
+            mssql_python.SQL_CHAR,
+        )
+    # A cursor created after setdecoding() is the reference. On Windows, the driver
+    # returns the raw byte, which latin-1 decodes to '\x80'.
+    with connection.cursor() as fresh:
+        fresh.execute(query)
+        assert actual == fresh.fetchone()[0]
+    if sys.platform == "win32":
+        assert actual == "\x80"
 
 
 def test_live_fetch_and_outputs_use_trusted_vector_construction(
@@ -1375,7 +1605,7 @@ def test_live_vector_arrow_nulls_slices_and_ownership(live_vector_connection, ba
     "source_kind", ["table", "batch", "reader", "batches", "c_stream", "c_array"]
 )
 def test_live_vector_bulkcopy_arrow_roundtrip(
-    live_vector_connection, vector_bulk_core, source_kind
+    live_vector_connection, vector_bulk_core, source_kind, conn_str
 ):
     pa = pytest.importorskip("pyarrow")
     connection, dtype = live_vector_connection
@@ -1435,12 +1665,21 @@ def test_live_vector_bulkcopy_arrow_roundtrip(
             ]
             copy_name = table_name + "_copy"
             cursor.execute(f"CREATE TABLE {copy_name} (id INT, embedding VECTOR(3, {dtype}))")
-            cursor.execute(f"SELECT id, embedding FROM {table_name} ORDER BY id")
-            with cursor.arrow_reader(batch_size=2) as reader:
-                copied = cursor.bulkcopy_arrow(
-                    copy_name, reader, column_mappings=["id", "embedding"]
-                )
+            mode = "v2" if dtype == "float16" else "v1"
+            with mssql_python.connect(conn_str, VectorTypeSupport=mode) as source_connection:
+                with source_connection.cursor() as source_cursor:
+                    source_cursor.execute(f"SELECT id, embedding FROM {table_name} ORDER BY id")
+                    with source_cursor.arrow_reader(batch_size=2) as reader:
+                        copied = cursor.bulkcopy_arrow(
+                            copy_name, reader, column_mappings=["id", "embedding"]
+                        )
             assert copied["rows_copied"] == 3
+            cursor.execute(f"SELECT id, embedding FROM {copy_name} ORDER BY id")
+            assert [tuple(row) for row in cursor.fetchall()] == [
+                (1, None),
+                (2, expected),
+                (3, expected),
+            ]
         finally:
             cursor.execute(f"DROP TABLE IF EXISTS {table_name}_copy")
             cursor.execute(f"DROP TABLE {table_name}")
@@ -1719,7 +1958,8 @@ def test_live_vector_negotiation_rejects_unsupported_inputs(conn_str, vector_ser
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
-def test_live_vector_off_returns_json(conn_str, vector_server, dtype):
+@pytest.mark.parametrize("fetch", ["fetchone", "fetchmany", "fetchall"])
+def test_live_vector_off_returns_json(conn_str, vector_server, dtype, fetch):
     if not conn_str:
         pytest.skip("DB_CONNECTION_STRING is not configured")
     if dtype == "float16" and os.getenv("MSSQL_TEST_VECTOR_FLOAT16") != "1":
@@ -1729,11 +1969,16 @@ def test_live_vector_off_returns_json(conn_str, vector_server, dtype):
         with connection.cursor() as cursor:
             cursor.execute(f"SELECT CAST('[1.25,-2.5,0]' AS VECTOR(3, {dtype})) AS embedding")
             assert cursor.description[0][1] is str
-            value = cursor.fetchone().embedding
+
+            def read_value():
+                result = getattr(cursor, fetch)()
+                return (result if fetch == "fetchone" else result[0])[0]
+
+            value = read_value()
             assert isinstance(value, str)
             assert json.loads(value) == [1.25, -2.5, 0]
             cursor.execute(f"SELECT CAST(NULL AS VECTOR(3, {dtype}))")
-            assert cursor.fetchone()[0] is None
+            assert read_value() is None
     finally:
         connection.close()
 

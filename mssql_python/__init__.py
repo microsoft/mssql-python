@@ -15,7 +15,7 @@ from typing import Optional
 from .helpers import Settings, get_settings, _settings, _settings_lock
 
 # Driver version
-__version__ = "1.18.0"
+__version__ = "1.19.0"
 
 # Exceptions
 # https://www.python.org/dev/peps/pep-0249/#exceptions
@@ -52,10 +52,14 @@ from .type import (
 )
 
 # Connection Objects
+from .json import Json
 from .db_connection import connect, Connection
 
 # Token provider protocol (structural type for the token_provider= parameter)
 from .connection import TokenProvider
+
+# Retry policy for transient failures at connect() time (the retry_policy= parameter)
+from .retry import RetryPolicy
 
 # Connection String Handling
 from .connection_string_parser import _ConnectionStringParser
@@ -67,6 +71,7 @@ from .cursor import Cursor
 # Row Objects
 from .row import Row, RowMapping
 from .vector import Vector, OutputParameter, InputOutputParameter
+from .table_valued_parameter import TableValuedParameter
 
 # Logging Configuration (Simplified single-level DEBUG system)
 from .logging import logger, setup_logging, driver_logger
@@ -183,6 +188,8 @@ from .constants import (  # noqa: F401
     # SQL Server-specific type constants (pyodbc parity)
     SQL_SS_TIME2,
     SQL_SS_XML,
+    SQL_SS_JSON,
+    SQL_JSON,
     SQL_SS_VARIANT,
     SQL_SS_VECTOR,
     # Connection attribute constants
@@ -330,6 +337,7 @@ __all__ = [
     "OutputParameter",
     "InputOutputParameter",
     "SQL_SS_VECTOR",
+    "TableValuedParameter",
     # Exception classes
     "Warning",
     "Error",
@@ -362,6 +370,8 @@ __all__ = [
     "Cursor",
     "Row",
     "RowMapping",
+    # Retry policy
+    "RetryPolicy",
     # Settings
     "Settings",
     "get_settings",
@@ -410,6 +420,9 @@ __all__ = [
     # SQL Server-specific type constants (pyodbc parity)
     "SQL_SS_TIME2",
     "SQL_SS_XML",
+    "SQL_SS_JSON",
+    "SQL_JSON",
+    "Json",
     "SQL_SS_VARIANT",
     # Connection attribute constants
     "SQL_ATTR_ACCESS_MODE",
@@ -666,3 +679,7 @@ sys.modules[__name__] = new_module
 # Initialize property values
 lowercase: bool = _settings.lowercase
 native_uuid: bool = _settings.native_uuid
+
+from ._query_operation import _initialize_native_runtime
+
+_initialize_native_runtime()
