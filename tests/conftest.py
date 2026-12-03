@@ -89,7 +89,7 @@ def json_bulk_runtime(monkeypatch):
     """Exercise candidate runtimes without enabling the bridge in production."""
     from mssql_python import cursor as cursor_module
 
-    core = pytest.importorskip("mssql_py_core")
+    core = pytest.importorskip("mssql_py_core.mssql_py_core", exc_type=ImportError)
     if not hasattr(core, "BulkCopyJson"):
         pytest.skip("Installed Rust runtime has no JSON bulk carrier")
     # Carrier presence admits the runtime to the tests, not to production.

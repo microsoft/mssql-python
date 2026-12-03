@@ -1481,6 +1481,26 @@ def test_bulk_json_bridge_preserves_vector_rejection(bulk_json_cursor, monkeypat
     native.close.assert_called_once()
 
 
+@pytest.mark.parametrize("has_carrier", [False, True])
+def test_json_bulk_runtime_namespace_package(monkeypatch, request, has_carrier):
+    package = ModuleType("mssql_py_core")
+    package.__path__ = []
+    native = ModuleType("mssql_py_core.mssql_py_core")
+    if has_carrier:
+        native.BulkCopyJson = Mock()
+    monkeypatch.setitem(sys.modules, "mssql_py_core", package)
+    monkeypatch.setitem(sys.modules, "mssql_py_core.mssql_py_core", native)
+
+    if not has_carrier:
+        with pytest.raises(pytest.skip.Exception, match="no JSON bulk carrier"):
+            request.getfixturevalue("json_bulk_runtime")
+    else:
+        try:
+            request.getfixturevalue("json_bulk_runtime")
+        except pytest.skip.Exception as error:
+            pytest.fail(f"Native carrier was available but qualification skipped: {error}")
+
+
 def test_bulk_json_native_snapshots_and_mutable_legacy_cells(json_bulk_connection, monkeypatch):
     table = "json_bulk_" + uuid.uuid4().hex
     original = {"value": 1}
