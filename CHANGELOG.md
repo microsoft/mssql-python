@@ -21,7 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Ordinary connections no longer import file logging, token hashing, or retry
   jitter dependencies until those features are used. On Windows the driver
   also selects its binary from the interpreter's architecture without probing
-  the host OS for its name.
+  the host OS for its name. Synchronous scalar queries also avoid loading the
+  JSON and vector value classes until those features are requested.
 - Batch fetch cleanup failures retire the statement and retain native column,
   indicator, and rows-fetched storage until successful statement release or
   connection disconnect, including partially rebound batches.

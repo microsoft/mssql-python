@@ -67,6 +67,50 @@ def test_native_typing_exports_match_extension() -> None:
     assert not missing, f"Native declarations missing at runtime: {missing}"
 
 
+@pytest.mark.parametrize("first", ["Json", "Vector"])
+def test_optional_value_types_load_independently_on_first_use(first):
+    program = """
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import mssql_python as db
+from mssql_python import ddbc_bindings as bindings
+
+features = {"mssql_python.json", "mssql_python.vector"}
+assert {"Json", "Vector", "OutputParameter", "InputOutputParameter"} <= set(dir(db))
+bindings._detect_param_types([None, 42, "plain", b"data"])
+assert features.isdisjoint(sys.modules)
+cursor = db.Cursor.__new__(db.Cursor)
+cursor.closed = True
+if sys.argv[2] == "Json":
+    cursor._connection = SimpleNamespace(_converters_generation=0, get_output_converter={}.get)
+    cursor._execution_json_output = "objects"
+    cursor._column_sql_types = [db.SQL_JSON]
+    cursor.description = [("doc", str, None, None, None, None, True)]
+    cursor._build_converter_map()
+    values = ['{"cold": true}']
+    cursor._decode_json_row(values)
+    assert values == [{"cold": True}]
+    Json = db.json.Json
+    assert bindings._detect_param_types([Json("{}")])[0].paramSQLType == db.SQL_JSON
+    assert "mssql_python.vector" not in sys.modules
+else:
+    Vector = cursor._map_data_type(db.SQL_SS_VECTOR)
+    assert Vector is db.vector.Vector
+    assert bindings._detect_param_types([Vector([1, 2])])[0].paramSQLType == db.SQL_SS_VECTOR
+    assert "mssql_python.json" not in sys.modules
+from mssql_python import *
+from mssql_python.json import Json as json_type
+from mssql_python.vector import Vector as vector_type
+assert Json is db.Json is json_type and Vector is db.Vector is vector_type
+assert InputOutputParameter(Vector([1])).dimensions == 1
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", program, str(Path(__file__).resolve().parents[1]), first],
+        check=True,
+    )
+
+
 def test_constant_typing_exports_match_runtime() -> None:
     from mssql_python import constants
 

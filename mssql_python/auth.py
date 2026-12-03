@@ -4,12 +4,11 @@ Licensed under the MIT license.
 This module handles authentication for the mssql_python package.
 """
 
-import inspect
 import struct
 import sys
 import threading
 import time
-from types import FrameType
+from types import CoroutineType, FrameType
 from typing import Callable, Tuple, Dict, NamedTuple, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -814,7 +813,7 @@ def _get_token_from_credential(
     # synchronous get_token() call. Detect it and fail with an async-specific
     # message rather than tripping over a missing .token attribute — and close
     # the coroutine so it doesn't emit a "coroutine was never awaited" warning.
-    if inspect.iscoroutine(token_result):
+    if isinstance(token_result, CoroutineType):
         token_result.close()
         raise InterfaceError(
             driver_error=(

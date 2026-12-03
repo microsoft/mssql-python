@@ -555,8 +555,8 @@ inline std::vector<ParamInfo> DetectParamTypes(PyObject* params, PyObject* input
         info.isTVP = false;
 
         PyObject* obj = PyList_GET_ITEM(params, i);
-        const bool isJson =
-            PyObject_TypeCheck(obj, reinterpret_cast<PyTypeObject*>(PyTypeCache::get_json_class()));
+        const bool isJson = PyTypeCache::json_class && PyObject_TypeCheck(
+            obj, reinterpret_cast<PyTypeObject*>(PyTypeCache::json_class));
         PyObject* inputSize = i < inputSizeCount ? PyList_GET_ITEM(inputSizes, i) : Py_None;
         if (inputSize != Py_None &&
             (!PyTuple_Check(inputSize) || PyTuple_GET_SIZE(inputSize) != 4)) {
@@ -911,7 +911,9 @@ inline std::vector<ParamInfo> DetectParamTypes(PyObject* params, PyObject* input
             continue;
         }
 
-        int isVector = PyObject_IsInstance(obj, PyTypeCache::vector_class);
+        // __instancecheck__ may run Python, including reloading the defining module.
+        py::object vectorType = borrow(PyTypeCache::vector_class);
+        int isVector = vectorType ? PyObject_IsInstance(obj, vectorType.ptr()) : 0;
         if (isVector < 0) throw py::error_already_set();
         if (isVector) {
             info.vectorBinding = std::make_shared<VectorBinding>(borrow(obj));

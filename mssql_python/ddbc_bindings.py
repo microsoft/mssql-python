@@ -35,6 +35,8 @@ if TYPE_CHECKING:
         _make_row_mapping_base as _make_row_mapping_base,
         _native_fetch_context as _native_fetch_context,
         _native_fetch_methods as _native_fetch_methods,
+        _register_json_type as _register_json_type,
+        _register_vector_type as _register_vector_type,
         _set_odbc_provider as _set_odbc_provider,
         _watch_fetch_dependencies as _watch_fetch_dependencies,
         _vector_buffer_size as _vector_buffer_size,

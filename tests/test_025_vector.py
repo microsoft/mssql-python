@@ -544,7 +544,7 @@ def test_callproc_rejects_malformed_bracketed_names(unit_cursor, monkeypatch, na
 def test_executemany_non_vector_columns_skip_vector_instance_checks(unit_cursor, monkeypatch):
     from abc import ABCMeta
 
-    import mssql_python.cursor as cursor_module
+    from mssql_python import _optional_types
 
     checks = []
 
@@ -556,7 +556,7 @@ def test_executemany_non_vector_columns_skip_vector_instance_checks(unit_cursor,
     class Probe(metaclass=CountingMeta):
         pass
 
-    monkeypatch.setattr(cursor_module, "Vector", Probe)
+    monkeypatch.setattr(_optional_types, "vector_type", Probe)
     unit_cursor._compute_column_type([None, 1, 2, 3])
     unit_cursor._compute_column_type(["a", None, "b"])
     assert checks == []

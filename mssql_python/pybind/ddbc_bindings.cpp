@@ -8856,6 +8856,8 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     });
 
     PyTypeCache::initialize();
+    m.def("_register_json_type", &PyTypeCache::register_json);
+    m.def("_register_vector_type", &PyTypeCache::register_vector);
     NativeFetch::bind(m);
 
     // Add architecture information as module attribute
