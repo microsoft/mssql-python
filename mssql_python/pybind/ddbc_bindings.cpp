@@ -7958,9 +7958,14 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                 switch (dataType) {
                     case SQL_SS_VECTOR: {
                         const auto& elements = buffers.realBuffers[idxCol];
-                        std::memcpy(arrowColumnProducer->float32Val.get() +
-                                        static_cast<size_t>(idxRowArrow) * elements.size(),
-                                    elements.data(), elements.size() * sizeof(float));
+                        const size_t dimensions = vectorDimensions[idxCol];
+                        const size_t row = static_cast<size_t>(idxRowArrow);
+                        auto* destination = arrowColumnProducer->float32Val.get();
+                        if (dimensions == 0 || elements.size() != dimensions ||
+                            row >= batchSize || destination == nullptr) {
+                            ThrowStdException("Invalid Arrow vector buffer or row index");
+                        }
+                        std::copy_n(elements.begin(), dimensions, destination + row * dimensions);
                         break;
                     }
                     case SQL_SS_UDT:
@@ -8268,17 +8273,13 @@ arrow_batch_complete:
         if (vectorDimensions[i] != 0) {
             auto* parent = arrowSchemaBatchChildPointers[i].get();
             auto* owner = parent->private_data;
-            auto childOwner = std::make_unique<ArrowSchemaPrivateData>();
-            childOwner->format = std::make_unique<char[]>(2);
-            std::memcpy(childOwner->format.get(), "f", 2);
-            childOwner->name = std::make_unique<char[]>(5);
-            std::memcpy(childOwner->name.get(), "item", 5);
             owner->child = std::make_unique<ArrowSchema>();
             *owner->child = {
-                childOwner->format.get(), childOwner->name.get(), nullptr,
-                0, 0, nullptr, nullptr, parent->release, childOwner.get(),
+                "f", "item", nullptr,
+                0, 0, nullptr, nullptr,
+                [](ArrowSchema* schema) { schema->release = nullptr; },
+                nullptr,
             };
-            childOwner.release();
             owner->children[0] = owner->child.get();
             parent->n_children = 1;
             parent->children = owner->children.data();

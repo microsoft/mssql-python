@@ -520,14 +520,19 @@ TDS connection negotiates vector support independently of the ODBC connection's
 `VectorTypeSupport` setting.
 
 Base types follow Microsoft.Data.SqlClient's SqlBulkCopy: the client never
-converts between FLOAT32 and FLOAT16. Each vector column is declared with the
-base type of its first non-NULL `Vector` (looking ahead up to 1000 rows), and
-SQL Server converts it to the
-destination column (rounding to nearest; values outside the FLOAT16 range fail
-on the server). Every `Vector` in a column must then share that base type. JSON
-text for a FLOAT16 column is sent as text and parsed by SQL Server; JSON for a
-FLOAT32 column and plain numeric lists are converted to the destination base
-type, as before.
+converts a typed `Vector` between FLOAT32 and FLOAT16. Pycore looks ahead up to
+1,000 rows and fixes each vector column's representation from its first
+non-NULL cell. A `Vector` selects its own base type. A numeric list, JSON text
+for a FLOAT32 destination, or no non-NULL cell in the look-ahead window keeps the
+destination base type. JSON text that first declares a FLOAT16 destination
+column selects a text representation and is parsed by SQL Server.
+
+Later `Vector` cells must match the declared base type, and later lists are
+encoded using that type. A leading list can therefore make a later cross-base
+`Vector` invalid, while lists following a cross-base `Vector` use that vector's
+base type, not the destination type. Later JSON text is parsed by pycore for a
+FLOAT32 declaration; a text declaration accepts only text and NULLs. SQL Server
+performs any supported conversion from the declared type to the destination.
 
 `arrow_batch()`, `arrow()`, and `arrow_reader()` represent a native SQL vector as
 an Arrow **fixed-size list of float32** for both SQL base types. The list size is

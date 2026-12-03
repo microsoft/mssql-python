@@ -930,12 +930,26 @@ def live_vector_connection(request, conn_str, vector_server):
 
 @pytest.fixture
 def vector_bulk_core():
-    core = pytest.importorskip("mssql_py_core")
+    core = pytest.importorskip("mssql_py_core.mssql_py_core", exc_type=ImportError)
     if not hasattr(core, "BulkCopyVector"):
         pytest.skip(
             "Vector bulk-copy integration requires the companion vector-capable pycore build"
         )
     return core
+
+
+def test_vector_bulk_core_fixture_accepts_namespace_package(request, monkeypatch):
+    from types import ModuleType
+
+    parent = ModuleType("mssql_py_core")
+    parent.__path__ = []
+    native_name = "mssql_py_core.mssql_py_core"
+    native = ModuleType(native_name)
+    native.BulkCopyVector = object
+    monkeypatch.setitem(sys.modules, parent.__name__, parent)
+    monkeypatch.setitem(sys.modules, native_name, native)
+
+    assert request.getfixturevalue("vector_bulk_core") is native
 
 
 def _expected_stored_vector(values, base_type):
