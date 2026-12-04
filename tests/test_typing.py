@@ -110,6 +110,38 @@ def supported_calls() -> None:
     _check_typing(tmp_path, str(usage))
 
 
+def test_async_token_provider_call_shapes(tmp_path: Path) -> None:
+    usage = tmp_path / "async_token_provider_usage.py"
+    usage.write_text(
+        """\
+from collections.abc import Awaitable
+from typing import NamedTuple
+from azure.identity.aio import DefaultAzureCredential
+from mssql_python.async_query import AsyncTokenProvider, _AsyncConnection
+from mssql_python._pycore_types import AsyncCoreConnection
+
+class Token(NamedTuple):
+    token: str
+
+class Credential:
+    async def get_token(self, scope: str) -> Token:
+        raise NotImplementedError
+
+class AwaitableCredential:
+    def get_token(self, scope: str) -> Awaitable[Token]:
+        raise NotImplementedError
+
+async def connect(native: type[AsyncCoreConnection]) -> None:
+    for provider in (Credential(), AwaitableCredential(), DefaultAzureCredential()):
+        credential: AsyncTokenProvider = provider
+        await _AsyncConnection.connect("Server=localhost", token_provider=credential)
+        await native.connect({"server": "localhost"}, token_provider=credential)
+""",
+        encoding="utf-8",
+    )
+    _check_typing(tmp_path, str(usage))
+
+
 def test_native_api_call_shapes(tmp_path: Path) -> None:
     usage = tmp_path / "native_api_usage.py"
     usage.write_text(

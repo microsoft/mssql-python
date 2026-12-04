@@ -6,8 +6,9 @@ Warning:
     may change without notice.
 """
 
+from collections.abc import Awaitable
 from types import TracebackType
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, Optional, Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .._pycore_types import AsyncCoreConnection
@@ -29,6 +30,19 @@ from .exception_translator import (
     Warning,
     translate_py_core_exceptions,
 )
+
+
+class _AccessToken(Protocol):
+    @property
+    def token(self) -> str: ...
+
+
+class AsyncTokenProvider(Protocol):
+    """Caller-owned async credential returning an object with a token string."""
+
+    def get_token(self, scope: str, /) -> Awaitable[_AccessToken]:
+        """Acquire a token without blocking the caller's event loop."""
+        ...
 
 
 class _AsyncConnection:
@@ -64,8 +78,16 @@ class _AsyncConnection:
         autocommit: bool = False,
         timeout: int = 0,
         python_logger: Optional[Any] = None,
+        *,
+        token_provider: Optional[AsyncTokenProvider] = None,
     ) -> "_AsyncConnection":
-        """Establish an asynchronous connection from an ODBC connection string."""
+        """Establish a direct, unpooled async connection.
+
+        ``token_provider`` supplies a caller-owned async credential. It cannot
+        be combined with Authentication, UID, PWD, or Trusted_Connection=Yes.
+        Py-core acquires tokens and manages built-in azure.identity.aio
+        credentials; it never closes a caller-supplied provider.
+        """
         logger_bridge = python_logger
         if logger_bridge is None and logger.is_debug_enabled:
             logger_bridge = logger
@@ -85,6 +107,7 @@ class _AsyncConnection:
                 client_context_dict,
                 python_logger=logger_bridge,
                 autocommit=autocommit,
+                token_provider=token_provider,
             )
         logger.debug("AsyncConnection.connect: connected")
         return cls(py_core_async_connection)
