@@ -669,10 +669,8 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(const std::
                         _closing_keys.insert(it->first);
                         closing_guard.keys.push_back(it->first);
                         evicted.push_back({it->first, it->second});
-                        it = _pools.erase(it);
-                    } else {
-                        ++it;
                     }
+                    ++it;
                 }
             }
             // Defer replacement-pool creation if the existing pool still has live
@@ -683,7 +681,6 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(const std::
             if (it != _pools.end() && it->second && it->second.use_count() == 1 &&
                 it->second->canEvict()) {
                 old_pool_to_close = it->second;
-                _pools.erase(it);
                 _closing_keys.insert(key);
                 closing_guard.keys.push_back(key);
             }
@@ -707,11 +704,16 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(const std::
             } catch (const std::exception& ex) {
                 LOG("ConnectionPoolManager: closing evicted pool failed: %s", ex.what());
             }
-            old_pool_to_close.reset();
             bool accepted = false;
             {
                 std::lock_guard<std::mutex> lock(_manager_mutex);
                 accepted = _accepting;
+                if (old_pool_to_close->canEvict()) {
+                    auto it = _pools.find(key);
+                    if (it != _pools.end() && it->second == old_pool_to_close) {
+                        _pools.erase(it);
+                    }
+                }
                 if (accepted) {
                     auto& pool_ref = _pools[key];
                     if (!pool_ref) {
@@ -725,6 +727,7 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(const std::
                 }
                 closing_guard.remove(key);
             }
+            old_pool_to_close.reset();
             if (!accepted) {
                 return nullptr;
             }
@@ -738,11 +741,17 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(const std::
             } catch (const std::exception& ex) {
                 LOG("ConnectionPoolManager: closing evicted pool failed: %s", ex.what());
             }
-            evicted_pool.reset();
             {
                 std::lock_guard<std::mutex> lock(_manager_mutex);
+                if (evicted_pool->canEvict()) {
+                    auto it = _pools.find(evicted_key);
+                    if (it != _pools.end() && it->second == evicted_pool) {
+                        _pools.erase(it);
+                    }
+                }
                 closing_guard.remove(evicted_key);
             }
+            evicted_pool.reset();
         }
     }
     if (originating_pool) {

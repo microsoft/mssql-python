@@ -1452,6 +1452,49 @@ int main() {
                 require(pool.canEvict(), "Recovered pool retained capacity");
             });
         }
+        for (bool otherKeyEviction : {false, true}) {
+            run("manager retains failed retirement until teardown succeeds", [otherKeyEviction] {
+                auto& manager = ConnectionPoolManager::getInstance();
+                manager.configure(1, -1);
+                const std::u16string key = u"native manager retirement";
+                std::weak_ptr<ConnectionPool> origin;
+                auto old = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+                manager.returnConnection(key, origin, old);
+                disconnectFailures = 2;
+                std::weak_ptr<ConnectionPool> otherOrigin;
+                std::shared_ptr<Connection> other;
+                if (otherKeyEviction) {
+                    manager.configure(1, -1);  // Trigger the lazy sweep without a clock delay.
+                    other = manager.acquireConnection(u"other native retirement", py::dict(),
+                        u"other native retirement", py::none(), &otherOrigin);
+                }
+                bool blocked = false;
+                std::weak_ptr<ConnectionPool> replacementOrigin;
+                std::shared_ptr<Connection> replacement;
+                try {
+                    replacement = manager.acquireConnection(key, py::dict(), key,
+                                                           py::none(), &replacementOrigin);
+                } catch (const std::runtime_error& error) {
+                    require(std::string(error.what()).find("pool size limit reached") !=
+                                std::string::npos, "Unexpected retirement error");
+                    blocked = true;
+                }
+                const bool retained = !origin.expired();
+                const auto opensDuringFailure = logins;
+                disconnectFailures = 0;
+                if (blocked) {
+                    replacement = manager.acquireConnection(key, py::dict(), key,
+                                                           py::none(), &replacementOrigin);
+                    require(!old->getDbcHandle(), "Retry did not tear down the original DBC");
+                }
+                manager.discardConnection(replacementOrigin, replacement);
+                if (other) manager.discardConnection(otherOrigin, other);
+                old->disconnectNoThrow();
+                manager.closePools();
+                require(blocked && retained && opensDuringFailure == (otherKeyEviction ? 2 : 1),
+                        "Manager replaced a pool while failed teardown retained its live DBC");
+            });
+        }
         ConnectionPoolManager::getInstance().closePools();
         std::cout << passed << " native pool tests passed\n";
         return 0;

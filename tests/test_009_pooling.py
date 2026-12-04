@@ -1671,6 +1671,7 @@ def test_old_pool_generation_cannot_enter_replacement_pool(conn_str):
             assert first_identity != second_identity
             assert old_identity not in (first_identity, second_identity)
 
+            # Repeated close must not release a current-generation slot.
             old.close()
 
             try:
