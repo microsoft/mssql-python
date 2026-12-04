@@ -655,7 +655,8 @@ jobs:
 - job: PytestOnMacOS
   dependsOn: SelectRsRuntime
   displayName: 'macOS x86_64'
-  timeoutInMinutes: 90
+  # Colima setup plus the full covered suite can exceed 90 minutes on hosted runners.
+  timeoutInMinutes: 120
   pool:
     vmImage: 'macos-latest'
 
@@ -2656,9 +2657,23 @@ jobs:
     displayName: 'Use Python 3.12 for coverage build and tests'
 
   - script: |
+      set -euo pipefail
       # Install build dependencies
       sudo apt-get update
-      sudo apt-get install -y cmake gcc g++ lcov unixodbc-dev llvm clang
+      sudo apt-get install -y cmake gcc g++ lcov unixodbc-dev llvm clang curl
+
+      # LCOV 2.4 fails on Python function records with no matching DA line.
+      # 2.6 fixes that renderer bug without ignoring coverage errors or losing metrics.
+      cd "$(Agent.TempDirectory)"
+      curl --fail --location --retry 3 --connect-timeout 10 --max-time 120 \
+        https://github.com/linux-test-project/lcov/releases/download/v2.6/lcov-2.6.tar.gz \
+        --output lcov-2.6.tar.gz
+      echo "67a45db99b8ef0260c3fac9a2e3749fd8fa350a15e235dd3c29b356d97755c75  lcov-2.6.tar.gz" \
+        | sha256sum --check --strict
+      tar -xzf lcov-2.6.tar.gz
+      sudo make -C lcov-2.6 install LCOV_NO_DOC=1 LCOV_NO_XS=1
+      lcov --version
+      genhtml --version
     displayName: 'Install build dependencies'
 
   - script: |

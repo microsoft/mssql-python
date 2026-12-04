@@ -15,10 +15,57 @@
 #include <vector>
 
 #define SQL_MAX_SMALL_INT 32767        // Maximum value for SQLSMALLINT
+#define ACCESS_TOKEN_LENGTH_HEADER_SIZE 4
 
 // Logging uses LOG() macro for all diagnostic output
 #include "logger_bridge.hpp"
 #include "performance_counter.hpp"
+
+static void validateAccessTokenStructure(const py::object& value) {
+    const bool isBytes = py::isinstance<py::bytes>(value);
+    if (!isBytes && !py::isinstance<py::bytearray>(value)) {
+        ThrowStdException("SQL_COPT_SS_ACCESS_TOKEN must be supplied as bytes or bytearray.");
+    }
+    const Py_ssize_t bufferSize =
+        isBytes ? PyBytes_GET_SIZE(value.ptr()) : PyByteArray_GET_SIZE(value.ptr());
+    if (bufferSize < ACCESS_TOKEN_LENGTH_HEADER_SIZE ||
+        bufferSize > std::numeric_limits<SQLINTEGER>::max()) {
+        ThrowStdException(
+            "Invalid SQL_COPT_SS_ACCESS_TOKEN structure: expected a 4-byte length "
+            "header and a payload that fits SQLINTEGER.");
+    }
+    const char* data =
+        isBytes ? PyBytes_AS_STRING(value.ptr()) : PyByteArray_AS_STRING(value.ptr());
+    SQLUINTEGER payloadLength = 0;
+    for (int i = 0; i < ACCESS_TOKEN_LENGTH_HEADER_SIZE; ++i) {
+        payloadLength |=
+            static_cast<SQLUINTEGER>(static_cast<unsigned char>(data[i])) << (8 * i);
+    }
+    if (payloadLength == 0 || payloadLength % 2 != 0 ||
+        static_cast<size_t>(payloadLength) !=
+            static_cast<size_t>(bufferSize - ACCESS_TOKEN_LENGTH_HEADER_SIZE)) {
+        ThrowStdException(
+            "Invalid SQL_COPT_SS_ACCESS_TOKEN structure: the length header must "
+            "match a non-empty, even-length token payload.");
+    }
+}
+
+static void validateAccessTokenAttributes(const py::dict& attrs) {
+    // Match applyAttrsBefore's key conversion rather than Python dictionary equality.
+    for (const auto& item : attrs) {
+        int key;
+        try {
+            key = py::cast<int>(item.first);
+        } catch (const py::cast_error&) {
+            continue;
+        } catch (const py::error_already_set&) {
+            continue;
+        }
+        if (key == SQL_COPT_SS_ACCESS_TOKEN) {
+            validateAccessTokenStructure(py::reinterpret_borrow<py::object>(item.second));
+        }
+    }
+}
 
 static bool isPythonFinalizing() {
     if (Py_IsInitialized() == 0) {
@@ -116,7 +163,7 @@ void Connection::connect(const py::dict& attrs_before) {
 
 void Connection::disconnect(bool rollbackBeforeDisconnect) {
     PERF_TIMER("Connection::disconnect");
-    clearResultMetadata();
+    clearResultMetadata(true);
     // Determine GIL state once, up front. disconnect() runs both from
     // pybind11-bound methods (GIL held) and from GIL-less destructor / shutdown
     // paths: Connection::~Connection() dropping the last shared_ptr, or teardown
@@ -260,7 +307,8 @@ void Connection::checkError(SQLRETURN ret) const {
     }
 }
 
-void Connection::clearResultMetadata() {
+void Connection::clearResultMetadata(bool discardPendingRows,
+                                     std::optional<int64_t> requestedAutocommit) {
     std::vector<SqlHandlePtr> handles;
     {
         std::lock_guard<std::mutex> lock(_childHandlesMutex);
@@ -271,10 +319,21 @@ void Connection::clearResultMetadata() {
             }
         }
     }
+    // Pool checkout and setters without pending rows need no extra ODBC probe.
+    if (requestedAutocommit &&
+        std::any_of(handles.begin(), handles.end(),
+                    [](const auto& handle) { return bool(handle->pendingArrowRows()); })) {
+        const SQLINTEGER currentMode = getAutocommit() ? SQL_AUTOCOMMIT_ON : SQL_AUTOCOMMIT_OFF;
+        discardPendingRows = *requestedAutocommit != currentMode;
+    }
     // Releasing the last handle can acquire the connection cleanup gate.
     // Keep that destruction outside the child-list lock.
     for (const auto& handle : handles) {
-        handle->resultMetadata.clear();
+        if (discardPendingRows) {
+            handle->clearResult();
+        } else {
+            handle->resultMetadata.clear();
+        }
     }
 }
 
@@ -287,7 +346,7 @@ void Connection::commit() {
     }
     updateLastUsed();
     LOG("Committing transaction");
-    clearResultMetadata();
+    clearResultMetadata(true);
     SQLRETURN ret;
     {
         // Release the GIL during the blocking SQLEndTran network round-trip.
@@ -306,7 +365,7 @@ void Connection::rollback() {
     }
     updateLastUsed();
     LOG("Rolling back transaction");
-    clearResultMetadata();
+    clearResultMetadata(true);
     SQLRETURN ret;
     {
         // Release the GIL during the blocking SQLEndTran network round-trip.
@@ -325,14 +384,15 @@ void Connection::setAutocommit(bool enable, bool force) {
     if (!_dbcHandle) {
         ThrowStdException("Connection handle not allocated");
     }
-    clearResultMetadata();
     // Only successful native sanitation with no retained statement/raw handle
     // aliases proves ON. A new login or _autocommit alone is not proof.
     if (!force && enable && _dbcHandle->get() && _poolClean && !_poolProofDisabled) {
+        clearResultMetadata();
         _autocommit = true;
         return;
     }
     SQLINTEGER value = enable ? SQL_AUTOCOMMIT_ON : SQL_AUTOCOMMIT_OFF;
+    clearResultMetadata(true, value);
     LOG("Setting autocommit=%d", enable);
     SQLRETURN ret;
     {
@@ -445,7 +505,7 @@ SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value, bool&
     if (!scalarLoginTimeout) {
         _poolProofDisabled = true;
     }
-    clearResultMetadata();
+    clearResultMetadata(attribute == SQL_ATTR_RESET_CONNECTION);
     LOG("Setting SQL attribute=%d", attribute);
     // SQLPOINTER ptr = nullptr;
     // SQLINTEGER length = 0;
@@ -469,6 +529,10 @@ SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value, bool&
         return SQL_ERROR;
     }
 
+    if (attribute == SQL_COPT_SS_ACCESS_TOKEN) {
+        validateAccessTokenStructure(value);
+    }
+
     if (py::isinstance<py::int_>(value)) {
         // Get the integer value
         int64_t longValue;
@@ -485,6 +549,9 @@ SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value, bool&
             (longValue < 0 ||
              static_cast<uint64_t>(longValue) > std::numeric_limits<SQLUINTEGER>::max())) {
             _poolProofDisabled = true;
+        }
+        if (attribute == SQL_ATTR_AUTOCOMMIT) {
+            clearResultMetadata(true, longValue);
         }
 
         SQLRETURN ret;
@@ -673,7 +740,7 @@ bool Connection::reset(unsigned int timeoutSeconds, bool autocommit) {
         return false;
     }
     const bool sessionClean = _poolClean && _poolSessionReset && !_poolProofDisabled;
-    clearResultMetadata();
+    clearResultMetadata(true);
     // Login and statement timeouts do not bound connection-attribute calls.
     // Keep a finite connection timeout through reset and lease configuration;
     // retain it on failure so discarding the candidate is bounded too (#854).
@@ -867,24 +934,21 @@ py::dict Connection::invokeTokenFactory(const py::object& tokenFactory,
                                         long long& outExpiryEpoch) {
     outExpiryEpoch = 0;
     py::object result = tokenFactory();
+    py::dict attrs;
     // New contract: factory returns (attrs, expires_on). Remain
     // backward compatible with the legacy contract where it returned a
     // bare attrs dict.
-    if (py::isinstance<py::tuple>(result)) {
+    if (py::isinstance<py::tuple>(result) && py::len(result) >= 1) {
         py::tuple parts = result.cast<py::tuple>();
-        // Defensive: a well-formed factory always returns at least (attrs,).
-        // Guard the index so a misbehaving/empty tuple falls through to the
-        // cast below (which raises a clear tuple->dict error) instead of an
-        // out-of-range access on parts[0].
-        if (parts.size() >= 1) {
-            py::dict attrs = parts[0].cast<py::dict>();
-            if (parts.size() > 1 && !parts[1].is_none()) {
-                outExpiryEpoch = parts[1].cast<long long>();
-            }
-            return attrs;
+        attrs = parts[0].cast<py::dict>();
+        if (parts.size() > 1 && !parts[1].is_none()) {
+            outExpiryEpoch = parts[1].cast<long long>();
         }
+    } else {
+        attrs = result.cast<py::dict>();
     }
-    return result.cast<py::dict>();
+    validateAccessTokenAttributes(attrs);
+    return attrs;
 }
 
 void Connection::setTokenExpiry(long long epochSeconds) {
@@ -920,6 +984,10 @@ ConnectionHandle::ConnectionHandle(const std::u16string& connStr, bool usePool,
                                    const py::object& tokenFactory)
     : _usePool(usePool), _connStr(connStr), _poolKey(poolKey.empty() ? connStr : poolKey) {
     PERF_TIMER("ConnectionHandle::ConnectionHandle");
+    // Pool hits skip setAttribute(), but explicit token buffers must still be valid.
+    if (!attrsBefore.is_none()) {
+        validateAccessTokenAttributes(attrsBefore);
+    }
     if (_usePool) {
         _conn = ConnectionPoolManager::getInstance().acquireConnection(_connStr, attrsBefore,
                                                                        _poolKey, tokenFactory,

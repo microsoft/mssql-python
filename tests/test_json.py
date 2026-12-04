@@ -12,7 +12,7 @@ from dataclasses import FrozenInstanceError
 from datetime import date
 from decimal import Decimal
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -930,11 +930,16 @@ def test_json_rejects_conflicting_hints_before_execution(json_connection, batch)
 
 @pytest.mark.parametrize("method", ["arrow", "arrow_batch", "arrow_reader"])
 def test_json_arrow_boundary_does_not_consume_rows(json_connection, method):
+    pa = pytest.importorskip("pyarrow")
     with json_connection.cursor() as cursor:
-        cursor.execute("SELECT CAST(N'{}' AS JSON)")
-        with pytest.raises(NotSupportedError, match="Arrow"):
-            getattr(cursor, method)()
+        cursor.execute("SELECT CAST(N'{}' AS JSON) AS doc")
+        result = getattr(cursor, method)(batch_size=0)
+        if method != "arrow_reader":
+            assert result.num_rows == 0
+        assert result.schema.field("doc").type == pa.large_string()
         assert json.loads(cursor.fetchone()[0]) == {}
+        if method == "arrow_reader":
+            result.close()
 
 
 @pytest.mark.parametrize("base", [dict, list, str, int, float])
@@ -1255,6 +1260,8 @@ def test_json_streamed_batch_row_shape_rejected_before_writes(json_connection):
 def test_json_bulk_guard_preserves_iterator_boundary(db_connection, monkeypatch):
     import mssql_python.cursor as cursor_module
 
+    monkeypatch.setattr(cursor_module, "_BULKCOPY_JSON_RUNTIME_QUALIFIED", False)
+
     consumed = []
     json_checks = []
     original_isinstance = isinstance
@@ -1291,7 +1298,10 @@ def test_json_bulk_guard_preserves_iterator_boundary(db_connection, monkeypatch)
 
 
 @pytest.mark.parametrize("later_row", [False, True])
-def test_json_bulk_core_rejects_without_consuming_tail(json_connection, later_row):
+def test_json_bulk_core_rejects_without_consuming_tail(json_connection, later_row, monkeypatch):
+    import mssql_python.cursor as cursor_module
+
+    monkeypatch.setattr(cursor_module, "_BULKCOPY_JSON_RUNTIME_QUALIFIED", False)
     name = "json_bulk_" + uuid.uuid4().hex
     consumed = []
 
@@ -1328,3 +1338,311 @@ def test_bulk_unrelated_value_error_is_preserved(db_connection, monkeypatch):
         with pytest.raises(ValueError) as caught:
             cursor.bulkcopy("unused", [(object(),)])
         assert caught.value is error
+
+
+@pytest.fixture
+def bulk_json_cursor(monkeypatch):
+    from mssql_python._query_operation import QueryConnectionState, QuerySlot
+
+    cursor = Cursor.__new__(Cursor)
+    cursor._query_slot = QuerySlot()
+    cursor._connection = SimpleNamespace(
+        _query_state=QueryConnectionState(), _is_connected=True, closed=False
+    )
+    cursor.closed = False
+    cursor.hstmt = None
+    core = Mock()
+    monkeypatch.setattr(cursor, "_bulkcopy_core_and_validate", lambda *args: core)
+    monkeypatch.setattr(cursor, "_build_pycore_context", dict)
+    return cursor, core
+
+
+@pytest.mark.parametrize("as_row", [False, True])
+@pytest.mark.parametrize("mappings", [None, ["doc"], [(1, "doc")]])
+def test_bulk_json_bridge_snapshots_are_lazy_and_mapped(
+    bulk_json_cursor, monkeypatch, as_row, mappings
+):
+    from mssql_python import Row
+    import mssql_python.cursor as cursor_module
+
+    cursor, core = bulk_json_cursor
+    monkeypatch.setattr(cursor_module, "_BULKCOPY_JSON_RUNTIME_QUALIFIED", True)
+    original = {"value": [1]}
+    snapshot = Json(original)
+    original["value"].append(2)
+    text = Json(' {"escaped":"\\u0000\\u03bb","key":1,"key":2} ')
+    documents = [snapshot, text, snapshot, None]
+    consumed = []
+    seen = []
+    core.BulkCopyJson.side_effect = lambda value: SimpleNamespace(text=value)
+    monkeypatch.setattr(json, "loads", Mock(side_effect=AssertionError("No JSON parse")))
+    monkeypatch.setattr(json, "dumps", Mock(side_effect=AssertionError("No JSON serialization")))
+
+    def rows():
+        for index, document in enumerate(documents):
+            consumed.append(index)
+            values = (
+                (text, document, original)
+                if mappings == [(1, "doc")]
+                else (document, text, original) if mappings else (document,)
+            )
+            yield Row._fast_create(values, None, None) if as_row else values
+
+    def consume(_table, rows, **kwargs):
+        assert consumed == [0]  # Existing wrapper reads only the first row for representation.
+        mapped = 1 if mappings == [(1, "doc")] else 0
+        for index, row in enumerate(rows):
+            assert consumed == list(range(index + 1))
+            seen.append(row)
+            document = documents[index]
+            assert row[mapped] is None if document is None else row[mapped].text is document._text
+            if mappings:
+                assert row[1 - mapped] is text
+                assert row[2] is original
+        return {"rows_copied": len(seen)}
+
+    native = core.PyCoreConnection.return_value.cursor.return_value
+    native.bulkcopy.side_effect = consume
+    assert cursor.bulkcopy("unused", rows(), column_mappings=mappings)["rows_copied"] == 4
+    assert [call.args[0] for call in core.BulkCopyJson.call_args_list] == [
+        snapshot._text,
+        text._text,
+        snapshot._text,
+    ]
+    assert snapshot._text == '{"value":[1]}'
+    native.close.assert_called_once()
+    core.PyCoreConnection.return_value.close.assert_called_once()
+
+
+def test_bulk_json_unqualified_runtime_does_not_use_carrier(bulk_json_cursor, monkeypatch):
+    import mssql_python.cursor as cursor_module
+
+    cursor, core = bulk_json_cursor
+    monkeypatch.setattr(cursor_module, "_BULKCOPY_JSON_RUNTIME_QUALIFIED", False)
+    value = Json({})
+    consumed = []
+
+    def rows():
+        yield (value,)
+        consumed.append("tail")
+        yield (None,)
+
+    def consume(_table, rows, **kwargs):
+        assert next(rows)[0] is value
+        raise ValueError("Unsupported Python type for bulk copy: Json")
+
+    core.PyCoreConnection.return_value.cursor.return_value.bulkcopy.side_effect = consume
+    with pytest.raises(NotSupportedError, match="bulk copy"):
+        cursor.bulkcopy("unused", rows())
+    core.BulkCopyJson.assert_not_called()
+    assert consumed == []
+
+
+def test_bulk_json_legacy_cells_are_not_snapshotted_or_prefetched():
+    from mssql_python.json import _bulkcopy_json_rows
+
+    cell = {"value": 0}
+    carrier = Mock(side_effect=AssertionError("Legacy cells must reach native conversion"))
+
+    def rows():
+        for value in range(3):
+            cell["value"] = value
+            yield (cell, [value], "{}", None)
+
+    for index, row in enumerate(_bulkcopy_json_rows(rows(), carrier, None)):
+        assert row[0] is cell
+        assert row == ({"value": index}, [index], "{}", None)
+    carrier.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [Json("{}"), "{}"], ids=["typed-json", "text"])
+def test_bulk_json_bridge_preserves_invalid_row_shape(value):
+    from mssql_python.json import _bulkcopy_json_rows
+
+    invalid_row = [value]
+    carrier = Mock()
+    rows = _bulkcopy_json_rows([(None,), invalid_row], carrier, None)
+
+    assert next(rows) == (None,)
+    assert next(rows) is invalid_row
+    carrier.assert_not_called()
+
+
+def test_bulk_json_bridge_preserves_vector_rejection(bulk_json_cursor, monkeypatch):
+    from mssql_python import Vector
+    import mssql_python.cursor as cursor_module
+
+    cursor, core = bulk_json_cursor
+    monkeypatch.setattr(cursor_module, "_BULKCOPY_JSON_RUNTIME_QUALIFIED", True)
+    native = core.PyCoreConnection.return_value.cursor.return_value
+    native.bulkcopy.side_effect = lambda _table, rows, **kwargs: list(rows)
+    with pytest.raises(NotSupportedError, match="Vector bulk copy"):
+        cursor.bulkcopy("unused", [(Json({}), Vector([1, 2]))])
+    native.close.assert_called_once()
+
+
+@pytest.mark.parametrize("has_carrier", [False, True])
+def test_json_bulk_runtime_namespace_package(monkeypatch, request, has_carrier):
+    package = ModuleType("mssql_py_core")
+    package.__path__ = []
+    native = ModuleType("mssql_py_core.mssql_py_core")
+    if has_carrier:
+        native.BulkCopyJson = Mock()
+    monkeypatch.setitem(sys.modules, "mssql_py_core", package)
+    monkeypatch.setitem(sys.modules, "mssql_py_core.mssql_py_core", native)
+
+    if not has_carrier:
+        with pytest.raises(pytest.skip.Exception, match="no JSON bulk carrier"):
+            request.getfixturevalue("json_bulk_runtime")
+    else:
+        try:
+            request.getfixturevalue("json_bulk_runtime")
+        except pytest.skip.Exception as error:
+            pytest.fail(f"Native carrier was available but qualification skipped: {error}")
+
+
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "Type JSON is not a defined system type.",
+        "Type json is not a defined system type.",
+        None,
+        "The SELECT permission was denied.",
+    ],
+)
+def test_json_bulk_connection_capability_diagnostic(monkeypatch, diagnostic):
+    import conftest
+    from mssql_python import ProgrammingError
+
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    error = ProgrammingError(diagnostic, "42000") if diagnostic else None
+    cursor.execute.side_effect = error
+    connect_mock = MagicMock()
+    connect_mock.return_value.__enter__.return_value = connection
+    monkeypatch.setattr(conftest, "connect", connect_mock)
+    probe = conftest.json_bulk_connection.__wrapped__(None, "unused")
+    try:
+        if diagnostic and "not a defined system type" in diagnostic:
+            with pytest.raises(pytest.skip.Exception, match="does not support native JSON"):
+                next(probe)
+        elif error:
+            with pytest.raises(ProgrammingError) as caught:
+                next(probe)
+            assert caught.value is error
+        else:
+            assert next(probe) is connection
+    finally:
+        probe.close()
+    connect_mock.return_value.__exit__.assert_called_once()
+
+
+def test_bulk_json_native_snapshots_and_mutable_legacy_cells(json_bulk_connection, monkeypatch):
+    table = "json_bulk_" + uuid.uuid4().hex
+    original = {"value": 1}
+    snapshot = Json(original)
+    original["value"] = 99
+    mutable = {"value": 0}
+    original_dumps = json.dumps
+
+    def serialize_legacy(value, *args, **kwargs):
+        assert value is mutable
+        return original_dumps(value, *args, **kwargs)
+
+    legacy_dumps = Mock(side_effect=serialize_legacy)
+
+    def rows():
+        for index in range(3):
+            mutable["value"] = index
+            yield (index, snapshot, mutable, Json("invalid but unmapped"))
+
+    with json_bulk_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (id INT, doc JSON, legacy JSON)")
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(json, "loads", Mock(side_effect=AssertionError("No parse")))
+                patch.setattr(json, "dumps", legacy_dumps)
+                result = cursor.bulkcopy(
+                    table,
+                    rows(),
+                    column_mappings=["id", "doc", "legacy"],
+                    batch_size=2,
+                    use_internal_transaction=True,
+                )
+            assert result["rows_copied"] == 3
+            assert legacy_dumps.call_count == 3
+            cursor.execute(
+                f"SELECT id, JSON_VALUE(doc, '$.value'), JSON_VALUE(legacy, '$.value') "
+                f"FROM {table} ORDER BY id"
+            )
+            assert [tuple(row) for row in cursor.fetchall()] == [
+                (0, "1", "0"),
+                (1, "1", "1"),
+                (2, "1", "2"),
+            ]
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+def test_bulk_json_native_mapping_and_wrong_destination(json_bulk_runtime, conn_str):
+    table = "json_bulk_mapping_" + uuid.uuid4().hex
+    with connect(conn_str, autocommit=True) as connection, connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (id INT, doc NVARCHAR(MAX))")
+        try:
+            result = cursor.bulkcopy(
+                table,
+                [(Json("invalid unmapped"), 1, "legacy")],
+                column_mappings=[(1, "id"), (2, "doc")],
+                use_internal_transaction=True,
+            )
+            assert result["rows_copied"] == 1
+            with pytest.raises(ValueError, match="requires a JSON destination"):
+                cursor.bulkcopy(table, [(2, Json({}))], use_internal_transaction=True)
+            cursor.execute(f"SELECT id, doc FROM {table}")
+            assert [tuple(row) for row in cursor.fetchall()] == [(1, "legacy")]
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("value", [Json("{}"), "{}"], ids=["typed-json", "text"])
+def test_bulk_json_native_rejects_later_list_row(json_bulk_runtime, conn_str, value):
+    table = "json_bulk_row_shape_" + uuid.uuid4().hex
+    tail_consumed = []
+
+    def rows():
+        yield (None,)
+        yield [value]
+        tail_consumed.append(True)
+        yield (None,)
+
+    with connect(conn_str, autocommit=True) as connection, connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc NVARCHAR(MAX))")
+        try:
+            with pytest.raises(ValueError, match="Expected tuple"):
+                cursor.bulkcopy(table, rows(), batch_size=0, use_internal_transaction=True)
+            assert tail_consumed == []
+            assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchval() == 0
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("method", ["arrow", "arrow_batch", "arrow_reader"])
+@pytest.mark.parametrize("output", ["text", "objects"])
+def test_json_arrow_returns_text_not_decoded_objects(json_connection, method, output):
+    pa = pytest.importorskip("pyarrow")
+    text = json.dumps({"text": "\u03bb\U0001f600" * 6000}, ensure_ascii=False)
+    with json_connection.cursor() as cursor:
+        cursor.json_output = output
+        cursor.execute(
+            "SELECT CAST(? AS JSON) AS doc, 0 AS id "
+            "UNION ALL SELECT NULL, 1 UNION ALL SELECT CAST(N'[]' AS JSON), 2 ORDER BY id",
+            text,
+        )
+        assert cursor._column_sql_types[0] == SQL_SS_JSON
+        result = getattr(cursor, method)()
+        if method == "arrow_reader":
+            result = result.read_all()
+        assert result.schema.field("doc").type == pa.large_string()
+        values = result.column("doc").to_pylist()
+        assert json.loads(values[0]) == json.loads(text)
+        assert values[1:] == [None, "[]"]

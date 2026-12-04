@@ -2350,7 +2350,7 @@ def test_ci_reuses_profiling_builds_without_changing_release_defaults():
     assert "ArtifactName: 'ddbc_bindings'" in windows
     assert "Hosted Windows timings varied more than the regression threshold" in windows
     macos = pipeline.split("- job: PytestOnMacOS\n", 1)[1].split("\n- job:", 1)[0]
-    assert "timeoutInMinutes: 90" in macos
+    assert "timeoutInMinutes: 120" in macos
     assert "ENABLE_PROFILING" not in macos
     assert "--reuse-candidate" not in macos
     assert "AdventureWorks2022" not in macos

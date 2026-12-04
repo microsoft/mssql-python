@@ -123,6 +123,39 @@ def test_modified_pipeline_yaml_parses():
             assert isinstance(yaml.safe_load(path.read_text(encoding="utf-8")), dict), path
 
 
+@pytest.mark.skipif(
+    not shutil.which("bash") or not shutil.which("genhtml"),
+    reason="Requires Bash and LCOV, as on the unified coverage runner",
+)
+@pytest.mark.parametrize("hits", [0, 1])
+def test_unified_coverage_html_handles_function_without_line_record(tmp_path, hits):
+    """Python LCOV can locate a function on a line without a DA record."""
+    (tmp_path / "example.py").write_text("def example():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "total.info").write_text(
+        "TN:\nSF:example.py\n"
+        f"FN:1,2,example\nFNDA:{hits},example\nFNF:1\nFNH:{hits}\n"
+        f"DA:2,{hits}\nLF:1\nLH:{hits}\nend_of_record\n",
+        encoding="utf-8",
+    )
+    source = (ROOT / "generate_codecov.sh").read_text(encoding="utf-8")
+    render = source.split('echo "[ACTION] Generating HTML coverage report"\n', 1)[1]
+    render = render.split("# Generate Cobertura XML", 1)[0]
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", render],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    html = (tmp_path / "unified-coverage" / "index.html").read_text(encoding="utf-8")
+    for metric in ("Lines", "Functions"):
+        row = re.search(rf"{metric}:</td>(.*?)</tr>", html, re.DOTALL)
+        assert row is not None, html
+        counts = re.findall(r'<td class="headerCovTableEntry">(\d+)</td>', row[1])
+        assert counts == ["1", str(hits)], (metric, row[1])
+
+
 def test_conda_pipeline_no_longer_passes_removed_transport_provenance():
     for path in (
         PIPELINES / "conda-release-pipeline.yml",

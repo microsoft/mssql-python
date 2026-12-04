@@ -139,6 +139,8 @@ This favors bounded validation latency over trying every idle connection during 
 
 > **`DefaultAzureCredential` is not recommended for multi-user pooling:** `ActiveDirectoryDefault` resolves to whatever ambient identity `DefaultAzureCredential` discovers (environment, managed identity, developer sign-in, etc.), which is a single process-wide identity. It is well suited to single-identity services but does **not** distinguish between end users, so pooled connections opened with it are not isolated per user. The driver emits a one-time warning in this case. For genuinely multi-user workloads, use a per-user token provider instead. (You will also see this noted in the emitted log warning.) Because a `DefaultAzureCredential` pool is keyed on the token hash rather than a stable identity, it is also **not** expiry-aware: the driver-acquired token is reused until the connection dies, so it is best suited to short-lived or single-identity use.
 
+Raw tokens in `attrs_before[1256]` must be `bytes` or `bytearray` containing a four-byte little-endian payload length followed by the expanded token bytes (normally UTF-16LE, without a terminator). The length must exactly match a non-empty, even-length payload, and the entire buffer must fit ODBC's signed 32-bit length argument. Malformed structures, including empty buffers, raise `OperationalError` before pool checkout or passing the token to ODBC. The shared native validation also covers both deferred token factory return formats when invoked, including near-expiry refreshes before same-token pooled reuse; dictionaries without a token remain valid. It does not parse JWTs or validate credential expiry, signatures, or audiences.
+
 ### DBAPI v2.0 Compliance
  
 The Microsoft **mssql-python** module is designed to be fully compliant with the DB API 2.0 specification. This ensures that the driver adheres to a standardized interface for database access in Python, providing consistency and reliability across different database systems. Key aspects of DBAPI v2.0 compliance include:
@@ -202,6 +204,69 @@ raise `ProgrammingError` before any warning is emitted or settings are stored.
 example, requesting ASCII with `SQL_CHAR` does not cause non-ASCII parameters to
 raise encoding errors. Use `setencoding()` with no arguments to restore the
 supported defaults. `setdecoding()` independently controls how result data is read.
+
+### Cursor size and native buffer limits
+
+Row counts must be integers, not booleans. The following limits are inclusive:
+
+| API setting | Accepted row count | Meaning of zero |
+| --- | --- | --- |
+| `Cursor.arraysize` | 1 to 1,000,000 | Not accepted |
+| `Cursor.fetchmany(size)` | 0 to 1,000,000; `None` uses `arraysize` | Returns an empty list without fetching |
+| `Cursor.arrow_batch(batch_size)`, `arrow(batch_size)`, `arrow_reader(batch_size)` | 0 to 1,000,000 | Schema only; no data rows |
+| `Cursor.bulkcopy(batch_size)`, `bulkcopy_arrow(batch_size)` | 0 to 1,000,000 | Uses the native core's default batch/commit behavior |
+
+Native array-bound `executemany()` calls also accept at most 1,000,000 parameter
+sets per call; an empty input remains a no-op. These are per-batch limits, not
+limits on the total number of rows in a result or table. Bulk-copy `batch_size`
+controls rows per batch/commit, not the total source size.
+
+Negative row counts now raise `ValueError`, rather than acting like empty or
+unbounded requests. Boolean and other non-integer row counts raise `TypeError`.
+In particular, negative Arrow sizes no longer produce an empty result.
+
+Native fetch buffers have a cumulative **256 MiB** allocation budget, including
+Arrow data buffers and native rowset storage. Native parameter-array buffers have
+a separate cumulative **256 MiB** budget across all columns in one array-bound
+`executemany()` call. A row count within the allowed range can still exceed its
+byte budget when columns are wide. Parameter-array storage grows with the number
+of parameter sets times the sum of each column's native element width and length
+indicator; text buffers also include terminators, and wide text uses two-byte
+UTF-16 code units. NULL rows still reserve array slots.
+
+For Arrow fetches, `batch_size` is an upper bound, not a guaranteed batch length.
+When the next row would exceed the native budget, the driver returns completed
+rows and retains the overflow row and any unread fetched rows for the next fetch.
+A short batch does **not** indicate end of results: continue until an empty batch.
+`arrow()` and `arrow_reader()` do this automatically. Row-wise fetch methods can
+also consume these pending rows; `fetchmany()` may return a short batch while
+draining them, so continue until an empty list.
+
+If a single row cannot coexist with its Arrow output within the budget, the
+driver raises an allocation-limit error and retains the row. It can be recovered
+with a row-wise fetch if its source buffers fit. If the source buffers themselves
+exceed the budget, retries continue to fail rather than skipping the row.
+Executing another statement, moving to the next result set, cancelling, or closing
+abandons pending rows. Connection resets, transaction completion, and autocommit
+changes invalidate them with the result state. Non-resetting connection attributes
+preserve pending rows, and schema-only Arrow requests do not consume them.
+
+For allocation-limit errors, reduce `fetchmany()`/Arrow batch sizes or split
+`executemany()` inputs into smaller calls, and avoid unnecessarily large
+`setinputsizes()` hints. Non-numeric size hints must be non-negative integers no
+greater than 268,435,456 in the SQL type's size units; this does not guarantee that
+the corresponding byte allocation fits. Numeric hints describe precision/scale
+instead of buffer length and retain their normalization to supported SQL Server
+precision (up to 38). Boolean or negative size/scale hints raise `ValueError`.
+Formatted DECIMAL/NUMERIC parameter text exceeding 4000 UTF-16 code units is
+rejected before native binding.
+
+These budgets bound the native buffers checked by the driver, **not total process
+memory or total result memory**. Python objects, driver/core allocations, input
+collections, and retained result batches consume additional memory. `fetchall()`
+and `arrow()` still materialize all remaining rows; process bounded
+`fetchmany()` batches or iterate `arrow_reader()` without retaining every batch
+when the complete result may not fit in memory.
 
 ### Native JSON (preview)
 
@@ -313,12 +378,54 @@ ordinary application SQL is not rewritten or retried.
 
 The synchronous `SQL_JSON` constant maps to `SQL_SS_JSON` (`-157`). The existing
 `mssql_python.async_query.SQL_JSON` is a separate Rust-backed symbol; do not pass
-type codes between backends. JSON support for Arrow, TVPs, async execution and
-bulk copy remains deferred. Bulk copy adds no Python JSON scan; the core's
-unsupported-`Json` diagnostic becomes `NotSupportedError` when that row is
-consumed. Other core errors propagate unchanged. The full design's Arrow
-text-retrieval release gate and wider platform/sanitizer qualification remain
-open.
+type codes between backends. TVPs and async execution do not support `Json`.
+
+Arrow fetching returns native JSON as `large_string()` text, including with
+`json_output="objects"`; it does not parse documents or produce an extension
+array. SQL NULL remains Arrow null. JSON is streamed through the wide-character
+LOB path, including when a provider reports a small column size.
+
+**Typed JSON bulk input is release-gated.** The pinned `mssql-python-rs==0.5.0`
+predates the merged JSON carrier and fail-fast source handling. The Python bridge
+is disabled until an exact published runtime containing **both** is qualified and
+pinned; finding a `BulkCopyJson` symbol is not enough. On the current pin, public
+`Json` cells remain untouched and only the core's exact mapped unsupported-`Json`
+diagnostic becomes `NotSupportedError`. Other errors propagate unchanged.
+
+Integration tests admit installed runtimes with `BulkCopyJson` and enable the
+bridge only within each test. The same selection runs the producer-failure and
+partial-commit tests; carrier presence alone does not qualify a runtime for
+production. CI records the exact selected Rust nightly and wheel hashes.
+
+With a qualified runtime, the bridge passes each mapped `Json` value's immutable
+serialized snapshot to the core without parsing or serializing it again.
+Unmapped cells are untouched, and bare string/dict/list conversions keep their
+existing behavior. Rows are consumed lazily, without look-ahead or replay;
+mutable legacy cells may be reused between yields.
+
+JSON Arrow bulk input requires that qualified runtime and **PyArrow >= 21.0.0**.
+The general `[pyarrow]` extra retains its **14.0.0** minimum: ordinary Arrow
+fetching, including JSON output as `large_string()`, does not require 21.
+The JSON-input qualification minimum is 21 because PyArrow 19/20 JSON
+`string_view()` input failed in the Rust Arrow 55 importer; a Python-only Arrow
+round trip did not expose that failure. JSON Arrow tests therefore require 21.
+Unlike the typed-row bridge, `bulkcopy_arrow()` delegates directly to the
+installed Rust runtime; it does not enforce the JSON runtime or PyArrow minimum.
+Do not use JSON Arrow input with an unqualified runtime/PyArrow combination.
+It accepts serialized `string()`, `large_string()` and `string_view()` values,
+plain or wrapped in canonical `pa.json_()`. Struct, List and Dictionary JSON
+serialization is not supported. Mapped field names, storage types and logical
+annotations are checked on every batch, including empty ones; unrelated metadata
+and unmapped fields are ignored. SQL Server validates object/array roots, so
+malformed text and scalar JSON such as `123`, `true` and textual `null` fail.
+Arrow null cells remain SQL NULL.
+
+Bulk copy uses a separate connection: the parent connection's rollback cannot
+undo it. On a qualified runtime, producer/import failures abort rather than
+returning a truncated success. Internal transactions roll back the active failing
+batch when the connection remains usable, but earlier committed batches may
+remain. Without internal transactions, do not assume rollback of accepted rows.
+There is no whole-load atomicity or zero-write guarantee.
 
 ### Native vector values
 

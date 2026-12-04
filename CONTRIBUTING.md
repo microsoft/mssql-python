@@ -129,6 +129,20 @@ Rust wheel in one offline pip invocation. Recipe tests still exercise both nativ
 installation and cross-platform extraction, enforce the same 30-second timeout,
 and verify that native installation uses one pip invocation.
 
+### Arrow allocation-budget stress tests
+
+The large-dataset Arrow native allocation-budget tests use the `stress` marker
+and are excluded from default pytest runs, including PR validation. The scheduled
+or manually triggered stress pipeline runs these cases on Windows and Linux and
+publishes separate JUnit results. Lightweight LOB-probe and wide-schema checks
+remain in the default suite.
+
+To run the budget cases locally with `DB_CONNECTION_STRING` configured:
+
+```console
+python -m pytest tests/test_004_cursor_arrow.py -v -m stress -k native_budget
+```
+
 ### Install Local Formatting Hooks
 
 From the repository root, with your Python 3.10+ development virtual environment
