@@ -1310,6 +1310,7 @@ def test_pool_checkout_attribute_failure_recovery(conn_str, failure, replacement
                                       ct.c_int, ct.c_void_p),
             "SQLSetConnectAttr_ptr": (ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int),
             "SQLDisconnect_ptr": (ct.c_void_p,),
+            "SQLFreeHandle_ptr": (ct.c_short, ct.c_void_p),
         }
         pointers = {name: ct.c_void_p.in_dll(library, name) for name in signatures}
         addresses = {name: pointer.value for name, pointer in pointers.items()}
@@ -1319,6 +1320,7 @@ def test_pool_checkout_attribute_failure_recovery(conn_str, failure, replacement
         injected = []
         timeouts = []
         disconnected = []
+        target_freed = False
 
         @types["SQLGetConnectAttr_ptr"]
         def get_attr(handle, attr, output, length, actual):
@@ -1349,13 +1351,24 @@ def test_pool_checkout_attribute_failure_recovery(conn_str, failure, replacement
 
         @types["SQLDisconnect_ptr"]
         def disconnect(handle):
-            disconnected.append(handle)
+            # A failed replacement login may reuse the freed candidate's address.
+            if not target_freed:
+                disconnected.append(handle)
             return originals["SQLDisconnect_ptr"](handle)
+
+        @types["SQLFreeHandle_ptr"]
+        def free_handle(kind, handle):
+            global target_freed
+            result = originals["SQLFreeHandle_ptr"](kind, handle)
+            if kind == 2 and handle == target and result in (0, 1):
+                target_freed = True
+            return result
 
         callbacks = {
             "SQLGetConnectAttr_ptr": get_attr,
             "SQLSetConnectAttr_ptr": set_attr,
             "SQLDisconnect_ptr": disconnect,
+            "SQLFreeHandle_ptr": free_handle,
         }
         leases = []
         try:
@@ -1402,6 +1415,7 @@ def test_pool_checkout_attribute_failure_recovery(conn_str, failure, replacement
                 leases.append(ms.connect(conn_str, autocommit=True, timeout=1))
             assert injected == [failure], injected
             assert disconnected.count(target) == 1, "Failed candidate was not cleaned up once"
+            assert target_freed, "Failed candidate's handle was not freed"
             expected_timeouts = {
                 "read": [], "set": [1], "restore": [1, 7], "autocommit": [1],
             }
@@ -1628,22 +1642,34 @@ def test_old_pool_generation_cannot_enter_replacement_pool(conn_str):
         from mssql_python import connect, pooling
 
         conn_str = os.environ["DB_CONNECTION_STRING"]
+        identity_query = (
+            "SELECT connection_id FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+        )
         pooling(max_size=2, idle_timeout=30)
         old = connect(conn_str, autocommit=True)
         old_cursor = old.cursor()
-        old_cursor.execute("SELECT @@SPID")
-        old_spid = old_cursor.fetchone()[0]
+        old_cursor.execute(identity_query)
+        old_identity = old_cursor.fetchone()[0]
         old_cursor.close()
 
         pooling(enabled=False)
         pooling(enabled=True, max_size=2, idle_timeout=30)
         first = connect(conn_str, autocommit=True)
-        second = connect(conn_str, autocommit=True)
+        second = None
         try:
-            first_spid = first.cursor().execute("SELECT @@SPID").fetchone()[0]
-            second_spid = second.cursor().execute("SELECT @@SPID").fetchone()[0]
-            assert first_spid != second_spid
-            assert old_spid not in (first_spid, second_spid)
+            try:
+                unexpected = connect(conn_str, autocommit=True)
+            except Exception as exc:
+                assert "pool size limit reached" in str(exc).lower()
+            else:
+                unexpected.close()
+                raise AssertionError("Old checked-out connection lost its reservation")
+            old.close()
+            second = connect(conn_str, autocommit=True)
+            first_identity = first.cursor().execute(identity_query).fetchone()[0]
+            second_identity = second.cursor().execute(identity_query).fetchone()[0]
+            assert first_identity != second_identity
+            assert old_identity not in (first_identity, second_identity)
 
             old.close()
 
@@ -1659,7 +1685,8 @@ def test_old_pool_generation_cannot_enter_replacement_pool(conn_str):
         finally:
             old.close()
             first.close()
-            second.close()
+            if second is not None:
+                second.close()
             pooling(enabled=False)
         """,
         conn_str,
