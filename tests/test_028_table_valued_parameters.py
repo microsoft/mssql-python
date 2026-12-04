@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 import uuid
 import weakref
@@ -448,6 +449,119 @@ def test_json_column_contract():
     text = TableValuedParameter("Documents", [("doc", SQL_WVARCHAR, 0)], [])
     with pytest.raises(TypeError, match="incompatible Python value"):
         text._validate_row((snapshot,), 0)
+
+
+@pytest.mark.parametrize("source_kind", ["sequence", "iterator"])
+def test_json_tvp_snapshot_streaming_with_shipped_driver(conn_str, tvp_schema, source_kind):
+    """Test native snapshot conversion, not provider JSON support, in an isolated process."""
+    from mssql_python import ddbc_bindings
+
+    addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
+    if "SQLBindParameter_ptr" not in addresses:
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested TVP binding interposition is unavailable")
+        pytest.skip("Requires a test-interposition build")
+    script = r"""
+        import ctypes as ct
+        import json
+        import os
+        import sys
+        from unittest.mock import Mock, patch
+        from mssql_python import (
+            Json, SQL_INTEGER, SQL_JSON, SQL_WVARCHAR, TableValuedParameter,
+            connect, ddbc_bindings,
+        )
+
+        schema, source_kind = sys.argv[1:]
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        bind_type = callback(
+            ct.c_short, ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_short,
+            ct.c_short, ct.c_size_t, ct.c_short, ct.c_void_p, ct.c_ssize_t,
+            ct.POINTER(ct.c_ssize_t),
+        )
+        with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+            pointer = ct.c_void_p.from_address(
+                ddbc_bindings.module._arrow_test_pointer_addresses["SQLBindParameter_ptr"]
+            )
+            original_address = pointer.value
+            bind = bind_type(original_address)
+            json_binds = []
+
+            @bind_type
+            def bind_json(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator):
+                if sqltype == SQL_JSON:
+                    json_binds.append((ordinal, direction, ctype, size, scale))
+                    # Only the test's driver call is text-backed. The native TVP
+                    # declaration/conversion remains JSON; no production fallback.
+                    sqltype = SQL_WVARCHAR
+                return bind(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator)
+
+            text = ' \n{"key":1,"key":2,"escaped":"\\u0000","text":"' + "\U0001f600" * 17000 + '"}\t'
+            source = {"values": [1, None]}
+            snapshot = Json(source)
+            source["values"].append("after snapshot")
+            rows = [[1, Json(text)], [2, None], [3, snapshot], [4, Json("[]")]]
+            original_cells = [row[1] for row in rows]
+            expected = [(1, text), (2, None), (3, snapshot._text), (4, "[]")]
+            seen = []
+
+            def generate():
+                for row in rows:
+                    seen.append(row[0])
+                    yield row
+
+            def table(source):
+                return TableValuedParameter(
+                    "Items", [("id", SQL_INTEGER), ("label", SQL_JSON)], source, schema=schema
+                )
+
+            sql = f"EXEC [{schema}].Echo ?, ?, ?"
+            try:
+                pointer.value = ct.cast(bind_json, ct.c_void_p).value
+                with connection.cursor() as cursor:
+                    reusable = table(rows)
+                    for _ in range(2):
+                        value = reusable if source_kind == "sequence" else table(generate())
+                        before = len(seen)
+                        dumps, loads = Mock(wraps=json.dumps), Mock(wraps=json.loads)
+                        with patch.object(json, "dumps", dumps), patch.object(json, "loads", loads):
+                            cursor.execute(sql, 0, value, "")
+                            assert [tuple(row) for row in cursor.fetchall()] == expected
+                        dumps.assert_not_called()
+                        loads.assert_not_called()
+                        assert len(seen) == before + (len(rows) if source_kind == "iterator" else 0)
+                        assert all(row[1] is cell for row, cell in zip(rows, original_cells))
+                    assert json_binds == [(2, 1, -8, 0, 0)] * 2, json_binds
+                    assert cursor.execute(f"SELECT COUNT(*) FROM [{schema}].Calls").fetchval() == 2
+
+                    failure = ValueError("JSON source failed after a converted row")
+                    def broken_rows():
+                        yield 1, snapshot
+                        raise failure
+
+                    try:
+                        cursor.execute(sql, 0, table(broken_rows()), "")
+                    except ValueError as error:
+                        assert error is failure
+                    else:
+                        raise AssertionError("Row source error was not propagated")
+                    assert cursor.execute(f"SELECT COUNT(*) FROM [{schema}].Calls").fetchval() == 2
+                    cursor.execute(sql, 0, table([(5, Json("{}"))]), "")
+                    assert tuple(cursor.fetchone()) == (5, "{}")
+            finally:
+                pointer.value = original_address
+    """
+    env = os.environ.copy()
+    env["DB_CONNECTION_STRING"] = str(conn_str)
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script), tvp_schema, source_kind],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.fixture
