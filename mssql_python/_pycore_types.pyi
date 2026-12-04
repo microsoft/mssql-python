@@ -4,6 +4,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Protocol, TypedDict
 
+from .async_query.async_connection import AsyncTokenProvider
+
 CoreContext = dict[str, str | int | Callable[[str, str, str], bytes]]
 
 class BulkCopyResult(TypedDict):
@@ -89,6 +91,8 @@ class AsyncCoreConnection(Protocol):
         client_context_dict: Mapping[str, object],
         python_logger: object = None,
         autocommit: bool = False,
+        *,
+        token_provider: AsyncTokenProvider | None = None,
     ) -> AsyncCoreConnection: ...
     def cursor(self) -> AsyncCoreCursor: ...
     async def commit(self) -> None: ...
@@ -105,6 +109,7 @@ class AsyncCoreConnection(Protocol):
 
 class PyCoreModule(Protocol):
     __name__: str
+    BulkCopyJson: Callable[[str], object]
     PyCoreConnection: type[CoreConnection]
     PyCoreCursor: type[CoreCursor]
     PyAsyncConnection: type[AsyncCoreConnection]

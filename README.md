@@ -125,6 +125,136 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 > For more information on Entra ID please refer this [document](https://github.com/microsoft/mssql-python/wiki/Microsoft-Entra-ID-support)
 
+### Asynchronous Entra ID authentication (preview)
+
+The internal `_AsyncConnection` API supports Entra authentication through
+`mssql_py_core.PyAsyncConnection.connect`, using direct, **unpooled** connections.
+This does not change synchronous authentication, synchronous query execution,
+or synchronous connection pooling. The async API remains under development and
+is not intended for production use.
+
+Install the optional async Azure Identity dependencies:
+
+```bash
+python -m pip install "mssql-python[azure-async]"
+```
+
+Built-in async modes use `azure.identity.aio`:
+
+| Authentication | Credential | Connection options |
+|---|---|---|
+| `ActiveDirectoryDefault` | `DefaultAzureCredential` | Ambient identity configuration |
+| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity` | `ManagedIdentityCredential` | Optional `UID` selects a user-assigned client ID |
+| `ActiveDirectoryServicePrincipal` | `ClientSecretCredential` | `UID` is the client ID; `PWD` is the client secret |
+
+The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
+`ActiveDirectoryMSI` keyword, case-insensitively.
+
+Built-in modes currently support Azure Public Cloud only. Password, integrated,
+interactive/browser, device-code, workload-identity, and certificate-based
+Service Principal authentication are not supported as built-in async modes.
+These restrictions do not change the synchronous authentication modes above.
+
+For a built-in mode, supply the corresponding `Authentication` option in the
+connection string passed to `await _AsyncConnection.connect(...)`. Obtain remote
+connection strings and credentials from environment variables or a secret
+store; do not disable certificate validation.
+
+Alternatively, supply a caller-owned async credential:
+
+```python
+import asyncio
+import os
+
+from azure.identity.aio import DefaultAzureCredential
+from mssql_python.async_query import _AsyncConnection
+
+
+async def main():
+    async with DefaultAzureCredential() as credential:
+        async with await _AsyncConnection.connect(
+            os.environ["DB_ASYNC_ENTRA_TOKEN_CONNECTION_STRING"],
+            token_provider=credential,
+            timeout=30,
+        ) as connection:
+            cursor = connection.cursor()
+            try:
+                await cursor.execute("SELECT SUSER_SNAME()")
+                print(await cursor.fetchone())
+            finally:
+                await cursor.close()
+
+
+asyncio.run(main())
+```
+
+The custom-provider connection string must omit `Authentication`, `UID`, and
+`PWD`, and must not enable `Trusted_Connection`. `AsyncTokenProvider`, exported
+from `mssql_python.async_query`, accepts any credential whose `get_token(scope)`
+returns an awaitable resolving to an object with a non-empty string `token`.
+Synchronous credentials are not offloaded to a worker thread. Applications own
+supplied credentials and must close them; the driver never closes them.
+
+Py-core owns token acquisition, validation, cancellation, and built-in credential
+cleanup on the caller's event loop. Driver-created credentials are closed after
+each acquisition attempt. Acquisition shares the login timeout; built-in cleanup
+has a separate five-second settlement limit. Keep the originating loop running
+until credential tasks settle. Async cancellation propagates as
+`asyncio.CancelledError`; native DB-API errors use the driver's exception hierarchy.
+
+Regular pytest jobs run mocked authentication contract tests and local SQL Server
+query integration tests using `DB_CONNECTION_STRING`, like synchronous testing.
+A dedicated Python 3.12 `AsyncEntraNative` matrix runs authentication regressions
+on Linux, Windows, and macOS. Linux/macOS exercise the real mssql-python → py-core
+FedAuth connection path against a mock TDS server, mocking
+only the Azure credentials. It verifies built-in modes, custom providers, scope
+and tenant forwarding, ownership, acquisition/cleanup failures, cancellation,
+login timeout, and concurrent identity isolation. Neither approach needs Azure
+credentials or changes to synchronous execution or pooling, but neither proves
+that a real Azure identity can log in.
+
+Windows runs the authentication contract tests instead. Native FedAuth coverage
+is explicitly deferred there because the pinned mock server's TDS 7.4 TLS
+handshake fails before token acquisition; upstream documents the
+[Windows mock-server TLS limitation](https://github.com/microsoft/mssql-rs/commit/74973a86e70840fcf9bb87f8a46e6df4777fa8f9).
+This defers mock-server test coverage, not the Windows async authentication API.
+
+The test-only mock server is built from an immutable mssql-rs revision listed in
+`eng/requirements-async-entra.txt`; no py-core source changes are needed. With a
+native extension build and a working Rust 1.95 toolchain (plus OpenSSL development
+libraries on Linux/macOS):
+
+```bash
+RUSTUP_TOOLCHAIN=1.95 python -m pip install -r eng/requirements-async-entra.txt
+python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v
+```
+
+On Windows, Rust and the mock server are not required for the contract tests:
+
+```powershell
+python -m pip install -r eng/requirements-async-entra.txt
+python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v
+```
+
+Native tests generate short-lived TLS certificates in pytest's temporary directories.
+Other jobs skip this module when its optional mock-server/Azure dependencies are
+absent; Windows explicitly skips it for the known TLS limitation. Each dedicated
+matrix leg installs and checks the dependencies for its chosen test suite before
+pytest, so missing dependencies fail that leg rather than silently skipping coverage.
+
+To run the opt-in live authentication tests, set
+`DB_ASYNC_ENTRA_CONNECTION_STRING` for a built-in mode and/or
+`DB_ASYNC_ENTRA_TOKEN_CONNECTION_STRING` for a custom `DefaultAzureCredential`
+(plus the Azure Identity environment configuration), then run:
+
+```bash
+python -m pytest tests/AsyncTest/test_002_async_connection.py -k async_entra_live_connection -v
+```
+
+The two live cases skip when their respective connection strings are absent.
+Once configured, missing async Azure dependencies or authentication failures
+fail the test rather than silently skipping it.
+
 ### Connection Pooling
  
 The Microsoft mssql_python driver provides built-in support for connection pooling, which helps improve performance and scalability by reusing active database connections instead of creating a new connection for every request. This feature is enabled by default. For more information, refer [Connection Pooling Wiki](https://github.com/microsoft/mssql-python/wiki/Connection#connection-pooling).
@@ -378,12 +508,54 @@ ordinary application SQL is not rewritten or retried.
 
 The synchronous `SQL_JSON` constant maps to `SQL_SS_JSON` (`-157`). The existing
 `mssql_python.async_query.SQL_JSON` is a separate Rust-backed symbol; do not pass
-type codes between backends. JSON support for Arrow, TVPs, async execution and
-bulk copy remains deferred. Bulk copy adds no Python JSON scan; the core's
-unsupported-`Json` diagnostic becomes `NotSupportedError` when that row is
-consumed. Other core errors propagate unchanged. The full design's Arrow
-text-retrieval release gate and wider platform/sanitizer qualification remain
-open.
+type codes between backends. TVPs and async execution do not support `Json`.
+
+Arrow fetching returns native JSON as `large_string()` text, including with
+`json_output="objects"`; it does not parse documents or produce an extension
+array. SQL NULL remains Arrow null. JSON is streamed through the wide-character
+LOB path, including when a provider reports a small column size.
+
+**Typed JSON bulk input is release-gated.** The pinned `mssql-python-rs==0.5.0`
+predates the merged JSON carrier and fail-fast source handling. The Python bridge
+is disabled until an exact published runtime containing **both** is qualified and
+pinned; finding a `BulkCopyJson` symbol is not enough. On the current pin, public
+`Json` cells remain untouched and only the core's exact mapped unsupported-`Json`
+diagnostic becomes `NotSupportedError`. Other errors propagate unchanged.
+
+Integration tests admit installed runtimes with `BulkCopyJson` and enable the
+bridge only within each test. The same selection runs the producer-failure and
+partial-commit tests; carrier presence alone does not qualify a runtime for
+production. CI records the exact selected Rust nightly and wheel hashes.
+
+With a qualified runtime, the bridge passes each mapped `Json` value's immutable
+serialized snapshot to the core without parsing or serializing it again.
+Unmapped cells are untouched, and bare string/dict/list conversions keep their
+existing behavior. Rows are consumed lazily, without look-ahead or replay;
+mutable legacy cells may be reused between yields.
+
+JSON Arrow bulk input requires that qualified runtime and **PyArrow >= 21.0.0**.
+The general `[pyarrow]` extra retains its **14.0.0** minimum: ordinary Arrow
+fetching, including JSON output as `large_string()`, does not require 21.
+The JSON-input qualification minimum is 21 because PyArrow 19/20 JSON
+`string_view()` input failed in the Rust Arrow 55 importer; a Python-only Arrow
+round trip did not expose that failure. JSON Arrow tests therefore require 21.
+Unlike the typed-row bridge, `bulkcopy_arrow()` delegates directly to the
+installed Rust runtime; it does not enforce the JSON runtime or PyArrow minimum.
+Do not use JSON Arrow input with an unqualified runtime/PyArrow combination.
+It accepts serialized `string()`, `large_string()` and `string_view()` values,
+plain or wrapped in canonical `pa.json_()`. Struct, List and Dictionary JSON
+serialization is not supported. Mapped field names, storage types and logical
+annotations are checked on every batch, including empty ones; unrelated metadata
+and unmapped fields are ignored. SQL Server validates object/array roots, so
+malformed text and scalar JSON such as `123`, `true` and textual `null` fail.
+Arrow null cells remain SQL NULL.
+
+Bulk copy uses a separate connection: the parent connection's rollback cannot
+undo it. On a qualified runtime, producer/import failures abort rather than
+returning a truncated success. Internal transactions roll back the active failing
+batch when the connection remains usable, but earlier committed batches may
+remain. Without internal transactions, do not assume rollback of accepted rows.
+There is no whole-load atomicity or zero-write guarantee.
 
 ### Native vector values
 

@@ -184,6 +184,7 @@ setup(
     ],
     extras_require={
         "pyarrow": ["pyarrow>=14.0.0"],
+        "azure-async": ["azure-identity>=1.25.3", "aiohttp>=3.12"],
     },
     classifiers=[
         "Operating System :: Microsoft :: Windows",
