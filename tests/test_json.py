@@ -16,7 +16,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from mssql_python import Cursor, DataError, Json, NotSupportedError, SQL_JSON, SQL_SS_JSON, connect
+from mssql_python import (
+    Cursor,
+    DataError,
+    Json,
+    NotSupportedError,
+    SQL_JSON,
+    SQL_SS_JSON,
+    SQL_VARCHAR,
+    connect,
+)
 from mssql_python.json import _decode_json, _reject_json_parameters
 
 
@@ -108,6 +117,22 @@ def test_json_output_validation(value):
 def test_json_decode_errors_are_not_text_fallbacks(value):
     with pytest.raises(DataError):
         _decode_json(value)
+
+
+def test_result_metadata_decodes_only_native_json_and_preserves_nulls():
+    cursor = Cursor.__new__(Cursor)
+    cursor.closed = True
+    cursor._connection = SimpleNamespace(_converters_generation=0, get_output_converter={}.get)
+    cursor.description = [("label", str), ("doc", str)]
+    cursor._column_sql_types = [SQL_VARCHAR, SQL_SS_JSON]
+    cursor._execution_json_output = "objects"
+    cursor._build_converter_map()
+    for doc, expected in [('{"ok":true}', {"ok": True}), (None, None)]:
+        row = ["{}", doc]
+        cursor._decode_json_row(row)
+        assert row == ["{}", expected]
+    with pytest.raises(DataError, match=r"column 2 \('doc'\)"):
+        cursor._decode_json_row(["{}", "not JSON"])
 
 
 def test_deferred_backends_reject_json():

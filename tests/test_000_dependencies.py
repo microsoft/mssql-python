@@ -67,6 +67,16 @@ def test_native_typing_exports_match_extension() -> None:
     assert not missing, f"Native declarations missing at runtime: {missing}"
 
 
+def test_dir_lists_lazy_exports_without_loading_them(monkeypatch):
+    import mssql_python
+
+    exports = {"Json", "Vector", "OutputParameter", "InputOutputParameter"}
+    for name in exports:
+        monkeypatch.delitem(vars(mssql_python), name, raising=False)
+    assert exports <= set(dir(mssql_python))
+    assert exports.isdisjoint(vars(mssql_python))
+
+
 @pytest.mark.parametrize("first", ["Json", "Vector"])
 def test_optional_value_types_load_independently_on_first_use(first):
     program = """
@@ -1076,7 +1086,19 @@ def test_non_windows_architecture_uses_platform_machine(monkeypatch):
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     assert get_interpreter_architecture("linux") == "x86_64"
     assert get_module_architecture("linux") == "x86_64"
+    assert normalize_architecture("darwin", "universal2") == "x86_64"
     assert get_module_architecture("darwin") == "universal2"
+
+
+def test_loader_platform_does_not_probe_windows_host(monkeypatch):
+    from mssql_python.ddbc_bindings import _get_platform_name
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(platform, "system", lambda: pytest.fail("unexpected Windows host probe"))
+    assert _get_platform_name() == "windows"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    assert _get_platform_name() == "darwin"
 
 
 class TestOdbcPackageSplit:

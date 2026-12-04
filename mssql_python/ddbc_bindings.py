@@ -216,16 +216,18 @@ def find_module_path(
     return os.path.join(module_dir_param, module_files[0])
 
 
-# Get current Python version and architecture
-python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
-
-if sys.platform == "win32":
+def _get_platform_name() -> str:
     # The interpreter already identifies Windows; platform.system() also probes the host.
-    platform_name = "windows"
-else:
+    if sys.platform == "win32":
+        return "windows"
     import platform
 
-    platform_name = platform.system().lower()
+    return platform.system().lower()
+
+
+# Get current Python version and architecture
+python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
+platform_name = _get_platform_name()
 architecture = get_module_architecture(platform_name)
 
 # Validate supported platforms

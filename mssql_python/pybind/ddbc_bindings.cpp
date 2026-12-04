@@ -5698,6 +5698,18 @@ void ColumnBuffers::ReleasePages::operator()(void* address) const noexcept {
 #endif
 }
 
+static ColumnBuffers::TextPages AllocateTextPages(size_t bytes) {
+#ifdef _WIN32
+    void* data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!data)
+#else
+    void* data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (data == MAP_FAILED)
+#endif
+        throw std::bad_alloc();
+    return ColumnBuffers::TextPages(data, ColumnBuffers::ReleasePages{bytes});
+}
+
 template <typename T>
 static T* AllocateBoundText(ColumnBuffers& buffers, std::vector<std::vector<T>>& ordinary,
                             size_t index, size_t stride, size_t bytes, size_t& reserved,
@@ -5711,16 +5723,8 @@ static T* AllocateBoundText(ColumnBuffers& buffers, std::vector<std::vector<T>>&
     ReserveNativeFetchBytes(reserved, bytes, 1);
     if (buffers.textPages.empty())
         buffers.textPages.resize(ordinary.size());
-#ifdef _WIN32
-    void* data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!data)
-#else
-    void* data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (data == MAP_FAILED)
-#endif
-        throw std::bad_alloc();
-    buffers.textPages[index] = ColumnBuffers::TextPages(data, ColumnBuffers::ReleasePages{bytes});
-    return static_cast<T*>(data);
+    buffers.textPages[index] = AllocateTextPages(bytes);
+    return static_cast<T*>(buffers.textPages[index].get());
 }
 
 // For column in the result set, binds a buffer to retrieve column data
@@ -6948,7 +6952,16 @@ SQLRETURN SQL_API TestSQLGetDiagRecFailure(SQLSMALLINT, SQLHANDLE, SQLSMALLINT,
 }
 
 py::object RunFetchValidationTest(const std::string& scenario) {
-    if (scenario == "oversized_rows") {
+    if (scenario == "text_page_allocation_failure") {
+        // Both mmap and VirtualAlloc reject zero bytes without imposing memory pressure.
+        AllocateTextPages(0);
+    } else if (scenario == "vector_result") {
+        VectorBinding binding(2, SQL_VECTOR_TYPE_FLOAT32);
+        binding.elements[0] = 1.25f;
+        binding.elements[1] = -2.5f;
+        binding.indicator = static_cast<SQLLEN>(VectorBufferSize(binding.elements.size()));
+        return binding.toPython();
+    } else if (scenario == "oversized_rows") {
         ColumnBuffers buffers(1, 1);
         ValidateFetchedRowCount(buffers, 1, 2);
     } else if (scenario == "rows_without_columns") {
