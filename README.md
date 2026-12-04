@@ -125,6 +125,136 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 > For more information on Entra ID please refer this [document](https://github.com/microsoft/mssql-python/wiki/Microsoft-Entra-ID-support)
 
+### Asynchronous Entra ID authentication (preview)
+
+The internal `_AsyncConnection` API supports Entra authentication through
+`mssql_py_core.PyAsyncConnection.connect`, using direct, **unpooled** connections.
+This does not change synchronous authentication, synchronous query execution,
+or synchronous connection pooling. The async API remains under development and
+is not intended for production use.
+
+Install the optional async Azure Identity dependencies:
+
+```bash
+python -m pip install "mssql-python[azure-async]"
+```
+
+Built-in async modes use `azure.identity.aio`:
+
+| Authentication | Credential | Connection options |
+|---|---|---|
+| `ActiveDirectoryDefault` | `DefaultAzureCredential` | Ambient identity configuration |
+| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity` | `ManagedIdentityCredential` | Optional `UID` selects a user-assigned client ID |
+| `ActiveDirectoryServicePrincipal` | `ClientSecretCredential` | `UID` is the client ID; `PWD` is the client secret |
+
+The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
+`ActiveDirectoryMSI` keyword, case-insensitively.
+
+Built-in modes currently support Azure Public Cloud only. Password, integrated,
+interactive/browser, device-code, workload-identity, and certificate-based
+Service Principal authentication are not supported as built-in async modes.
+These restrictions do not change the synchronous authentication modes above.
+
+For a built-in mode, supply the corresponding `Authentication` option in the
+connection string passed to `await _AsyncConnection.connect(...)`. Obtain remote
+connection strings and credentials from environment variables or a secret
+store; do not disable certificate validation.
+
+Alternatively, supply a caller-owned async credential:
+
+```python
+import asyncio
+import os
+
+from azure.identity.aio import DefaultAzureCredential
+from mssql_python.async_query import _AsyncConnection
+
+
+async def main():
+    async with DefaultAzureCredential() as credential:
+        async with await _AsyncConnection.connect(
+            os.environ["DB_ASYNC_ENTRA_TOKEN_CONNECTION_STRING"],
+            token_provider=credential,
+            timeout=30,
+        ) as connection:
+            cursor = connection.cursor()
+            try:
+                await cursor.execute("SELECT SUSER_SNAME()")
+                print(await cursor.fetchone())
+            finally:
+                await cursor.close()
+
+
+asyncio.run(main())
+```
+
+The custom-provider connection string must omit `Authentication`, `UID`, and
+`PWD`, and must not enable `Trusted_Connection`. `AsyncTokenProvider`, exported
+from `mssql_python.async_query`, accepts any credential whose `get_token(scope)`
+returns an awaitable resolving to an object with a non-empty string `token`.
+Synchronous credentials are not offloaded to a worker thread. Applications own
+supplied credentials and must close them; the driver never closes them.
+
+Py-core owns token acquisition, validation, cancellation, and built-in credential
+cleanup on the caller's event loop. Driver-created credentials are closed after
+each acquisition attempt. Acquisition shares the login timeout; built-in cleanup
+has a separate five-second settlement limit. Keep the originating loop running
+until credential tasks settle. Async cancellation propagates as
+`asyncio.CancelledError`; native DB-API errors use the driver's exception hierarchy.
+
+Regular pytest jobs run mocked authentication contract tests and local SQL Server
+query integration tests using `DB_CONNECTION_STRING`, like synchronous testing.
+A dedicated Python 3.12 `AsyncEntraNative` matrix runs authentication regressions
+on Linux, Windows, and macOS. Linux/macOS exercise the real mssql-python → py-core
+FedAuth connection path against a mock TDS server, mocking
+only the Azure credentials. It verifies built-in modes, custom providers, scope
+and tenant forwarding, ownership, acquisition/cleanup failures, cancellation,
+login timeout, and concurrent identity isolation. Neither approach needs Azure
+credentials or changes to synchronous execution or pooling, but neither proves
+that a real Azure identity can log in.
+
+Windows runs the authentication contract tests instead. Native FedAuth coverage
+is explicitly deferred there because the pinned mock server's TDS 7.4 TLS
+handshake fails before token acquisition; upstream documents the
+[Windows mock-server TLS limitation](https://github.com/microsoft/mssql-rs/commit/74973a86e70840fcf9bb87f8a46e6df4777fa8f9).
+This defers mock-server test coverage, not the Windows async authentication API.
+
+The test-only mock server is built from an immutable mssql-rs revision listed in
+`eng/requirements-async-entra.txt`; no py-core source changes are needed. With a
+native extension build and a working Rust 1.95 toolchain (plus OpenSSL development
+libraries on Linux/macOS):
+
+```bash
+RUSTUP_TOOLCHAIN=1.95 python -m pip install -r eng/requirements-async-entra.txt
+python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v
+```
+
+On Windows, Rust and the mock server are not required for the contract tests:
+
+```powershell
+python -m pip install -r eng/requirements-async-entra.txt
+python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v
+```
+
+Native tests generate short-lived TLS certificates in pytest's temporary directories.
+Other jobs skip this module when its optional mock-server/Azure dependencies are
+absent; Windows explicitly skips it for the known TLS limitation. Each dedicated
+matrix leg installs and checks the dependencies for its chosen test suite before
+pytest, so missing dependencies fail that leg rather than silently skipping coverage.
+
+To run the opt-in live authentication tests, set
+`DB_ASYNC_ENTRA_CONNECTION_STRING` for a built-in mode and/or
+`DB_ASYNC_ENTRA_TOKEN_CONNECTION_STRING` for a custom `DefaultAzureCredential`
+(plus the Azure Identity environment configuration), then run:
+
+```bash
+python -m pytest tests/AsyncTest/test_002_async_connection.py -k async_entra_live_connection -v
+```
+
+The two live cases skip when their respective connection strings are absent.
+Once configured, missing async Azure dependencies or authentication failures
+fail the test rather than silently skipping it.
+
 ### Connection Pooling
  
 The Microsoft mssql_python driver provides built-in support for connection pooling, which helps improve performance and scalability by reusing active database connections instead of creating a new connection for every request. This feature is enabled by default. For more information, refer [Connection Pooling Wiki](https://github.com/microsoft/mssql-python/wiki/Connection#connection-pooling).
