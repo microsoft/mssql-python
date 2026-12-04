@@ -60,6 +60,7 @@ def test_checked_fetch_buffer_preconditions(item_size, terminator):
         "growth",
         "wide",
         "sparse-pages",
+        "paged-text-growth",
         "unicode",
         "narrow",
         "mixed",
@@ -277,8 +278,16 @@ def _run_case(case):
             connection.setdecoding(ms.SQL_CHAR, encoding="cp1252", ctype=ms.SQL_CHAR)
         columns = ["CAST('x' AS varchar(32))"]
         expected = ["x"]
+        row_number = "a.n+10*b.n+100*c.n+1000*e.n"
+        id_column = row_number
         if case == "paged-unbind-failure":
             columns = ["CAST('x' AS varchar(8000))"]
+        elif case == "paged-text-growth":
+            id_column = f"CAST({row_number} AS nvarchar(4000))"
+            columns = [
+                f"CAST(CASE WHEN {row_number}=100 THEN REPLICATE(N'x', 3998) + "
+                "CAST(0x3DD842DE AS nvarchar(2)) ELSE NCHAR(233) END AS nvarchar(4000))"
+            ] * 7
         elif case == "sparse-pages":
             columns = [
                 "CAST(CASE WHEN a.n+10*b.n+100*c.n+1000*e.n=101 THEN REPLICATE('x',8000) "
@@ -328,9 +337,9 @@ def _run_case(case):
         sql = (
             "WITH d(n) AS (SELECT n FROM (VALUES (0),(1),(2),(3),(4),"
             "(5),(6),(7),(8),(9)) AS v(n)) "
-            f"SELECT a.n+10*b.n+100*c.n+1000*e.n AS n, {', '.join(columns)} "
+            f"SELECT {id_column} AS n, {', '.join(columns)} "
             "FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d e "
-            f"WHERE a.n+10*b.n+100*c.n+1000*e.n < {count} ORDER BY n"
+            f"WHERE {row_number} < {count} ORDER BY {row_number}"
         )
         with connection.cursor() as cursor:
             cursor.execute(sql)
@@ -349,7 +358,7 @@ def _run_case(case):
                 install("SQLFreeHandle_ptr", [ct.c_short, ct.c_void_p], free_handle)
                 if case == "arrow-cleanup-failure":
                     install("SQLFetch_ptr", [ct.c_void_p], arrow_fetch)
-                if case == "sparse-pages":
+                if case in ("sparse-pages", "paged-text-growth"):
                     install(
                         "SQLGetData_ptr",
                         [ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_void_p, sql_len, ct.c_void_p],
@@ -422,6 +431,18 @@ def _run_case(case):
                         assert not lifetime(), "successful disconnect must release the storage"
                 else:
                     rows = cursor.fetchall()
+                    if case == "paged-text-growth":
+                        assert len(rows) == count
+                        for i, row in enumerate(rows):
+                            text = "x" * 3998 + "\U0001f642" if i == 100 else "\u00e9"
+                            assert tuple(row) == (str(i), *([text] * 7))
+                        assert len(bindings) == 8
+                        target = budget // (8 * (8002 + ct.sizeof(sql_len)))
+                        assert rowsets == [100, target, 1]
+                        remaining = (count - 100 + target - 1) // target
+                        assert fetches == [100] + [target] * (remaining + 1)
+                        assert "get-data" not in events
+                        return
                     if case == "sparse-pages":
                         assert "get-data" not in events
                         assert len(rows) == count
