@@ -1802,22 +1802,27 @@ def test_connection_attribute_preserves_pending_arrow_rows(conn_str, sql_type):
 
         with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as connection:
             with connection.cursor() as cursor:
+                # Three-byte UTF-8 reaches the Arrow quota with less UTF-16 wire data.
                 columns = ", ".join(
-                    f"CAST(REPLICATE(N'x', 4000) AS {sys.argv[1]}) AS value{i}"
+                    f"CAST(REPLICATE(NCHAR(0x4E2D), 4000) AS {sys.argv[1]}) AS value{i}"
                     for i in range(9)
                 )
                 cursor.execute(
-                    "SELECT TOP (8192) "
-                    "ROW_NUMBER() OVER (ORDER BY a.object_id, b.object_id) AS id, "
+                    "WITH digits(d) AS ("
+                    "SELECT d FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) v(d)"
+                    "), numbers AS ("
+                    "SELECT TOP (8192) ROW_NUMBER() OVER (ORDER BY a.d,b.d,c.d,d.d) AS id "
+                    "FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d"
+                    ") SELECT id, "
                     + columns
-                    + " FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b ORDER BY id"
+                    + " FROM numbers ORDER BY id"
                 )
                 batch = cursor.arrow_batch(8192)
                 assert 0 < batch.num_rows < 8192
                 next_id = batch.column(0)[-1].as_py() + 1
                 del batch
                 connection.set_attr(mssql_python.SQL_ATTR_CONNECTION_TIMEOUT, 30)
-                assert cursor.fetchone()[0] == next_id
+                assert tuple(cursor.fetchone()) == (next_id,) + ("\\u4e2d" * 4000,) * 9
         """)
     result = subprocess.run(
         [sys.executable, "-c", script, sql_type],

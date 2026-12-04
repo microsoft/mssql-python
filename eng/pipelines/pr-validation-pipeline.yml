@@ -774,6 +774,7 @@ jobs:
       DB_PASSWORD: $(DB_PASSWORD)
       MSSQL_SA_PASSWORD: $(DB_PASSWORD)
       SQLCMDPASSWORD: $(DB_PASSWORD)
+      PIP_PREFER_BINARY: '1'
 
   - template: steps/install-mssql-py-core.yml
     parameters:

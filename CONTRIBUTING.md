@@ -110,6 +110,9 @@ measured sources or reports.
 During macOS SQL readiness, a fatal startup banner triggers the existing bounded
 container recreation even if the crash collector keeps the container running.
 This shortens crash recovery; it does not fix the upstream SQL Server crash.
+macOS dependency installation prefers compatible wheels over newer source-only
+releases, avoiding unnecessary Rust/C builds. Source installation remains allowed
+when no compatible wheel satisfies a requirement.
 
 ARM64 test runs use `-n 2 --dist loadgroup --validation-groups`: reviewed
 source/synthetic-fixture contracts run in one worker while all database and
@@ -118,6 +121,12 @@ pass, and pytest-cov combines worker coverage into the existing report. New
 modules default to the serial runtime group. Local and release test runs are
 unchanged unless this option is explicitly requested; do not use unrestricted
 xdist scheduling for the database suite.
+
+The relocated Linux release-fixture check verifies that manylinux and musllinux
+use identical copy commands before running the full public contract suite once
+in the resulting fixture. Divergent commands fail the check rather than silently
+reusing the result. The nested source-only run disables third-party pytest plugin
+autoload; the parent run retains its normal plugins and coverage.
 
 On ARM64 Python 3.12 and later, coverage uses the lower-overhead `sys.monitoring`
 engine (`COVERAGE_CORE=sysmon`), with the same measured source and XML report.

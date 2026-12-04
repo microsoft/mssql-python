@@ -536,12 +536,16 @@ def test_validation_retries_pytest_cases_not_suites():
                 assert "--maxfail=1" in command
 
 
-def test_macos_coverage_uses_sysmon_on_supported_interpreters():
+def test_macos_coverage_and_binary_dependency_preference():
     pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
     job = next(job for job in pr["jobs"] if job["job"] == "PytestOnMacOS")
     steps = job["steps"]
     tests = next(step for step in steps if step.get("displayName") == "Run pytest with coverage")
     assert tests["env"]["COVERAGE_CORE"] == "sysmon"
+    build = next(
+        step for step in steps if step.get("displayName", "").startswith("Build + start SQL")
+    )
+    assert build["env"]["PIP_PREFER_BINARY"] == "1"
     assert all(
         tuple(map(int, leg["pythonVersion"].split("."))) >= (3, 12)
         for leg in job["strategy"]["matrix"].values()
@@ -1072,13 +1076,24 @@ class TestReleaseBuildDependencies:
         }
         assert copied == ({name: name for name in assets} if mirror else {})
 
-    @pytest.mark.parametrize("fixture_index", [0, 1], ids=["manylinux", "musllinux"])
-    def test_relocated_linux_fixture_runs_public_contracts(self, tmp_path_factory, fixture_index):
+    def test_relocated_linux_fixture_runs_public_contracts(self, tmp_path_factory):
         tmp_path = tmp_path_factory.mktemp("lf")
         pipeline = (PIPELINES / "stages/build-linux-single-stage.yml").read_text(encoding="utf-8")
         fixtures = pipeline.split("# Step 7: Setup test environment")[1:]
         assert len(fixtures) == 2
-        fixture = fixtures[fixture_index].split("# Step 8:", maxsplit=1)[0]
+        fixtures = [fixture.split("# Step 8:", maxsplit=1)[0] for fixture in fixtures]
+        # Both release variants copy the same source tree and use this interpreter.
+        # Prove their fixture commands match before running the exhaustive suite once.
+        commands = [
+            [
+                line.strip()
+                for line in fixture.splitlines()
+                if line.strip().startswith(("cp ", "mkdir ", "sh "))
+            ]
+            for fixture in fixtures
+        ]
+        assert commands[0] == commands[1], "manylinux and musllinux fixtures have diverged"
+        fixture = fixtures[0]
         assert 'sh /workspace/eng/scripts/copy-release-perf-fixture.sh /workspace "$TEST_DIR";' in {
             line.strip() for line in fixture.splitlines()
         }
@@ -1141,6 +1156,7 @@ class TestReleaseBuildDependencies:
                 *contracts,
             ],
             cwd=tmp_path,
+            env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1"),
             capture_output=True,
             text=True,
             timeout=600,
@@ -1148,3 +1164,20 @@ class TestReleaseBuildDependencies:
         assert result.returncode == 0, result.stdout + result.stderr
         executed = result.stdout.replace("\\", "/")
         assert all(f"{contract}::" in executed for contract in contracts), executed
+
+    def test_relocated_linux_fixture_rejects_divergent_variants(
+        self, tmp_path_factory, monkeypatch
+    ):
+        pipeline = PIPELINES / "stages/build-linux-single-stage.yml"
+        original_read = Path.read_text
+        prefix, suffix = pipeline.read_text(encoding="utf-8").rsplit(
+            "cp /workspace/setup.py", maxsplit=1
+        )
+        changed = prefix + "cp /workspace/missing-setup.py" + suffix
+
+        def read_text(path, *args, **kwargs):
+            return changed if path == pipeline else original_read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+        with pytest.raises(AssertionError, match="fixtures have diverged"):
+            self.test_relocated_linux_fixture_runs_public_contracts(tmp_path_factory)
