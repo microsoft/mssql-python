@@ -87,6 +87,19 @@ void ConnectionPool::finishDisconnect(const std::shared_ptr<Connection>& conn) {
     --_current_size;
 }
 
+void ConnectionPool::retryDisconnects() {
+    std::vector<std::shared_ptr<Connection>> pending;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        pending.swap(_pending_disconnects);
+    }
+    for (auto& conn : pending) {
+        // Retired leases may still have a transaction after a failed rollback.
+        conn->disconnectNoThrow();
+        finishDisconnect(conn);
+    }
+}
+
 void ConnectionPool::drainDisconnectList(std::vector<std::shared_ptr<Connection>>& list) {
     for (auto& conn : list) {
         if (!conn) {
@@ -132,11 +145,7 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
         }
     } guard{*this, to_disconnect};
     std::shared_ptr<Connection> valid_conn = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(_mutex);
-        to_disconnect.swap(_pending_disconnects);
-    }
-    drainDisconnectList(to_disconnect);
+    retryDisconnects();
 
     while (valid_conn == nullptr) {
         bool needs_connect = false;
@@ -539,10 +548,10 @@ bool ConnectionPool::canEvict() {
 
 void ConnectionPool::close() {
     PERF_TIMER("ConnectionPool::close");
+    retryDisconnects();
     std::vector<std::shared_ptr<Connection>> to_close;
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        to_close.swap(_pending_disconnects);
         const auto idle_count = _pool.size();
         while (!_pool.empty()) {
             to_close.push_back(_pool.front());

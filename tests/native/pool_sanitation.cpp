@@ -1428,6 +1428,30 @@ int main() {
                         "Final cleanup did not restore empty-pool accounting");
             });
         }
+        for (bool retryViaClose : {false, true}) {
+            run("retired connection retries a failed rollback before disconnect", [retryViaClose] {
+                ConnectionPool pool(1, 30);
+                auto connection = pool.acquire(u"native pool test");
+                connection->setAutocommit(false);
+                auto statement = connection->allocStatementHandle();
+                startWork(statement);
+                failNext = "rollback";
+                pool.discard(connection);
+                require(failNext.empty() && pool.current_size() == 1 && pool.in_flight() == 1,
+                        "Failed rollback did not retain the live reservation");
+                if (retryViaClose) {
+                    pool.close();
+                }
+                auto replacement = pool.acquire(u"native pool test");
+                require(!connection->getDbcHandle() && statement->isImplicitlyFreed(),
+                        "Retried teardown did not clean the abandoned transaction and child");
+                require(commits == 0 && pool.current_size() == 1 && pool.in_flight() == 0,
+                        "Retry committed work or corrupted capacity");
+                pool.discard(replacement);
+                pool.close();
+                require(pool.canEvict(), "Recovered pool retained capacity");
+            });
+        }
         ConnectionPoolManager::getInstance().closePools();
         std::cout << passed << " native pool tests passed\n";
         return 0;

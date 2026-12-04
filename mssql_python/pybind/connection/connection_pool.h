@@ -98,6 +98,7 @@ class ConnectionPool {
   private:
     void invokeDisconnectHook();
     void finishDisconnect(const std::shared_ptr<Connection>& conn);
+    void retryDisconnects();
 
     size_t _max_size;        // Maximum number of connections allowed
     int _idle_timeout_secs;  // Idle time before connections are stale
