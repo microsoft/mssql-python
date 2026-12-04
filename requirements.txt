@@ -5,13 +5,9 @@ pytest-asyncio
 pytest-rerunfailures
 pytest-xdist==3.8.0
 PyYAML
-# Some Linux builds omit compression.zstd even on Python 3.14+.
-zstandard; python_version < "3.14" or platform_system == "Linux"
-# coverage 7.18 emits function locations that genhtml 2.4 cannot render.
-coverage<7.18
+zstandard
+coverage
 unittest-xml-reporting
-# Keep wheels available for Windows and musllinux on Python 3.14/3.15.
-lxml==6.1.3
 psutil
 pyperf==2.10.0
 tzdata==2026.6; sys_platform == "win32"

@@ -87,17 +87,6 @@ pytest log to distinguish a first-pass success from a recovered failure.
 Collection errors are not retried, and a case that fails all four attempts
 still fails the run. Local pytest runs do not retry by default.
 
-Test dependencies use Python's built-in `compression.zstd` on Windows and macOS
-with Python 3.14 and later. Older interpreters and all Linux environments install
-`zstandard` as the fallback: some Linux Python builds omit the optional stdlib
-module. Keep both decompression paths covered when changing archive tests.
-
-The XML test-report dependency pins `lxml` to a release with Windows and musllinux
-wheels for Python 3.14/3.15. Coverage stays below 7.18 because that release's LCOV
-function locations fail rendering with `genhtml` 2.4. Verify wheel availability
-and unified HTML/XML report generation before lifting these bounds; do not
-suppress coverage-rendering errors.
-
 Timing assertions for queries must include consuming the result, since executing
 a statement can return before the result is ready. Logging tests that need a
 connection failure use a local unresponsive socket with a short login timeout
@@ -115,10 +104,6 @@ Cold caches still require a full build. No test files, matrix legs, retries,
 or coverage are removed. Compare cold and warm pipeline runs before claiming
 a runtime improvement.
 
-macOS PR-validation jobs also persist compiler objects per Python version.
-Compiler-content and header checks remain enabled, and builds still produce both
-universal2 slices and run dylib configuration and codesigning. Warm-cache gains
-must be measured separately from cold builds and Colima/SQL startup time.
 All current macOS validation interpreters support `sys.monitoring`, so these
 jobs explicitly select that lower-overhead coverage engine without changing
 measured sources or reports.
@@ -133,13 +118,6 @@ pass, and pytest-cov combines worker coverage into the existing report. New
 modules default to the serial runtime group. Local and release test runs are
 unchanged unless this option is explicitly requested; do not use unrestricted
 xdist scheduling for the database suite.
-
-Emulated ARM64 jobs also use `--assert=plain` to avoid pytest's assertion-AST
-rewriting during collection. Python assertions still execute normally, and
-JUnit results, retries, and combined worker coverage remain mandatory. Failure
-tracebacks retain the assertion expression and explicit message but do not
-expand its intermediate values. Do not substitute Python's `-O` option, which
-would disable the checks.
 
 On ARM64 Python 3.12 and later, coverage uses the lower-overhead `sys.monitoring`
 engine (`COVERAGE_CORE=sysmon`), with the same measured source and XML report.

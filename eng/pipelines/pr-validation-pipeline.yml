@@ -14,8 +14,7 @@ parameters:
 
 variables:
   pytestRetryArgs: '--reruns 3 -rfER'
-  # Avoid emulating pytest's assertion AST rewriting; Python assertions still execute.
-  arm64PytestArgs: '-n 2 --dist loadgroup --validation-groups --assert=plain'
+  arm64PytestArgs: '-n 2 --dist loadgroup --validation-groups'
   # QEMU 10.2.3, qualified against the ARM64 GCC startup crash and shutdown tests.
   arm64QemuImage: 'tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0'
 
@@ -707,27 +706,15 @@ jobs:
     displayName: 'Cache pip packages'
 
   - script: |
-      mkdir -p "$(Pipeline.Workspace)/macos-ccache"
-    displayName: 'Prepare macOS compiler cache'
-
-  - task: Cache@2
-    inputs:
-      key: '"macos-ccache-v1" | "$(Agent.OS)" | "$(pythonVersion)" | "$(Build.SourceVersion)"'
-      restoreKeys: |
-        "macos-ccache-v1" | "$(Agent.OS)" | "$(pythonVersion)"
-      path: '$(Pipeline.Workspace)/macos-ccache'
-    displayName: 'Cache macOS compiler objects'
-
-  - script: |
       # Single serialized Homebrew transaction. brew holds a global lock, so
-      # installing cmake, docker, colima, and ccache together avoids repeated
-      # `brew install` calls and lets the next step overlap the Colima
+      # installing cmake, docker, and colima together is both faster than three
+      # separate `brew install` calls and lets the next step overlap the Colima
       # VM boot + SQL setup with the Python build.
       # No `brew update` here: the hosted macOS runner ships an up-to-date
       # Homebrew and a full formula re-sync is ~1-3 min of pure setup overhead.
       # Uninstall the preinstalled CMake first to avoid tap conflicts.
       brew uninstall cmake --ignore-dependencies || echo "CMake not installed or already removed"
-      brew install cmake docker colima ccache
+      brew install cmake docker colima
     displayName: 'Install build & container tooling (Homebrew)'
 
   - script: |
@@ -772,9 +759,7 @@ jobs:
       pip install -r requirements.txt
 
       echo "Building pybind bindings (.so) (overlapped with container setup)..."
-      ccache --zero-stats
       ( cd mssql_python/pybind && ./build.sh )
-      ccache --show-stats
 
       echo "Waiting for container setup (Colima + SQL Server) to finish..."
       SQL_STATUS=0
@@ -788,12 +773,6 @@ jobs:
       DB_PASSWORD: $(DB_PASSWORD)
       MSSQL_SA_PASSWORD: $(DB_PASSWORD)
       SQLCMDPASSWORD: $(DB_PASSWORD)
-      CMAKE_C_COMPILER_LAUNCHER: ccache
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
-      CCACHE_DIR: $(Pipeline.Workspace)/macos-ccache
-      CCACHE_BASEDIR: $(Build.SourcesDirectory)
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 500M
 
   - template: steps/install-mssql-py-core.yml
     parameters:
