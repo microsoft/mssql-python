@@ -378,12 +378,54 @@ ordinary application SQL is not rewritten or retried.
 
 The synchronous `SQL_JSON` constant maps to `SQL_SS_JSON` (`-157`). The existing
 `mssql_python.async_query.SQL_JSON` is a separate Rust-backed symbol; do not pass
-type codes between backends. JSON support for Arrow, TVPs, async execution and
-bulk copy remains deferred. Bulk copy adds no Python JSON scan; the core's
-unsupported-`Json` diagnostic becomes `NotSupportedError` when that row is
-consumed. Other core errors propagate unchanged. The full design's Arrow
-text-retrieval release gate and wider platform/sanitizer qualification remain
-open.
+type codes between backends. TVPs and async execution do not support `Json`.
+
+Arrow fetching returns native JSON as `large_string()` text, including with
+`json_output="objects"`; it does not parse documents or produce an extension
+array. SQL NULL remains Arrow null. JSON is streamed through the wide-character
+LOB path, including when a provider reports a small column size.
+
+**Typed JSON bulk input is release-gated.** The pinned `mssql-python-rs==0.5.0`
+predates the merged JSON carrier and fail-fast source handling. The Python bridge
+is disabled until an exact published runtime containing **both** is qualified and
+pinned; finding a `BulkCopyJson` symbol is not enough. On the current pin, public
+`Json` cells remain untouched and only the core's exact mapped unsupported-`Json`
+diagnostic becomes `NotSupportedError`. Other errors propagate unchanged.
+
+Integration tests admit installed runtimes with `BulkCopyJson` and enable the
+bridge only within each test. The same selection runs the producer-failure and
+partial-commit tests; carrier presence alone does not qualify a runtime for
+production. CI records the exact selected Rust nightly and wheel hashes.
+
+With a qualified runtime, the bridge passes each mapped `Json` value's immutable
+serialized snapshot to the core without parsing or serializing it again.
+Unmapped cells are untouched, and bare string/dict/list conversions keep their
+existing behavior. Rows are consumed lazily, without look-ahead or replay;
+mutable legacy cells may be reused between yields.
+
+JSON Arrow bulk input requires that qualified runtime and **PyArrow >= 21.0.0**.
+The general `[pyarrow]` extra retains its **14.0.0** minimum: ordinary Arrow
+fetching, including JSON output as `large_string()`, does not require 21.
+The JSON-input qualification minimum is 21 because PyArrow 19/20 JSON
+`string_view()` input failed in the Rust Arrow 55 importer; a Python-only Arrow
+round trip did not expose that failure. JSON Arrow tests therefore require 21.
+Unlike the typed-row bridge, `bulkcopy_arrow()` delegates directly to the
+installed Rust runtime; it does not enforce the JSON runtime or PyArrow minimum.
+Do not use JSON Arrow input with an unqualified runtime/PyArrow combination.
+It accepts serialized `string()`, `large_string()` and `string_view()` values,
+plain or wrapped in canonical `pa.json_()`. Struct, List and Dictionary JSON
+serialization is not supported. Mapped field names, storage types and logical
+annotations are checked on every batch, including empty ones; unrelated metadata
+and unmapped fields are ignored. SQL Server validates object/array roots, so
+malformed text and scalar JSON such as `123`, `true` and textual `null` fail.
+Arrow null cells remain SQL NULL.
+
+Bulk copy uses a separate connection: the parent connection's rollback cannot
+undo it. On a qualified runtime, producer/import failures abort rather than
+returning a truncated success. Internal transactions roll back the active failing
+batch when the connection remains usable, but earlier committed batches may
+remain. Without internal transactions, do not assume rollback of accepted rows.
+There is no whole-load atomicity or zero-write guarantee.
 
 ### Native vector values
 

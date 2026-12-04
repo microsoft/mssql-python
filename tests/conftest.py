@@ -82,3 +82,33 @@ def cursor(db_connection):
     cursor = db_connection.cursor()
     yield cursor
     cursor.close()
+
+
+@pytest.fixture
+def json_bulk_runtime(monkeypatch):
+    """Exercise candidate runtimes without enabling the bridge in production."""
+    from mssql_python import cursor as cursor_module
+
+    core = pytest.importorskip("mssql_py_core.mssql_py_core", exc_type=ImportError)
+    if not hasattr(core, "BulkCopyJson"):
+        pytest.skip("Installed Rust runtime has no JSON bulk carrier")
+    # Carrier presence admits the runtime to the tests, not to production.
+    # The source-failure cases must still verify its fail-fast behavior.
+    monkeypatch.setattr(cursor_module, "_BULKCOPY_JSON_RUNTIME_QUALIFIED", True)
+
+
+@pytest.fixture
+def json_bulk_connection(json_bulk_runtime, conn_str):
+    from mssql_python import ProgrammingError
+
+    if not conn_str:
+        pytest.skip("DB_CONNECTION_STRING not set")
+    with connect(conn_str, autocommit=True) as connection:
+        with connection.cursor() as cursor:
+            try:
+                cursor.execute("SELECT CAST(N'{}' AS JSON) OPTION (RECOMPILE)")
+            except ProgrammingError as error:
+                if "type json is not a defined system type" not in str(error).casefold():
+                    raise
+                pytest.skip("The test server does not support native JSON")
+        yield connection

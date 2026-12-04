@@ -91,6 +91,10 @@ MONEY_MAX: decimal.Decimal = decimal.Decimal("922337203685477.5807")
 MAX_NATIVE_ROW_COUNT: int = 1_000_000
 MAX_NATIVE_PARAMETER_SIZE: int = 256 * 1024 * 1024
 
+# Enable only with an exact published runtime pin qualified for both BulkCopyJson
+# and fail-fast source handling. The current 0.5.0 pin predates that contract.
+_BULKCOPY_JSON_RUNTIME_QUALIFIED = False
+
 
 def _encoded_length_exceeds(value: str, encoding: str, limit: int) -> bool:
     encoder = codecs.getincrementalencoder(encoding)(errors="strict")
@@ -1422,10 +1426,6 @@ class Cursor:
         """
         Import and return pyarrow or raise ImportError accordingly.
         """
-        if self._column_sql_types and ddbc_sql_const.SQL_SS_JSON.value in self._column_sql_types:
-            raise NotSupportedError(
-                "Native JSON Arrow results are not supported; use row fetch APIs", ""
-            )
         try:
             import pyarrow
 
@@ -3911,6 +3911,8 @@ class Cursor:
 
         Returns:
             A pyarrow RecordBatch object containing up to batch_size rows.
+            Native JSON columns contain large_string text, independent of
+            json_output; SQL NULL remains Arrow null.
         """
         batch = self._fetch_arrow_batch(batch_size)
         assert batch is not None
@@ -4461,6 +4463,8 @@ class Cursor:
                   position), unless column_mappings is specified
                 - The number of values in each row must match the number of columns
                   in the target table
+                - Typed Json bulk input is release-gated pending a qualified Rust
+                  runtime. Bare str/dict/list conversions are unchanged.
 
             batch_size: Rows per batch/commit, an integer from 0 to 1,000,000,
                 not bool. Default 0 uses native core defaults. This does not
@@ -4497,6 +4501,9 @@ class Cursor:
             fire_triggers: Fire insert triggers on the target table.
 
             use_internal_transaction: Use an internal transaction for each batch.
+                Bulk copy uses a separate connection; the parent connection's
+                rollback cannot undo its writes. Earlier committed batches may
+                remain after a later source or server error.
 
         Returns:
             Dictionary with bulk copy results including:
@@ -4550,6 +4557,10 @@ class Cursor:
         ) -> Iterator[tuple[Any, ...]]:
             nonlocal vector_validation_error
             try:
+                if _BULKCOPY_JSON_RUNTIME_QUALIFIED:
+                    from mssql_python.json import _bulkcopy_json_rows
+
+                    rows = _bulkcopy_json_rows(rows, mssql_py_core.BulkCopyJson, column_mappings)
                 yield from self._validate_bulkcopy_vectors(rows)
             except NotSupportedError as error:
                 vector_validation_error = error
@@ -4630,7 +4641,7 @@ class Cursor:
             # Rust can replace Python iterator exceptions with RuntimeError.
             if vector_validation_error is not None and vector_validation_error is not e:
                 raise vector_validation_error from e
-            # The pinned Rust core validates every cell, including later iterator rows.
+            # Older cores reject mapped Json cells inside the writer.
             # Translate only its exact unsupported-Json diagnostic; do not scan rows twice.
             if (
                 isinstance(e, ValueError)
@@ -4682,6 +4693,14 @@ class Cursor:
         column-mapping semantics, the options, and the returned dictionary are
         identical to :meth:`bulkcopy`.
 
+        JSON text input (string, large_string, string_view and canonical
+        ``pa.json_()`` over those storages) requires a qualified Rust runtime
+        and PyArrow >= 21.0.0. The current runtime pin is not yet qualified.
+        No nested Struct/List/Dictionary serialization is performed. SQL Server
+        validates object/array roots; Arrow null is SQL NULL, not JSON ``null``.
+        Mapped field names, storage types and logical annotations must remain
+        compatible across batches, including empty batches.
+
         Args:
             table_name: Target table name (may include schema, e.g. 'dbo.MyTable').
             source: Arrow source (see above).
@@ -4698,6 +4717,8 @@ class Cursor:
             keep_nulls: Preserve null values instead of using column defaults.
             fire_triggers: Fire insert triggers on the target table.
             use_internal_transaction: Use an internal transaction per batch.
+                Earlier committed batches may remain after an error. This uses
+                a separate connection, unaffected by the parent's rollback.
 
         Returns:
             Dictionary with ``rows_copied``, ``batch_count``, ``elapsed_time``

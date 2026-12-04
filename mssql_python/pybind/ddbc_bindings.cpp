@@ -5979,7 +5979,7 @@ SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Meta
                 const bool wide = ((dt == SQL_CHAR || dt == SQL_VARCHAR ||
                                     dt == SQL_LONGVARCHAR) && useWideChar) || dt == SQL_WCHAR ||
                                   dt == SQL_WVARCHAR || dt == SQL_WLONGVARCHAR ||
-                                  dt == SQL_SS_XML;
+                                  dt == SQL_SS_XML || dt == SQL_SS_JSON;
                 columnInfos[col].fetchBufferSize =
                     wide ? buffers.wcharBuffers[col].size() / bufferRows
                          : buffers.charBuffers[col].size() / bufferRows;
@@ -6045,6 +6045,7 @@ SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Meta
                 case SQL_WVARCHAR:
                 case SQL_WLONGVARCHAR:
                 case SQL_SS_XML:
+                case SQL_SS_JSON:
                     columnProcessors[col] = ColumnProcessors::ProcessWChar;
                     columnInfosExt[col].textData = buffers.textData(col, buffers.wcharBuffers);
                     break;
@@ -6867,6 +6868,7 @@ SQLRETURN ReadArrowLobColumn(SQLHSTMT stmt, PendingArrowRows& pending,
             }
             [[fallthrough]];
         case SQL_SS_XML:
+        case SQL_SS_JSON:
         case SQL_WCHAR:
         case SQL_WVARCHAR:
         case SQL_WLONGVARCHAR:
@@ -7506,10 +7508,11 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
         fixedValueSizes[i] = FixedFetchValueSize(dataType);
         columnNullable[i] = (nullable != SQL_NO_NULLS);
 
-        if ((dataType == SQL_WVARCHAR || dataType == SQL_WLONGVARCHAR || dataType == SQL_VARCHAR ||
+        if (dataType == SQL_SS_JSON ||
+            ((dataType == SQL_WVARCHAR || dataType == SQL_WLONGVARCHAR || dataType == SQL_VARCHAR ||
              dataType == SQL_LONGVARCHAR || dataType == SQL_VARBINARY ||
              dataType == SQL_LONGVARBINARY || dataType == SQL_SS_XML || dataType == SQL_SS_UDT) &&
-            (columnSize == 0 || columnSize == SQL_NO_TOTAL || columnSize > SQL_MAX_LOB_SIZE)) {
+             (columnSize == 0 || columnSize == SQL_NO_TOTAL || columnSize > SQL_MAX_LOB_SIZE))) {
             hasLobColumns = true;
             if (fetchSize > 1) {
                 fetchSize = 1;  // LOBs require row-by-row fetch
@@ -7529,6 +7532,7 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
             case SQL_VARCHAR:
             case SQL_LONGVARCHAR:
             case SQL_SS_XML:
+            case SQL_SS_JSON:
             case SQL_WCHAR:
             case SQL_WVARCHAR:
             case SQL_WLONGVARCHAR:
@@ -7820,6 +7824,7 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                         bytes = 37;
                     } else if (type == SQL_WCHAR || type == SQL_WVARCHAR ||
                                type == SQL_WLONGVARCHAR || type == SQL_SS_XML ||
+                               type == SQL_SS_JSON ||
                                ((type == SQL_CHAR || type == SQL_VARCHAR ||
                                  type == SQL_LONGVARCHAR) && charCtype == SQL_C_WCHAR)) {
                         if (bytes % sizeof(SQLWCHAR) != 0) {
@@ -7867,6 +7872,7 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                         case SQL_VARCHAR:
                         case SQL_LONGVARCHAR:
                         case SQL_SS_XML:
+                        case SQL_SS_JSON:
                         case SQL_WCHAR:
                         case SQL_WVARCHAR:
                         case SQL_WLONGVARCHAR:
@@ -7972,6 +7978,7 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                         // else fall through to SQL_C_WCHAR case
                     }
                     case SQL_SS_XML:
+                    case SQL_SS_JSON:
                     case SQL_WCHAR:
                     case SQL_WVARCHAR:
                     case SQL_WLONGVARCHAR: {
