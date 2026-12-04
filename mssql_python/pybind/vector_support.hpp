@@ -73,7 +73,11 @@ struct VectorBinding {
             values[i] = py::float_(elements[i]);
         // The shape check above covers what ODBC can get wrong, and SQL Server cannot
         // store non-finite elements, so skip the public constructor's per-element checks.
-        PyTypeCache::initialize();
+        if (!PyTypeCache::vector_from_trusted) {
+            py::module_::import("mssql_python.vector");
+            if (!PyTypeCache::vector_from_trusted)
+                throw std::runtime_error("Vector result factory was not initialized");
+        }
         return py::reinterpret_borrow<py::object>(PyTypeCache::vector_from_trusted)(
             values, value.type == SQL_VECTOR_TYPE_FLOAT16 ? "float16" : "float32");
     }

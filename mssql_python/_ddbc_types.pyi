@@ -5,7 +5,9 @@ from types import ModuleType
 from typing import Any, NoReturn, TypedDict, overload
 
 from .cursor import Cursor
+from .json import Json
 from .row import Row, OutputConverter
+from .vector import Vector
 
 __all__ = [
     "ARCHITECTURE",
@@ -217,6 +219,8 @@ _fetch_observer: object | None
 _native_fetch_context: object
 _native_fetch_methods: tuple[object, ...]
 
+def _register_json_type(cls: type[Json], /) -> None: ...
+def _register_vector_type(cls: type[Vector], /) -> None: ...
 def _make_row_mapping_base(
     row_class: type[Row],
     column_names_class: type[tuple[str, ...]],

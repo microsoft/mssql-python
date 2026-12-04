@@ -21,6 +21,36 @@ from mssql_python.ddbc_bindings import (
 )
 
 
+def test_default_import_does_not_load_optional_feature_dependencies():
+    program = """
+import builtins
+import sys
+
+sys.path.insert(0, sys.argv[1])
+original_import = builtins.__import__
+optional = {"logging.handlers", "hashlib", "random"}
+if sys.platform == "win32":
+    optional.add("platform")
+requests = []
+
+def observe(name, globals=None, *args, **kwargs):
+    if name in optional and globals and globals.get("__name__", "").startswith("mssql_python."):
+        requests.append(name)
+    return original_import(name, globals, *args, **kwargs)
+
+builtins.__import__ = observe
+try:
+    import mssql_python
+finally:
+    builtins.__import__ = original_import
+assert not requests, requests
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", program, str(Path(__file__).resolve().parents[1])],
+        check=True,
+    )
+
+
 def test_native_typing_exports_match_extension() -> None:
     from mssql_python import ddbc_bindings
 
@@ -35,6 +65,60 @@ def test_native_typing_exports_match_extension() -> None:
     names = ast.literal_eval(exports) + ["_set_odbc_provider", "_get_odbc_driver_path"]
     missing = [name for name in names if not hasattr(ddbc_bindings, name)]
     assert not missing, f"Native declarations missing at runtime: {missing}"
+
+
+def test_dir_lists_lazy_exports_without_loading_them(monkeypatch):
+    import mssql_python
+
+    exports = {"Json", "Vector", "OutputParameter", "InputOutputParameter"}
+    for name in exports:
+        monkeypatch.delitem(vars(mssql_python), name, raising=False)
+    assert exports <= set(dir(mssql_python))
+    assert exports.isdisjoint(vars(mssql_python))
+
+
+@pytest.mark.parametrize("first", ["Json", "Vector"])
+def test_optional_value_types_load_independently_on_first_use(first):
+    program = """
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import mssql_python as db
+from mssql_python import ddbc_bindings as bindings
+
+features = {"mssql_python.json", "mssql_python.vector"}
+assert {"Json", "Vector", "OutputParameter", "InputOutputParameter"} <= set(dir(db))
+bindings._detect_param_types([None, 42, "plain", b"data"])
+assert features.isdisjoint(sys.modules)
+cursor = db.Cursor.__new__(db.Cursor)
+cursor.closed = True
+if sys.argv[2] == "Json":
+    cursor._connection = SimpleNamespace(_converters_generation=0, get_output_converter={}.get)
+    cursor._execution_json_output = "objects"
+    cursor._column_sql_types = [db.SQL_JSON]
+    cursor.description = [("doc", str, None, None, None, None, True)]
+    cursor._build_converter_map()
+    values = ['{"cold": true}']
+    cursor._decode_json_row(values)
+    assert values == [{"cold": True}]
+    Json = db.json.Json
+    assert bindings._detect_param_types([Json("{}")])[0].paramSQLType == db.SQL_JSON
+    assert "mssql_python.vector" not in sys.modules
+else:
+    Vector = cursor._map_data_type(db.SQL_SS_VECTOR)
+    assert Vector is db.vector.Vector
+    assert bindings._detect_param_types([Vector([1, 2])])[0].paramSQLType == db.SQL_SS_VECTOR
+    assert "mssql_python.json" not in sys.modules
+from mssql_python import *
+from mssql_python.json import Json as json_type
+from mssql_python.vector import Vector as vector_type
+assert Json is db.Json is json_type and Vector is db.Vector is vector_type
+assert InputOutputParameter(Vector([1])).dimensions == 1
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", program, str(Path(__file__).resolve().parents[1]), first],
+        check=True,
+    )
 
 
 def test_constant_typing_exports_match_runtime() -> None:
@@ -1002,7 +1086,19 @@ def test_non_windows_architecture_uses_platform_machine(monkeypatch):
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     assert get_interpreter_architecture("linux") == "x86_64"
     assert get_module_architecture("linux") == "x86_64"
+    assert normalize_architecture("darwin", "universal2") == "x86_64"
     assert get_module_architecture("darwin") == "universal2"
+
+
+def test_loader_platform_does_not_probe_windows_host(monkeypatch):
+    from mssql_python.ddbc_bindings import _get_platform_name
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(platform, "system", lambda: pytest.fail("unexpected Windows host probe"))
+    assert _get_platform_name() == "windows"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    assert _get_platform_name() == "darwin"
 
 
 class TestOdbcPackageSplit:
