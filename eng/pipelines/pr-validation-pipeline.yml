@@ -79,6 +79,106 @@ jobs:
         --timeout 120 -R '^pool_sanitation$'
     displayName: 'Build and run native pool sanitation tests'
 
+- job: AsyncEntraNative
+  dependsOn: SelectRsRuntime
+  variables:
+    MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
+    RUSTUP_TOOLCHAIN: '1.95'
+    CARGO_BUILD_JOBS: '2'
+  displayName: 'Async Entra authentication regressions'
+  timeoutInMinutes: 45
+  pool:
+    vmImage: '$(imageName)'
+
+  strategy:
+    matrix:
+      Linux:
+        imageName: 'ubuntu-latest'
+        buildRequirements: 'eng/requirements-build-linux.txt'
+      Windows:
+        imageName: 'windows-latest'
+        buildRequirements: 'eng/requirements-build-windows.txt'
+      macOS:
+        imageName: 'macos-latest'
+        buildRequirements: 'eng/requirements-build-macos.txt'
+
+  steps:
+  - checkout: self
+    persistCredentials: false
+
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.12'
+      addToPath: true
+
+  - bash: |
+      set -euo pipefail
+      sudo apt-get update
+      sudo apt-get install -y build-essential cmake unixodbc-dev pkg-config libssl-dev
+    condition: and(succeeded(), eq(variables['Agent.OS'], 'Linux'))
+    displayName: 'Install Linux native build dependencies'
+
+  - bash: |
+      set -euo pipefail
+      brew install openssl@3 pkgconf
+      echo "##vso[task.setvariable variable=OPENSSL_DIR]$(brew --prefix openssl@3)"
+    condition: and(succeeded(), eq(variables['Agent.OS'], 'Darwin'))
+    displayName: 'Install macOS mock-server OpenSSL dependencies'
+
+  - bash: |
+      set -euo pipefail
+      rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
+    displayName: 'Install Rust for the native FedAuth mock server'
+
+  - bash: |
+      set -euo pipefail
+      python -m pip install --no-deps --require-hashes -r "$(buildRequirements)"
+      python -m pip install -r eng/requirements-async-entra.txt
+    displayName: 'Install async authentication test dependencies'
+
+  - bash: |
+      set -euo pipefail
+      cd mssql_python/pybind
+      ./build.sh
+    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
+    displayName: 'Build Unix native Python bindings for async FedAuth tests'
+
+  - script: |
+      cd mssql_python\pybind
+      call build.bat x64
+      if errorlevel 1 exit /b 1
+    condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
+    displayName: 'Build Windows native Python bindings for async FedAuth tests'
+
+  - bash: |
+      set -euo pipefail
+      python eng/scripts/install_mssql_python_rs.py
+    displayName: 'Install the selected mssql-python-rs runtime'
+
+  - bash: |
+      set -euo pipefail
+      python -c "import aiohttp, azure.identity.aio, mssql_mock_tds"
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
+    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
+    displayName: 'Gate native FedAuth login, ownership, failure, cancellation, and timeout'
+
+  - bash: |
+      set -euo pipefail
+      python -c "import aiohttp, azure.identity.aio"
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
+    condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
+    displayName: 'Gate Windows async authentication contracts (native FedAuth deferred)'
+
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFiles: 'async-entra-test-results.xml'
+      testRunTitle: 'Async Entra authentication ($(Agent.OS), Python 3.12)'
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
+    displayName: 'Publish async authentication regression results'
+
 - job: CodeQLAnalysis
   timeoutInMinutes: 90
   dependsOn: SelectRsRuntime

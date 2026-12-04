@@ -17,6 +17,7 @@ Layout:
 
 import os
 import secrets
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -34,6 +35,166 @@ LIVE_DB = pytest.mark.skipif(
 )
 
 SAMPLE_TOKEN = secrets.token_hex(44)
+
+
+@pytest.mark.parametrize("kind", ["rows", "reader", "c_stream"])
+@pytest.mark.parametrize("batch_size", [0, 2])
+@pytest.mark.parametrize("good_rows", [0, 1, 2, 3, 4])
+@LIVE_DB
+def test_bulk_source_failure_preserves_committed_batches(
+    json_bulk_runtime, conn_str, kind, batch_size, good_rows
+):
+    from mssql_python import connect
+
+    table = "bulk_source_failure_" + uuid.uuid4().hex
+    failure = ValueError("intentional producer failure")
+    pulls = []
+
+    def source():
+        for index in range(good_rows):
+            pulls.append(index)
+            if kind == "rows":
+                yield (index,)
+            else:
+                yield pa.record_batch({"id": pa.array([index], type=pa.int32())})
+        pulls.append(good_rows)
+        raise failure
+
+    with connect(conn_str) as connection, connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (id INT NOT NULL)")
+        connection.commit()
+        try:
+            data = source()
+            if kind != "rows":
+                data = pa.RecordBatchReader.from_batches(pa.schema([("id", pa.int32())]), data)
+                if kind == "c_stream":
+                    data = _CStreamOnly(data)
+            method = cursor.bulkcopy if kind == "rows" else cursor.bulkcopy_arrow
+            with pytest.raises(
+                (ValueError, pa.ArrowInvalid), match="intentional producer failure"
+            ) as caught:
+                method(
+                    table,
+                    data,
+                    batch_size=batch_size,
+                    column_mappings=[(0, "id")],
+                    use_internal_transaction=True,
+                )
+            if kind in ("rows", "reader"):
+                assert caught.value is failure
+            assert pulls == list(range(good_rows + 1))
+            connection.rollback()
+            committed = good_rows // batch_size * batch_size if batch_size else 0
+            cursor.execute(f"SELECT id FROM {table} ORDER BY id")
+            assert [row[0] for row in cursor.fetchall()] == list(range(committed))
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+            connection.commit()
+
+
+def _json_arrow_types():
+    if int(pa.__version__.split(".")[0]) < 21:
+        return []
+    return [
+        pa.string(),
+        pa.large_string(),
+        pa.string_view(),
+        pa.json_(pa.string()),
+        pa.json_(pa.large_string()),
+        pa.json_(pa.string_view()),
+    ]
+
+
+@pytest.fixture
+def json_arrow_connection(json_bulk_connection):
+    pytest.importorskip("pyarrow", minversion="21.0.0")
+    return json_bulk_connection
+
+
+@pytest.mark.parametrize("arrow_type", _json_arrow_types())
+@pytest.mark.parametrize(
+    "producer", ["table", "batch", "reader", "iterable", "c_array", "c_stream"]
+)
+def test_bulk_arrow_json_producers_slices_nulls(json_arrow_connection, arrow_type, producer):
+    table = "bulk_arrow_json_" + uuid.uuid4().hex
+    values = ['{"text":"\\u03bb\\ud83d\\ude00"}', None]
+    batch = pa.record_batch(
+        [pa.array(["unused", *values], type=arrow_type).slice(1)], names=["doc"]
+    )
+    source = {
+        "table": lambda: pa.Table.from_batches([batch]),
+        "batch": lambda: batch,
+        "reader": lambda: pa.RecordBatchReader.from_batches(batch.schema, [batch]),
+        "iterable": lambda: iter([batch]),
+        "c_array": lambda: _CArrayOnly(batch),
+        "c_stream": lambda: _CStreamOnly(pa.Table.from_batches([batch])),
+    }[producer]()
+    with json_arrow_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc JSON)")
+        try:
+            assert cursor.bulkcopy_arrow(table, source, keep_nulls=True)["rows_copied"] == 2
+            cursor.execute(f"SELECT JSON_VALUE(doc, '$.text') FROM {table}")
+            assert {row[0] for row in cursor.fetchall()} == {"\u03bb\U0001f600", None}
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("arrow_type", _json_arrow_types())
+@pytest.mark.parametrize("values", [[], [None, None]])
+def test_bulk_arrow_json_empty_and_null(json_arrow_connection, arrow_type, values):
+    table = "bulk_arrow_empty_" + uuid.uuid4().hex
+    with json_arrow_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc JSON)")
+        try:
+            result = cursor.bulkcopy_arrow(
+                table, pa.table({"doc": pa.array(values, type=arrow_type)}), keep_nulls=True
+            )
+            assert result["rows_copied"] == len(values)
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("drift", ["name", "storage", "extension"])
+def test_bulk_arrow_json_checks_later_reader_schema(json_arrow_connection, empty, drift):
+    table = "bulk_arrow_schema_" + uuid.uuid4().hex
+    first = pa.record_batch({"doc": ["{}"]})
+    field = pa.field(
+        "renamed" if drift == "name" else "doc",
+        pa.large_string() if drift == "storage" else pa.string(),
+        metadata={"ARROW:extension:name": "unknown"} if drift == "extension" else None,
+    )
+    later = pa.record_batch(
+        [pa.array([] if empty else ["{}"], type=field.type)], schema=pa.schema([field])
+    )
+    source = pa.RecordBatchReader.from_batches(first.schema, [first, later])
+    with json_arrow_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc JSON)")
+        try:
+            with pytest.raises(
+                ValueError, match="Mapped Arrow source column|unsupported extension"
+            ):
+                cursor.bulkcopy_arrow(table, source, batch_size=10, use_internal_transaction=True)
+            assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchval() == 0
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("bad_text", ["123", "true", "null", "{"])
+def test_bulk_arrow_json_server_rejects_non_documents(json_arrow_connection, bad_text):
+    table = "bulk_arrow_invalid_" + uuid.uuid4().hex
+    with json_arrow_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc JSON)")
+        try:
+            with pytest.raises(RuntimeError):
+                cursor.bulkcopy_arrow(
+                    table,
+                    pa.table({"doc": pa.array([bad_text], type=pa.json_())}),
+                    use_internal_transaction=True,
+                )
+            assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchval() == 0
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────

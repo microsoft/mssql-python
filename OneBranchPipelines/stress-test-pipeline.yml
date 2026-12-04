@@ -222,6 +222,26 @@ jobs:
       DB_PASSWORD: $(DB_PASSWORD)
     continueOnError: true
 
+  - powershell: |
+      # LocalDB is local-only and does not have a CA-signed certificate.
+      $env:DB_CONNECTION_STRING = "Server=(localdb)\MSSQLLocalDB;Database=StressTestDB;Uid=testuser;Pwd=$env:DB_PASSWORD;TrustServerCertificate=yes" # DevSkim: ignore DS114352
+      python -m pytest tests/test_004_cursor_arrow.py -v -m stress -k native_budget --junitxml=arrow-budget-stress-test-results.xml --timeout=300 --capture=tee-sys
+      exit $LASTEXITCODE
+    displayName: 'Run Arrow Allocation-Budget Stress Tests'
+    env:
+      DB_PASSWORD: $(DB_PASSWORD)
+    continueOnError: true
+
+  - task: PublishTestResults@2
+    inputs:
+      testResultsFormat: 'JUnit'
+      testResultsFiles: '**/arrow-budget-stress-test-results.xml'
+      testRunTitle: 'Windows Arrow Allocation-Budget Stress Test Results'
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
+    condition: always()
+    displayName: 'Publish Arrow Allocation-Budget Stress Test Results'
+
   # Publish test results
   - task: PublishTestResults@2
     inputs:
@@ -452,6 +472,24 @@ jobs:
       DB_CONNECTION_STRING: 'Server=localhost;Database=StressTestDB;Uid=testuser;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes'
     continueOnError: true
 
+  - script: |
+      python -m pytest tests/test_004_cursor_arrow.py -v -m stress -k native_budget --junitxml=arrow-budget-stress-test-results-linux.xml --timeout=300 --capture=tee-sys
+    displayName: 'Run Arrow Allocation-Budget Stress Tests'
+    env:
+      # The ephemeral SQL Server container is local to this job and uses a self-signed certificate.
+      DB_CONNECTION_STRING: 'Server=localhost;Database=StressTestDB;Uid=testuser;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes' # DevSkim: ignore DS114352,DS162092
+    continueOnError: true
+
+  - task: PublishTestResults@2
+    inputs:
+      testResultsFormat: 'JUnit'
+      testResultsFiles: '**/arrow-budget-stress-test-results-linux.xml'
+      testRunTitle: 'Linux Arrow Allocation-Budget Stress Test Results'
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
+    condition: always()
+    displayName: 'Publish Linux Arrow Allocation-Budget Stress Test Results'
+
   # Publish test results
   - task: PublishTestResults@2
     inputs:
@@ -496,6 +534,7 @@ jobs:
       echo "Tests executed:"
       echo "  - test_020_multithreaded_stress.py (stress marker)"
       echo "  - test_011_singlethreaded_stress.py (stress marker)"
+      echo "  - test_004_cursor_arrow.py (stress marker, native_budget cases)"
       echo ""
       echo "See individual job results for details."
     displayName: 'Print Summary'
