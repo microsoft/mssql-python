@@ -86,7 +86,7 @@ def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
         }
     ]
     consumers = [job for job in jobs if job is not selector]
-    assert len(consumers) == 11
+    assert len(consumers) == 12
     for job in consumers:
         assert job["dependsOn"] == "SelectRsRuntime", job["job"]
         assert job["variables"][VERSION_ENV] == (
@@ -519,7 +519,7 @@ def test_validation_retries_pytest_cases_not_suites():
     assert shlex.split(flags) == ["--reruns", "3", "-rfER"]
     for job in pr["jobs"]:
         for step in job["steps"]:
-            script = step.get("script", "")
+            script = step.get("script", step.get("bash", ""))
             for line in script.splitlines():
                 command = line.strip()
                 if "python -m pytest " in command or command.startswith("./generate_codecov.sh"):
