@@ -77,6 +77,16 @@ void ConnectionPool::invokeDisconnectHook() {
     }
 }
 
+void ConnectionPool::finishDisconnect(const std::shared_ptr<Connection>& conn) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (conn && conn->getDbcHandle()) {
+        _pending_disconnects.push_back(conn);
+        return;
+    }
+    --_in_flight;
+    --_current_size;
+}
+
 void ConnectionPool::drainDisconnectList(std::vector<std::shared_ptr<Connection>>& list) {
     for (auto& conn : list) {
         if (!conn) {
@@ -88,15 +98,7 @@ void ConnectionPool::drainDisconnectList(std::vector<std::shared_ptr<Connection>
         } catch (const std::exception& ex) {
             LOG("ConnectionPool::drainDisconnectList: disconnect failed: %s", ex.what());
         }
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            if (_in_flight > 0) {
-                --_in_flight;
-            }
-            if (_current_size > 0) {
-                --_current_size;
-            }
-        }
+        finishDisconnect(conn);
     }
     list.clear();
 }
@@ -130,6 +132,11 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
         }
     } guard{*this, to_disconnect};
     std::shared_ptr<Connection> valid_conn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        to_disconnect.swap(_pending_disconnects);
+    }
+    drainDisconnectList(to_disconnect);
 
     while (valid_conn == nullptr) {
         bool needs_connect = false;
@@ -302,15 +309,7 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                 } catch (const std::exception& ex) {
                     LOG("Disconnect candidate failed: %s", ex.what());
                 }
-                {
-                    std::lock_guard<std::mutex> lock(_mutex);
-                    if (_in_flight > 0) {
-                        --_in_flight;
-                    }
-                    if (_current_size > 0) {
-                        --_current_size;
-                    }
-                }
+                finishDisconnect(candidate);
                 continue;
             }
 
@@ -321,15 +320,7 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
             } catch (const std::exception& ex) {
                 LOG("Disconnect candidate failed: %s", ex.what());
             }
-            {
-                std::lock_guard<std::mutex> lock(_mutex);
-                if (_in_flight > 0) {
-                    --_in_flight;
-                }
-                if (_current_size > 0) {
-                    --_current_size;
-                }
-            }
+            finishDisconnect(candidate);
 
             // If a rotated token was captured, reserve a slot and reopen with it
             // immediately instead of churning through the remaining candidates
@@ -425,27 +416,12 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                 } catch (const std::exception& ex) {
                     LOG("Disconnect stale connection failed: %s", ex.what());
                 }
-                {
-                    std::lock_guard<std::mutex> lock(_mutex);
-                    if (_in_flight > 0) {
-                        --_in_flight;
-                    }
-                    if (_current_size > 0) {
-                        --_current_size;
-                    }
-                }
+                finishDisconnect(new_conn);
                 continue;
             } catch (...) {
-                // Construct/connect failed — release the reserved slot and in-flight count.
-                {
-                    std::lock_guard<std::mutex> lock(_mutex);
-                    if (_in_flight > 0) {
-                        --_in_flight;
-                    }
-                    if (_current_size > 0) {
-                        --_current_size;
-                    }
-                }
+                // Construction/login failed; the local Connection was destroyed
+                // before releasing its reservation.
+                finishDisconnect(nullptr);
                 throw;
             }
         }
@@ -500,13 +476,7 @@ void ConnectionPool::release(std::shared_ptr<Connection> conn) {
             LOG("ConnectionPool::release: disconnect failed: %s", ex.what());
         }
         if (decrement_in_flight) {
-            std::lock_guard<std::mutex> lock(_mutex);
-            if (_in_flight > 0) {
-                --_in_flight;
-            }
-            if (_current_size > 0) {
-                --_current_size;
-            }
+            finishDisconnect(conn);
         }
     }
 }
@@ -533,9 +503,7 @@ void ConnectionPool::discard(std::shared_ptr<Connection> conn) {
     }
     conn->disconnectNoThrow();
     if (accounted) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        --_in_flight;
-        --_current_size;
+        finishDisconnect(conn);
     }
     if (hook_error) {
         std::rethrow_exception(hook_error);
@@ -574,6 +542,8 @@ void ConnectionPool::close() {
     std::vector<std::shared_ptr<Connection>> to_close;
     {
         std::lock_guard<std::mutex> lock(_mutex);
+        to_close.swap(_pending_disconnects);
+        const auto idle_count = _pool.size();
         while (!_pool.empty()) {
             to_close.push_back(_pool.front());
             _pool.pop_front();
@@ -581,7 +551,7 @@ void ConnectionPool::close() {
         // Account for closing idle connections in _in_flight so a concurrent
         // acquire cannot reserve and open a new physical handle while these
         // old handles are still connected outside the mutex (#746).
-        _in_flight += to_close.size();
+        _in_flight += idle_count;
         _current_size = _checked_out + _in_flight;
         ++_generation;
     }
@@ -592,15 +562,7 @@ void ConnectionPool::close() {
         } catch (const std::exception& ex) {
             LOG("ConnectionPool::close: disconnect failed: %s", ex.what());
         }
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            if (_in_flight > 0) {
-                --_in_flight;
-            }
-            if (_current_size > 0) {
-                --_current_size;
-            }
-        }
+        finishDisconnect(conn);
     }
 }
 

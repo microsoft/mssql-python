@@ -35,6 +35,7 @@ std::unordered_map<SQLHANDLE, std::unique_ptr<Handle>> handles;
 std::vector<std::unique_ptr<Handle>> retiredHandles;
 std::vector<std::string> calls;
 std::string failNext;
+int disconnectFailures = 0;
 int commits = 0;
 int logins = 0;
 std::vector<SQLULEN> loginTimeouts;
@@ -194,7 +195,14 @@ SQLRETURN SQL_API executeDirect(SQLHSTMT statement, SQLWCHAR* query, SQLINTEGER)
 }
 
 SQLRETURN SQL_API disconnect(SQLHDBC dbc) {
-    record("disconnect");
+    auto ret = record("disconnect");
+    if (disconnectFailures > 0) {
+        --disconnectFailures;
+        return SQL_ERROR;
+    }
+    if (!SQL_SUCCEEDED(ret)) {
+        return ret;
+    }
     if (handles.at(dbc)->pendingWork) {
         return SQL_ERROR;
     }
@@ -402,6 +410,7 @@ void startWork(const SqlHandlePtr& statement) {
 
 void resetScenario() {
     failNext.clear();
+    disconnectFailures = 0;
     auto& manager = ConnectionPoolManager::getInstance();
     manager.closePools();
     manager.configure(1, 30);
@@ -1367,6 +1376,58 @@ int main() {
             require(statement->isImplicitlyFreed() && sibling->isImplicitlyFreed(),
                     "Successful disconnect did not invalidate children");
         });
+        for (int path = 0; path < 6; ++path) {
+            run("failed pool disconnect retains capacity until a successful retry", [path] {
+                ConnectionPool pool(1, path == 5 ? -1 : 30);
+                auto connection = pool.acquire(u"native pool test");
+                const auto dbc = connection->getDbcHandle()->get();
+                disconnectFailures = 2;
+                if (path == 0) {
+                    pool.release(connection);
+                    pool.close();
+                } else if (path == 1) {
+                    pool.discard(connection);
+                } else if (path == 2) {
+                    pool.close();
+                    pool.release(connection);
+                } else {
+                    pool.release(connection);
+                    if (path == 3) {
+                        failNext = "reset";
+                        expectFailure([&] { pool.acquire(u"native pool test"); });
+                    } else if (path == 4) {
+                        CallbackScope closing(duringReset, [&] { pool.close(); });
+                        expectFailure([&] { pool.acquire(u"native pool test"); });
+                    } else {
+                        expectFailure([&] { pool.acquire(u"native pool test"); });
+                    }
+                }
+                require(disconnectFailures == 1, "First teardown failure was not exercised");
+                require(connection->getDbcHandle() && handles.count(dbc) == 1,
+                        "Failed teardown lost ownership of the DBC");
+                require(pool.current_size() == 1 && pool.in_flight() == 1 &&
+                            pool.checked_out() == 0 && !pool.canEvict(),
+                        "Failed teardown released capacity or allowed pool eviction");
+                expectFailure([&] { pool.acquire(u"native pool test"); });
+                require(disconnectFailures == 0 && logins == 1,
+                        "Repeated teardown failure opened a replacement");
+                require(pool.current_size() == 1 && pool.in_flight() == 1,
+                        "Repeated teardown failure changed accounting");
+                auto replacement = pool.acquire(u"native pool test");
+                require(!connection->getDbcHandle() && handles.count(dbc) == 0,
+                        "Successful retry did not retire the old handle");
+                require(logins == 2 && pool.current_size() == 1 &&
+                            pool.checked_out() == 1 && pool.in_flight() == 0,
+                        "Successful retry did not release exactly one reservation");
+                const auto live = std::count_if(handles.begin(), handles.end(),
+                    [](const auto& item) { return item.second->type == SQL_HANDLE_DBC; });
+                require(live == 1, "Retry exceeded max_size");
+                pool.discard(replacement);
+                pool.close();
+                require(pool.current_size() == 0 && pool.in_flight() == 0 && pool.canEvict(),
+                        "Final cleanup did not restore empty-pool accounting");
+            });
+        }
         ConnectionPoolManager::getInstance().closePools();
         std::cout << passed << " native pool tests passed\n";
         return 0;

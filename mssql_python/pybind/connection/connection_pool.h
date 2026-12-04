@@ -97,6 +97,7 @@ class ConnectionPool {
 
   private:
     void invokeDisconnectHook();
+    void finishDisconnect(const std::shared_ptr<Connection>& conn);
 
     size_t _max_size;        // Maximum number of connections allowed
     int _idle_timeout_secs;  // Idle time before connections are stale
@@ -107,6 +108,8 @@ class ConnectionPool {
     uint64_t _pool_id = 0;     // Monotonic process-wide pool ID to avoid ABA reuse (#746)
     std::atomic<bool> _mock_mode{false};
     std::shared_ptr<std::function<void()>> _on_disconnect_hook;
+    // Failed teardowns retain their in-flight reservation until a later acquire/close retries.
+    std::vector<std::shared_ptr<Connection>> _pending_disconnects;
     std::deque<std::shared_ptr<Connection>> _pool;  // Available connections
     std::mutex _mutex;                              // Mutex for thread-safe access
 };
