@@ -7,13 +7,35 @@ carries a transient SQLSTATE.
 """
 
 import random
+import threading
 import time
 from typing import FrozenSet, Iterable, Optional
 
-# Seams for tests. Both are looked up on this module at call time, so a test can replace them
-# and assert on the exact delay sequence without sleeping or depending on the random source.
+# Seams for tests. Each is looked up on this module at call time, so a test can replace it and
+# assert on the exact delay sequence without waiting or depending on the random source.
+# connect() sleeps through _sleep; Cursor.execute() waits through _wait, which cancel() can end.
 _sleep = time.sleep
 _random = random.random
+
+# The longest single wait inside _wait. On Windows a wait on a lock may not see Ctrl+C until it
+# times out, while time.sleep sees it at once, so a long delay is waited out in short slices.
+_WAIT_SLICE_SECONDS = 1.0
+
+
+def _wait(wake: threading.Event, delay: float) -> bool:
+    """Wait up to ``delay`` seconds and return True as soon as ``wake`` is set.
+
+    Returns False when the whole delay passed without it. Cursor.execute() waits out a
+    statement retry delay here, and Cursor.cancel() sets ``wake`` to end that delay early.
+    """
+    deadline = time.monotonic() + delay
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return wake.is_set()
+        if wake.wait(min(remaining, _WAIT_SLICE_SECONDS)):
+            return True
+
 
 # SQLSTATEs the driver treats as transient at connect time. These are the seven transient codes
 # from the retry logic page for the driver on Microsoft Learn
@@ -238,7 +260,8 @@ class RetryPolicy:
         by the codes a retry on the same connection can never satisfy: every class 08 code,
         since the link itself failed and only a fresh connection (the ``connect()`` scope) can
         help, plus ``HYT01`` (connection timeout) and ``40003`` (statement completion unknown).
-        Those codes are refused here even when the policy lists them.
+        Those codes are refused here even when the policy lists them. ``Cursor.execute()`` also
+        never runs a cancelled statement (``HY008``) again, even when the policy lists it.
 
         Args:
             sqlstate (str, optional): SQLSTATE code from the failed statement, or None when the

@@ -5,8 +5,9 @@ https://github.com/microsoft/mssql-python/issues/682.
 They need a SQL Server through DB_CONNECTION_STRING and are skipped without one. Each test opens
 its own connections from the conn_str fixture and closes them. The one second query timeout,
 the SQLSTATE read from the driver's diagnostic record, the fresh statement handle and the second
-prepare are all real; only the retry module's sleep is replaced, so no test waits out a retry
-delay. test_043_cursor_retry_policy.py covers the same rules with fakes and no server.
+prepare are all real; only the retry module's wait is replaced, so no test waits out a retry
+delay, except the one where cancel() ends it. test_043_cursor_retry_policy.py covers the same
+rules with fakes and no server.
 """
 
 import datetime
@@ -14,26 +15,34 @@ import decimal
 import gc
 import logging
 import os
+import threading
 import uuid
 
 import pytest
 
 import mssql_python.logging
 import mssql_python.retry
-from mssql_python import OperationalError, RetryPolicy, connect
+from mssql_python import OperationalError, RetryPolicy, connect, ddbc_bindings
 
 pytestmark = pytest.mark.skipif(not os.getenv("DB_CONNECTION_STRING"), reason="Requires SQL Server")
 
 # Only the one second query timeout can end these, even on a slow runner.
 SLOW_DIRECT = "WAITFOR DELAY '00:00:05'; SELECT 1"
 SLOW_PREPARED = "WAITFOR DELAY ?; SELECT 1"
+# The real wait, kept before a test replaces it.
+REAL_WAIT = mssql_python.retry._wait
 
 
 @pytest.fixture
 def sleeps(monkeypatch):
-    """Replace the retry module's sleep with a recorder of the delays it was asked for."""
+    """Replace the retry module's wait with a recorder of the delays it was asked for."""
     recorded = []
-    monkeypatch.setattr(mssql_python.retry, "_sleep", recorded.append)
+
+    def wait(wake, delay):
+        recorded.append(delay)
+        return wake.is_set()
+
+    monkeypatch.setattr(mssql_python.retry, "_wait", wait)
     return recorded
 
 
@@ -93,6 +102,80 @@ def test_query_timeout_is_retried_then_gives_up(conn_str, sleeps, driver_log, sq
     assert "attempt limit" in warnings[1]
 
 
+@pytest.mark.parametrize(
+    "sql, parameters",
+    [
+        pytest.param(SLOW_DIRECT, (), id="direct"),
+        pytest.param(SLOW_PREPARED, ("00:00:05",), id="prepared"),
+    ],
+)
+def test_cancel_during_the_retry_delay_ends_the_execute_at_once(
+    conn_str, monkeypatch, driver_log, sql, parameters
+):
+    waiting = threading.Event()
+
+    def wait(wake, delay):
+        waiting.set()
+        return REAL_WAIT(wake, delay)
+
+    monkeypatch.setattr(mssql_python.retry, "_wait", wait)
+    # Every statement that reaches the native execute, to prove nothing ran after the cancel.
+    executed = []
+    exec_direct = ddbc_bindings.DDBCSQLExecDirect
+    execute = ddbc_bindings.DDBCSQLExecute
+
+    def counted_exec_direct(*args):
+        executed.append(args[1])
+        return exec_direct(*args)
+
+    def counted_execute(*args):
+        executed.append(args[1])
+        return execute(*args)
+
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLExecDirect", counted_exec_direct)
+    monkeypatch.setattr(ddbc_bindings, "DDBCSQLExecute", counted_execute)
+    conn = connect(conn_str, autocommit=True)
+    try:
+        conn.timeout = 1
+        # A delay long enough that only cancel() can end it within the time this test allows.
+        policy = RetryPolicy(max_attempts=3, base_delay=60, max_delay=60, jitter=False)
+        cursor = conn.cursor(retry_policy=policy)
+        errors = []
+        done = threading.Event()
+
+        def run():
+            try:
+                cursor.execute(sql, *parameters)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        try:
+            assert waiting.wait(15), "the first attempt never reached the retry delay"
+            cursor.cancel()
+            assert done.wait(10), "execute kept waiting after cancel()"
+        finally:
+            # A worker that missed the cancel waits out the whole delay; this bounds the test.
+            worker.join(70)
+        assert len(errors) == 1 and isinstance(errors[0], OperationalError), errors
+        assert errors[0].driver_error == "Operation canceled" and errors[0].sqlstate == "HY008"
+        assert errors[0].__cause__.sqlstate == "HYT00"
+        assert executed.count(sql) == 1
+        assert cursor.description is None and cursor.rowcount == -1
+        warnings = retry_lines(driver_log, logging.WARNING)
+        assert len(warnings) == 2 and "cancelled during the delay" in warnings[1]
+        # The connection is not held: the same cursor and another one run their statements.
+        assert cursor.execute("SELECT 99").fetchone()[0] == 99
+        with conn.cursor() as other:
+            assert other.execute("SELECT 100").fetchone()[0] == 100
+        assert not conn.closed
+    finally:
+        conn.close()
+
+
 def test_parameterized_retry_prepares_again_on_a_fresh_handle(conn_str, monkeypatch, driver_log):
     table = "##retry_" + uuid.uuid4().hex
     amount = decimal.Decimal("100.50")
@@ -115,13 +198,13 @@ def test_parameterized_retry_prepares_again_on_a_fresh_handle(conn_str, monkeypa
 
             delays = []
 
-            def release_the_lock_during_the_delay(delay):
+            def release_the_lock_during_the_delay(wake, delay):
                 delays.append(delay)
                 owner.rollback()
 
             # The lock is released inside the retry delay itself, so there is no timer and no
             # race: the first attempt always times out and the retry never waits on the lock.
-            monkeypatch.setattr(mssql_python.retry, "_sleep", release_the_lock_during_the_delay)
+            monkeypatch.setattr(mssql_python.retry, "_wait", release_the_lock_during_the_delay)
             # Long enough for the retry and the baseline on a slow runner; the first attempt
             # still always times out on the held lock.
             worker.timeout = 3

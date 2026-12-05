@@ -615,6 +615,9 @@ class Cursor:
                 f"got {type(retry_policy).__name__}"
             )
         self._retry_policy: Optional[retry.RetryPolicy] = retry_policy
+        # Set by cancel() to end a statement retry delay early. Each execute() that can retry
+        # makes a fresh one, so an event set for one execute() never ends the delay of another.
+        self._retry_wake: Optional[threading.Event] = None
         # self.connection.autocommit = False
         self._initialize_cursor()
         self.description: _Description | None = None
@@ -1355,7 +1358,8 @@ class Cursor:
         Safe from another thread. Idle calls preserve unread results. Wait for
         the worker to finish before reusing or closing the cursor/connection.
         Cancellation does not roll back a transaction or guarantee that work
-        already completed on the server is undone.
+        already completed on the server is undone. During a statement retry
+        delay it ends the delay at once, and the statement does not run again.
         """
         with self.connection._query_state.lock:
             if self.closed:
@@ -1365,7 +1369,32 @@ class Cursor:
             operation = self._query_slot.active
         # Never hold the admission lock while SQLCancel or the worker waits.
         if operation is not None:
-            operation.cancel()
+            try:
+                operation.cancel()
+            except NotSupportedError:
+                # Nothing was latched, so there is no retry delay to end.
+                raise
+            except Exception:
+                # Any other failure, such as a failed SQLCancel, comes after the request was
+                # latched, so the delay ends anyway.
+                self._end_retry_delay(operation)
+                raise
+            self._end_retry_delay(operation)
+
+    def _end_retry_delay(self, operation: object) -> None:
+        """Set the retry event while ``operation`` is still this cursor's active one.
+
+        cancel() calls this only once the request is latched, so the event is read only then.
+        An event that execute() publishes after this read is never waited on, because the
+        latched request fails the next ODBC call with HY008, which is never retried. Nothing is
+        set for an operation that already ended, so a later execute() keeps its own delay.
+        """
+        with self.connection._query_state.lock:
+            if self._query_slot.active is not operation:
+                return
+            wake = getattr(self, "_retry_wake", None)
+        if wake is not None:
+            wake.set()
 
     def _query_operation(self, *, cancellable: bool = True) -> QueryOperation:
         return QueryOperation(self, cancellable)
@@ -2125,6 +2154,9 @@ class Cursor:
             return "the attempt limit was reached"
         if self.closed:
             return "the cursor was closed"
+        # A cancelled statement never runs again, even when the policy lists HY008.
+        if sqlstate is not None and sqlstate.upper() == "HY008":
+            return "the statement was cancelled"
         if not policy.is_retriable(sqlstate):
             return "the policy does not list the SQLSTATE"
         if not policy.is_retriable_on_same_connection(sqlstate):
@@ -2141,6 +2173,7 @@ class Cursor:
         attempt: int,
         max_attempts: int,
         error: BaseException,
+        wake: Optional[threading.Event],
         refusal: Optional[str] = None,
     ) -> bool:
         """Wait out the retry delay and return True when the failed statement should run again.
@@ -2156,13 +2189,19 @@ class Cursor:
         ``refusal`` is a reason the caller already has for not running the statement again; it
         is logged like any other refusal, with no delay and no autocommit read.
 
+        ``wake`` is the event ``cancel()`` sets; ``_execute`` makes one whenever more than one
+        attempt is allowed, the only case that waits, and without one nothing is retried. Once
+        it is set the delay ends, the statement does not run again, and this raises the
+        ``OperationalError`` with SQLSTATE HY008 that a cancelled statement raises, chained to
+        ``error``.
+
         The checks run once before the delay and once more after it, since the delay is the
         widest window in which another thread could turn autocommit off. Each retry is logged
         at warning level, and so is the attempt that gives up once a retry has been logged. A
         refusal on the first attempt of a code the policy lists, for example with autocommit
         off, is logged at debug level with the reason.
         """
-        if policy is None or max_attempts == 1:
+        if policy is None or wake is None or max_attempts == 1:
             return False
         if isinstance(error, Error) and getattr(error, "_from_diagnostics", False):
             sqlstate = error.sqlstate
@@ -2178,6 +2217,7 @@ class Cursor:
             else self._statement_retry_refusal(policy, attempt, max_attempts, sqlstate)
         )
         announced = attempt > 1
+        message = "Statement failed on attempt %d of %d with SQLSTATE %s; not retrying because %s"
         if reason is None:
             delay = policy.compute_delay(attempt)
             logger.warning(
@@ -2187,13 +2227,21 @@ class Cursor:
                 sqlstate,
                 delay,
             )
-            retry._sleep(delay)  # pylint: disable=protected-access
+            if retry._wait(wake, delay):  # pylint: disable=protected-access
+                reason = "the statement was cancelled during the delay"
+                logger.warning(message, attempt, max_attempts, sqlstate, reason)
+                # The error the native layer raises for a request latched outside an ODBC call,
+                # so the operation ends as any cancelled one does.
+                raise OperationalError(
+                    "Operation canceled",
+                    "Cancellation requested for the active operation",
+                    sqlstate="HY008",
+                ) from error
             reason = self._statement_retry_refusal(policy, attempt, max_attempts, sqlstate)
             if reason is None:
                 return True
             reason += " (checked again after the delay)"
             announced = True
-        message = "Statement failed on attempt %d of %d with SQLSTATE %s; not retrying because %s"
         details = (attempt, max_attempts, sqlstate or "none", reason)
         if announced:
             logger.warning(message, *details)
@@ -2259,6 +2307,10 @@ class Cursor:
             open, are checked again after it; if either changed, the statement is not run
             again and the original failure is raised. Closing the cursor or its connection
             from another thread during the delay is refused like any close during an execute.
+            ``cancel()`` from another thread during the delay ends it at once: the statement is
+            not run again and ``execute()`` raises the ``OperationalError`` with SQLSTATE HY008
+            that a cancelled statement raises, with the failure as its ``__cause__``. A
+            cancelled statement is never retried, even if the policy lists HY008.
 
             ``Connection.execute()`` runs on a new cursor with no policy, so it never
             retries, and bulk copy does not go through ``execute()``. ``executemany()`` and
@@ -2475,6 +2527,15 @@ class Cursor:
             )
             else None
         )
+        # cancel() sets this event to end a retry delay early. It latches the request first and
+        # only then reads the event under this lock. If it reads before the event is published
+        # here, the latched request fails the first attempt's ODBC call with HY008, which is
+        # never retried, so nothing waits on this event.
+        wake: Optional[threading.Event] = None
+        if max_attempts > 1:
+            wake = threading.Event()
+            with self.connection._query_state.lock:
+                self._retry_wake = wake
         for attempt in range(1, max_attempts + 1):
             if attempt > 1:
                 # _reset_cursor replaced the statement handle and the is_stmt_prepared list,
@@ -2524,7 +2585,9 @@ class Cursor:
                 # The SQLSTATE is read from the raised error only when the driver built it from
                 # a diagnostic record, as the native execute does for most parameterized
                 # failures and check_error does for the rest.
-                if not self._wait_to_retry_statement(policy, attempt, max_attempts, e, refusal):
+                if not self._wait_to_retry_statement(
+                    policy, attempt, max_attempts, e, wake, refusal
+                ):
                     raise
                 continue
             finally:

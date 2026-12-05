@@ -7,8 +7,9 @@ fake connection that hands out fake statement handles, and the native execute an
 functions on mssql_python.cursor.ddbc_bindings are replaced with fakes that fail a chosen number
 of times with a chosen SQLSTATE: the direct entry point returns SQL_ERROR for check_error to
 raise, and the prepared one raises the mapped error itself, as the native execute does. The
-retry module's sleep and random seams are replaced so nothing sleeps and every delay sequence
-is asserted exactly. Neither the db_connection nor the cursor fixture is requested, so the file
+retry module's wait and random seams are replaced so nothing waits and every delay sequence is
+asserted exactly; only the tests that cancel during a delay wait on the real event, and cancel()
+ends that wait. Neither the db_connection nor the cursor fixture is requested, so the file
 runs with DB_CONNECTION_STRING unset. test_043_cursor_retry_live.py covers a real query timeout,
 the second prepare on a fresh handle and autocommit off against a server.
 """
@@ -17,6 +18,7 @@ import datetime
 import decimal
 import gc
 import logging
+import threading
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -27,18 +29,22 @@ import mssql_python.cursor
 import mssql_python.logging
 import mssql_python.retry
 from mssql_python import RetryPolicy
-from mssql_python._query_operation import QueryConnectionState, QuerySlot
+from mssql_python._query_operation import QueryConnectionState, QueryOperation, QuerySlot
 from mssql_python.connection import Connection
 from mssql_python.constants import ConstantsDDBC
 from mssql_python.cursor import MAX_INLINE_CHAR, Cursor
 from mssql_python.exceptions import (
     DatabaseError,
+    NotSupportedError,
     OperationalError,
     ProgrammingError,
     raise_exception,
 )
 from mssql_python.retry import DEFAULT_RETRIABLE_SQLSTATES
 from mssql_python.table_valued_parameter import TableValuedParameter
+
+# The real wait, kept before the sleeps fixture replaces it in every test.
+REAL_WAIT = mssql_python.retry._wait
 
 DRIVER_PREFIX = "[Microsoft][ODBC Driver 18 for SQL Server]"
 SQL_SUCCESS = 0
@@ -52,6 +58,7 @@ MESSAGES = {
     "and has been chosen as the deadlock victim. Rerun the transaction.",
     "40003": "Statement completion unknown",
     "42000": "Incorrect syntax near 'SELEC'.",
+    "HY008": "Operation canceled",
     "S1T00": "Timeout expired",
     "": "General error",
 }
@@ -66,6 +73,10 @@ class FakeHandle:
         self.freed = False
 
     def free(self):
+        self.freed = True
+
+    def _free_checked(self):
+        # Cancellation recovery frees the handle through the checked call.
         self.freed = True
 
     def _close_cursor(self):
@@ -274,9 +285,17 @@ def retry_lines(driver_log, level=None):
 
 @pytest.fixture(autouse=True)
 def sleeps(monkeypatch):
-    """Replace the retry module's sleep with a recorder so no test ever waits."""
+    """Replace the retry module's wait with a recorder so no test ever waits.
+
+    Like the real wait once its delay is over, it reports whether cancel() set the event.
+    """
     recorded = []
-    monkeypatch.setattr(mssql_python.retry, "_sleep", recorded.append)
+
+    def wait(wake, delay):
+        recorded.append(delay)
+        return wake.is_set()
+
+    monkeypatch.setattr(mssql_python.retry, "_wait", wait)
     return recorded
 
 
@@ -296,6 +315,44 @@ def statement_operation(monkeypatch):
     operation.return_value.finish.return_value = False
     monkeypatch.setattr(mssql_python.cursor.ddbc_bindings, "_StatementOperation", operation)
     return operation
+
+
+class LatchingOperation:
+    """Stand in for the native statement operation, with the request latch it keeps.
+
+    While no ODBC call runs, as during a retry delay, cancel() only records the request, and
+    finish() reports it so the operation recovers the cursor as any cancelled one does.
+    """
+
+    def __init__(self, hstmt):
+        self.hstmt = hstmt
+        self.requested = False
+        self.finished = False
+        self.failed = False
+
+    def bind(self, hstmt):
+        self.hstmt = hstmt
+
+    def cancel(self):
+        if not self.finished:
+            self.requested = True
+
+    def finish(self):
+        self.finished = True
+        return self.requested
+
+
+@pytest.fixture
+def operations(monkeypatch):
+    """Run each execute() under a LatchingOperation and return every one made, in order."""
+    made = []
+
+    def make(hstmt):
+        made.append(LatchingOperation(hstmt))
+        return made[-1]
+
+    monkeypatch.setattr(mssql_python.cursor.ddbc_bindings, "_StatementOperation", make)
+    return made
 
 
 @pytest.fixture
@@ -345,6 +402,8 @@ def test_no_policy_makes_a_single_attempt_and_raises_as_before(native, sleeps, d
     assert not hasattr(cur, "_retry_policy")
     with pytest.raises(OperationalError) as exc_info:
         cur.execute("SELECT 1")
+    # No event for cancel() to set is made when no retry can happen.
+    assert not hasattr(cur, "_retry_wake")
     assert len(native.calls) == 1
     # Only check_error reads the diagnostics.
     assert native.check_error_calls == 1
@@ -616,11 +675,11 @@ def test_a_different_failure_after_a_retry_logs_the_give_up(
     native.failures = 2
     cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
 
-    def syntax_error_after_first_sleep(delay):
+    def syntax_error_after_first_sleep(wake, delay):
         sleeps.append(delay)
         native.sqlstate = "42000"
 
-    monkeypatch.setattr(mssql_python.retry, "_sleep", syntax_error_after_first_sleep)
+    monkeypatch.setattr(mssql_python.retry, "_wait", syntax_error_after_first_sleep)
     with pytest.raises(ProgrammingError):
         cur.execute("SELECT 1")
     assert len(native.calls) == 2
@@ -791,13 +850,13 @@ def test_close_during_the_delay_is_refused_and_the_retry_runs(native, sleeps, mo
     cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
     refused = []
 
-    def close_while_sleeping(delay):
+    def close_while_sleeping(wake, delay):
         sleeps.append(delay)
         with pytest.raises(ProgrammingError) as exc_info:
             cur.close()
         refused.append(exc_info.value)
 
-    monkeypatch.setattr(mssql_python.retry, "_sleep", close_while_sleeping)
+    monkeypatch.setattr(mssql_python.retry, "_wait", close_while_sleeping)
     cur.execute("SELECT 1")
     # The execute is still in flight during the delay, so close() is refused like any close
     # during an execute, and the retry goes ahead.
@@ -815,13 +874,13 @@ def test_cursor_closed_during_the_delay_stops_the_loop(
     native.failures = 1
     cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
 
-    def mark_closed_while_sleeping(delay):
+    def mark_closed_while_sleeping(wake, delay):
         sleeps.append(delay)
         # close() is refused during an execute, but the driver marks every cursor closed when
         # it discards a connection, which the check after the delay still has to honour.
         cur.closed = True
 
-    monkeypatch.setattr(mssql_python.retry, "_sleep", mark_closed_while_sleeping)
+    monkeypatch.setattr(mssql_python.retry, "_wait", mark_closed_while_sleeping)
     with pytest.raises(OperationalError) as exc_info:
         cur.execute("SELECT 1")
     assert len(native.calls) == 1
@@ -841,11 +900,11 @@ def test_autocommit_turned_off_during_the_delay_stops_the_loop(
     connection = FakeConnection()
     cur = make_cursor(connection, RetryPolicy(max_attempts=3, jitter=False))
 
-    def disable_autocommit_while_sleeping(delay):
+    def disable_autocommit_while_sleeping(wake, delay):
         sleeps.append(delay)
         connection._autocommit = False
 
-    monkeypatch.setattr(mssql_python.retry, "_sleep", disable_autocommit_while_sleeping)
+    monkeypatch.setattr(mssql_python.retry, "_wait", disable_autocommit_while_sleeping)
     with pytest.raises(OperationalError) as exc_info:
         cur.execute("UPDATE t SET n = n + 1")
     assert len(native.calls) == 1
@@ -1056,3 +1115,280 @@ def test_retry_log_lines_omit_the_sql_text_and_parameter_values(native, sleeps, 
         assert "accounts" not in line and "secret_note" not in line
         assert "S3CR3T" not in line and "owner_7" not in line
         assert "40001" in line
+
+
+def test_wait_ends_when_woken_and_waits_in_short_slices(monkeypatch):
+    # A clock that only the waits move, so the slices are exact however busy the machine is.
+    now = [0.0]
+    monkeypatch.setattr(mssql_python.retry, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    timeouts = []
+
+    class RecordingEvent(threading.Event):
+        def wait(self, timeout=None):
+            timeouts.append(timeout)
+            if self.is_set():
+                return True
+            now[0] += timeout
+            return False
+
+    assert REAL_WAIT(RecordingEvent(), 3.5) is False
+    # No single wait is longer than a slice, so a signal such as Ctrl+C is seen between them.
+    assert timeouts == [1.0, 1.0, 1.0, 0.5]
+    timeouts.clear()
+    wake = RecordingEvent()
+    wake.set()
+    assert REAL_WAIT(wake, 86400) is True
+    assert timeouts == [1.0]
+
+
+@pytest.mark.parametrize(
+    "sql, parameters",
+    [pytest.param("SELECT 1", (), id="direct"), pytest.param("SELECT ?", (1,), id="prepared")],
+)
+def test_cancel_during_the_delay_ends_the_execute_at_once(
+    native, operations, driver_log, raised, monkeypatch, sql, parameters
+):
+    native.failures = 1
+    native.sqlstate = "HYT00"
+    connection = FakeConnection()
+    # A delay of a whole day, so only cancel() can end it within the time this test allows.
+    policy = RetryPolicy(max_attempts=3, base_delay=86400, max_delay=86400, jitter=False)
+    cur = make_cursor(connection, policy)
+    cur.rowcount = 7
+    cur.last_executed_stmt = "SELECT 0"
+    waiting = threading.Event()
+
+    def wait(wake, delay):
+        waiting.set()
+        return REAL_WAIT(wake, delay)
+
+    monkeypatch.setattr(mssql_python.retry, "_wait", wait)
+    errors = []
+    done = threading.Event()
+
+    def run():
+        try:
+            cur.execute(sql, *parameters)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        assert waiting.wait(5), "execute never reached the retry delay"
+        cur.cancel()
+        assert done.wait(5), "execute kept waiting after cancel()"
+    finally:
+        worker.join(5)
+    # What a cancelled statement raises, caused by the failure that asked for the retry.
+    assert len(errors) == 1 and type(errors[0]) is OperationalError
+    assert errors[0].driver_error == "Operation canceled" and errors[0].sqlstate == "HY008"
+    assert errors[0].__cause__ is (raised if not parameters else native.raised)[0]
+    assert errors[0].__cause__.sqlstate == "HYT00"
+    # No attempt after the cancel reached the native layer.
+    assert len(native.calls) == 1
+    # The operation recovered as any cancelled one does and released the connection.
+    assert operations[0].requested and operations[0].finished
+    assert cur._query_slot.active is None and not connection._query_state.busy
+    assert cur.description is None and cur.rowcount == -1 and cur.last_executed_stmt == ""
+    assert connection.handles[1].freed and cur.hstmt is connection.handles[2]
+    assert not cur.closed and not connection.closed
+    warnings = retry_lines(driver_log, logging.WARNING)
+    assert len(warnings) == 2 and "cancelled during the delay" in warnings[1]
+    # The same cursor runs the next statement on the same connection.
+    cur.execute("SELECT 2")
+    assert len(native.calls) == 2 and native.calls[1].hstmt is cur.hstmt
+    assert not operations[1].requested
+
+
+def test_cancel_inside_the_failing_call_skips_the_delay(
+    native, operations, sleeps, raised, monkeypatch
+):
+    # A cancel() that lands while the attempt is still in the native call is seen before the
+    # delay starts, so the wait returns at once and the statement does not run again.
+    native.failures = 1
+    native.sqlstate = "HYT00"
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
+    exec_direct = native.exec_direct
+
+    def cancelled_during_the_call(hstmt, operation):
+        cur.cancel()
+        return exec_direct(hstmt, operation)
+
+    monkeypatch.setattr(
+        mssql_python.cursor.ddbc_bindings, "DDBCSQLExecDirect", cancelled_during_the_call
+    )
+    with pytest.raises(OperationalError) as exc_info:
+        cur.execute("SELECT 1")
+    assert exc_info.value.sqlstate == "HY008" and exc_info.value.__cause__ is raised[0]
+    assert len(native.calls) == 1
+    assert sleeps == [1.0]
+    assert operations[0].requested and operations[0].finished
+
+
+def test_each_execute_waits_on_its_own_event(native, operations, sleeps):
+    native.failures = 1
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=2, jitter=False))
+    cur.execute("SELECT 1")
+    first = cur._retry_wake
+    # An event set for an earlier execute cannot end the delay of a later one, and an idle
+    # cancel() sets nothing.
+    first.set()
+    cur.cancel()
+    native.calls.clear()
+    native.failures = 1
+    cur.execute("SELECT 1")
+    assert cur._retry_wake is not first and not cur._retry_wake.is_set()
+    assert sleeps == [1.0, 1.0]
+    assert len(native.calls) == 2
+    assert not any(operation.requested for operation in operations)
+
+
+def test_cancel_that_stalls_before_its_latch_still_ends_the_delay(
+    native, operations, raised, monkeypatch
+):
+    # cancel() finds the operation before execute() publishes its event, then stalls before it
+    # latches the request until the first attempt has failed and the worker waits out a delay
+    # of a whole day. The event cancel() sets must still be the one the worker waits on.
+    native.failures = 1
+    native.sqlstate = "HYT00"
+    connection = FakeConnection()
+    policy = RetryPolicy(max_attempts=3, base_delay=86400, max_delay=86400, jitter=False)
+    cur = make_cursor(connection, policy)
+    admitted = threading.Event()
+    found = threading.Event()
+    waiting = threading.Event()
+    read_encoding_settings = Cursor._get_encoding_settings
+    latch = QueryOperation.cancel
+
+    def encoding_settings(self):
+        # Runs under the operation, before execute() publishes its event.
+        admitted.set()
+        assert found.wait(5), "cancel() never found the operation"
+        return read_encoding_settings(self)
+
+    def stalled_cancel(self):
+        found.set()
+        assert waiting.wait(5), "execute never reached the retry delay"
+        latch(self)
+
+    def wait(wake, delay):
+        waiting.set()
+        return REAL_WAIT(wake, delay)
+
+    monkeypatch.setattr(Cursor, "_get_encoding_settings", encoding_settings)
+    monkeypatch.setattr(QueryOperation, "cancel", stalled_cancel)
+    monkeypatch.setattr(mssql_python.retry, "_wait", wait)
+    errors = []
+    done = threading.Event()
+
+    def run():
+        try:
+            cur.execute("SELECT 1")
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        assert admitted.wait(5), "execute never started"
+        cur.cancel()
+        assert done.wait(5), "execute kept waiting after cancel()"
+    finally:
+        # Never leave the worker waiting out that delay, even when an assertion failed.
+        wake = getattr(cur, "_retry_wake", None)
+        if wake is not None:
+            wake.set()
+        worker.join(5)
+    assert len(errors) == 1 and type(errors[0]) is OperationalError
+    assert errors[0].sqlstate == "HY008" and errors[0].__cause__ is raised[0]
+    assert raised[0].sqlstate == "HYT00"
+    assert len(native.calls) == 1
+    assert operations[0].requested and operations[0].finished
+
+
+class StubOperation:
+    """Stand in for the active operation in the tests that call cancel() with no execute().
+
+    Its cancel() raises ``error`` when one is given, and runs ``during`` first, so a test can
+    change what cancel() reads after it.
+    """
+
+    def __init__(self, error=None, during=None):
+        self.error = error
+        self.during = during
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+        if self.during is not None:
+            self.during()
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.mark.parametrize(
+    "sqlstate, sets",
+    [
+        pytest.param(None, True, id="latched"),
+        pytest.param("HY000", True, id="sqlcancel_failed_after_the_latch"),
+        pytest.param("HYC00", False, id="not_supported"),
+    ],
+)
+def test_cancel_sets_the_event_once_the_request_is_latched(sqlstate, sets):
+    # A failed SQLCancel comes after the request was latched, and the latch keeps the statement
+    # from running again, so the delay still ends. HYC00 means nothing was latched.
+    error = None
+    if sqlstate is not None:
+        try:
+            raise_exception(sqlstate, DRIVER_PREFIX + "Cancel failed")
+        except Exception as e:
+            error = e
+    cur = make_cursor()
+    operation = StubOperation(error)
+    cur._query_slot.active = operation
+    cur._retry_wake = threading.Event()
+    if error is None:
+        cur.cancel()
+    else:
+        expected = NotSupportedError if sqlstate == "HYC00" else OperationalError
+        with pytest.raises(expected) as exc_info:
+            cur.cancel()
+        assert exc_info.value is error
+    assert operation.cancelled
+    assert cur._retry_wake.is_set() is sets
+
+
+def test_cancel_sets_no_event_for_an_operation_that_ended_first():
+    # The operation ends and a later execute starts with its own operation and event before
+    # cancel() reads the event; that event belongs to the later execute and stays clear.
+    cur = make_cursor()
+    later = threading.Event()
+
+    def ended():
+        cur._query_slot.active = StubOperation()
+        cur._retry_wake = later
+
+    cur._query_slot.active = StubOperation(during=ended)
+    cur._retry_wake = threading.Event()
+    cur.cancel()
+    assert not later.is_set()
+
+
+def test_cancelled_statement_is_never_retried_even_when_listed(native, sleeps, driver_log):
+    native.failures = 1
+    native.sqlstate = "HY008"
+    policy = RetryPolicy(max_attempts=3, jitter=False, retriable_sqlstates={"HY008"})
+    cur = make_cursor(retry_policy=policy)
+    with pytest.raises(OperationalError) as exc_info:
+        cur.execute("SELECT 1")
+    assert exc_info.value.sqlstate == "HY008"
+    assert len(native.calls) == 1
+    assert sleeps == []
+    assert cur._connection.autocommit_reads == 0
+    debug = retry_lines(driver_log, logging.DEBUG)
+    assert len(debug) == 1 and "the statement was cancelled" in debug[0]

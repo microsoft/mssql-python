@@ -117,6 +117,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   `HYT00` and `40001` are retried. Autocommit on is still not exactly once: a
   procedure or batch replays the statements it already committed, and a query
   timeout can land after the server committed; see `Cursor.execute`.
+  `cancel()` during a retry delay ends the delay at once: the statement does
+  not run again and `execute()` raises the usual `Operation canceled` error
+  (`HY008`), which is never retried.
   `Connection.execute()` never retries; the row by row fallback of
   `executemany()` and `batch_execute()` with `reuse_cursor` follow the cursor's
   policy. Without a policy every path behaves exactly as before.
