@@ -9,6 +9,7 @@ prepare are all real; only the retry module's sleep is replaced, so no test wait
 delay. test_043_cursor_retry_policy.py covers the same rules with fakes and no server.
 """
 
+import datetime
 import decimal
 import gc
 import logging
@@ -176,3 +177,30 @@ def test_autocommit_off_makes_a_single_attempt(conn_str, sleeps, driver_log):
     debug = retry_lines(driver_log, logging.DEBUG)
     assert len(debug) == 1
     assert "attempt 1 of 3" in debug[0] and "autocommit is off" in debug[0]
+
+
+def test_driver_exception_from_a_conversion_callback_is_not_retried(conn_str, sleeps, driver_log):
+    # The native type detector calls isoformat on a time parameter, and an exception the
+    # callback raises leaves the native execute unchanged. It carries a SQLSTATE the policy
+    # lists, but the driver did not build it from a diagnostic record, so it is not retried.
+    error = OperationalError("Raised by isoformat", "", sqlstate="HYT00")
+    calls = []
+
+    class TimeoutFromIsoformat(datetime.time):
+        def isoformat(self, timespec="auto"):
+            calls.append(timespec)
+            raise error
+
+    conn = connect(conn_str, autocommit=True)
+    try:
+        cursor = conn.cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
+        with pytest.raises(OperationalError) as exc_info:
+            cursor.execute("SELECT ?", TimeoutFromIsoformat(1, 2, 3))
+        assert exc_info.value is error
+        assert calls == ["microseconds"]
+        assert sleeps == []
+        assert retry_lines(driver_log, logging.WARNING) == []
+        # The failed execute released the connection like any other.
+        assert cursor.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        conn.close()

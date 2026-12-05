@@ -13,6 +13,7 @@ runs with DB_CONNECTION_STRING unset. test_043_cursor_retry_live.py covers a rea
 the second prepare on a fresh handle and autocommit off against a server.
 """
 
+import datetime
 import decimal
 import gc
 import logging
@@ -51,6 +52,7 @@ MESSAGES = {
     "and has been chosen as the deadlock victim. Rerun the transaction.",
     "40003": "Statement completion unknown",
     "42000": "Incorrect syntax near 'SELEC'.",
+    "S1T00": "Timeout expired",
     "": "General error",
 }
 NATIVE_ERRORS = {"40001": 1205, "42000": 102}
@@ -119,10 +121,12 @@ class FakeNative:
     the input sizes, the is_stmt_prepared list object and the prepare flag, so a test can
     assert exactly what each attempt was given. Like the native type detector, the fake
     rewrites the Decimal and UUID slots of the list it was handed in place, so a list reused on
-    a later attempt would show up as str values in that attempt's snapshot. Like the native
-    execute, it refuses a statement that is neither prepared nor asked to be, and marks the
-    statement prepared before running it. A parameterless statement goes to the direct entry
-    point, which never prepares. The diagnostic fake records the handle of every read.
+    a later attempt would show up as str values in that attempt's snapshot. It also calls
+    ``isoformat("microseconds")`` on a ``datetime.time`` slot, as the native detector does, so
+    an override on a time subclass runs inside the native call. Like the native execute, it
+    refuses a statement that is neither prepared nor asked to be, and marks the statement
+    prepared before running it. A parameterless statement goes to the direct entry point, which
+    never prepares. The diagnostic fake records the handle of every read.
     """
 
     def __init__(self, failures=0, sqlstate="40001"):
@@ -156,6 +160,8 @@ class FakeNative:
         for i, value in enumerate(params):
             if isinstance(value, (decimal.Decimal, uuid.UUID)):
                 params[i] = str(value)
+            elif isinstance(value, datetime.time):
+                params[i] = value.isoformat("microseconds")
             elif isinstance(value, TableValuedParameter):
                 self.rows_sent.append(list(value.rows))
         if not is_stmt_prepared[0]:
@@ -664,6 +670,10 @@ class RuntimeErrorWithASqlstate(RuntimeError):
         pytest.param(TypeError("a parameter could not be converted"), id="TypeError"),
         pytest.param(KeyboardInterrupt(), id="KeyboardInterrupt"),
         pytest.param(RuntimeErrorWithASqlstate("not a driver error"), id="sqlstate_attribute"),
+        pytest.param(
+            OperationalError("Raised by other code", "", sqlstate="HYT00"),
+            id="driver_class_not_from_diagnostics",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -673,8 +683,9 @@ class RuntimeErrorWithASqlstate(RuntimeError):
 def test_only_errors_the_driver_raised_are_retried(
     native, sleeps, driver_log, error, sql, parameters
 ):
-    # The SQLSTATE that is checked comes only from a driver Error; any other exception, even
-    # one with a sqlstate attribute, is raised at once after the usual reset.
+    # The SQLSTATE that is checked comes only from an error the driver built from a
+    # diagnostic record; any other exception, even a driver exception class that carries
+    # a SQLSTATE the policy lists, is raised at once after the usual reset.
     native.raise_on_call = 1
     native.raise_error = error
     connection = FakeConnection()
@@ -687,6 +698,44 @@ def test_only_errors_the_driver_raised_are_retried(
     assert connection.autocommit_reads == 0
     assert retry_lines(driver_log) == []
     assert connection.handles[0].freed
+
+
+def test_driver_exception_from_a_conversion_callback_is_not_retried(native, sleeps, driver_log):
+    # The native type detector calls isoformat on a time parameter inside the native execute,
+    # and an exception the callback raises leaves that call unchanged. This one carries a
+    # SQLSTATE the policy lists, but the driver did not build it from a diagnostic record.
+    error = OperationalError("Raised by isoformat", "", sqlstate="HYT00")
+    calls = []
+
+    class TimeoutFromIsoformat(datetime.time):
+        def isoformat(self, timespec="auto"):
+            calls.append(timespec)
+            raise error
+
+    connection = FakeConnection()
+    cur = make_cursor(connection, RetryPolicy(max_attempts=3, jitter=False))
+    with pytest.raises(OperationalError) as exc_info:
+        cur.execute("SELECT ?", TimeoutFromIsoformat(1, 2, 3))
+    assert exc_info.value is error and exc_info.value.sqlstate == "HYT00"
+    assert calls == ["microseconds"]
+    assert len(native.calls) == 1
+    assert sleeps == []
+    assert connection.autocommit_reads == 0
+    assert retry_lines(driver_log) == []
+    assert connection.handles[0].freed
+
+
+def test_driver_error_for_an_unmapped_sqlstate_is_retried_when_listed(native, sleeps, raised):
+    # For a code it does not map, the driver raises a DatabaseError built from the same
+    # diagnostic record, so a policy that lists the code still retries it.
+    native.failures = 1
+    native.sqlstate = "S1T00"
+    policy = RetryPolicy(max_attempts=2, jitter=False, retriable_sqlstates={"S1T00"})
+    cur = make_cursor(retry_policy=policy)
+    cur.execute("SELECT 1")
+    assert type(raised[0]) is DatabaseError and raised[0].sqlstate == "S1T00"
+    assert len(native.calls) == 2
+    assert sleeps == [1.0]
 
 
 @pytest.mark.parametrize(

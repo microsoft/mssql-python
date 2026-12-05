@@ -42,6 +42,11 @@ class Exception(builtins.Exception):
     native_error is the native diagnostic number when available, otherwise None.
     """
 
+    # True only on an error that raise_exception built from a diagnostic record. Statement retry
+    # reads it, so a driver exception that other code raised itself is never retried. It is not
+    # pickled, so a copy reads False.
+    _from_diagnostics = False
+
     def __init__(
         self,
         driver_error: str,
@@ -670,6 +675,9 @@ def raise_exception(sqlstate: str, ddbc_error: str, *, native_error: Optional[in
     This function raises a custom exception based on the provided SQLSTATE code.
     If the code is not found in the mapping, a generic DatabaseError is raised.
 
+    The raised error is marked as built from a diagnostic record, which is what statement
+    retry checks before it reads the SQLSTATE.
+
     Args:
         sqlstate (str): The SQLSTATE code to map to a custom exception.
         ddbc_error (str): The DDBC error message.
@@ -681,11 +689,14 @@ def raise_exception(sqlstate: str, ddbc_error: str, *, native_error: Optional[in
     exception_class = sqlstate_to_exception(sqlstate, ddbc_error, native_error=native_error)
     if exception_class:
         logger.error(f"Raising exception: {exception_class}")
+        exception_class._from_diagnostics = True  # pylint: disable=protected-access
         raise exception_class
     logger.error(f"Unknown SQLSTATE {sqlstate}, raising DatabaseError")
-    raise DatabaseError(
+    error = DatabaseError(
         driver_error=f"An error occurred with SQLSTATE code: {sqlstate}",
         ddbc_error=f"{ddbc_error}" if ddbc_error else "Unknown DDBC error",
         sqlstate=sqlstate,
         native_error=native_error,
     )
+    error._from_diagnostics = True  # pylint: disable=protected-access
+    raise error

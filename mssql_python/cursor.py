@@ -2145,10 +2145,14 @@ class Cursor:
     ) -> bool:
         """Wait out the retry delay and return True when the failed statement should run again.
 
-        The SQLSTATE is the ``sqlstate`` attribute of the error the attempt raised, which the
-        driver fills from the statement's diagnostic record on the direct and on the prepared
-        path alike. Any other error, such as a ``RuntimeError`` from the native layer or a
-        ``TypeError`` from parameter conversion, carries none and is never retried.
+        The SQLSTATE is the ``sqlstate`` attribute of the error the attempt raised, and only of
+        an error the driver built from a diagnostic record, as it does for a failed statement
+        on the direct and on the prepared path alike. Any other error is never retried: a
+        ``RuntimeError`` from the native layer, a ``TypeError`` from parameter conversion, or a
+        driver exception that a conversion callback, such as a ``time.isoformat`` override,
+        raised itself, even with a SQLSTATE the policy lists. The mark does not say which
+        handle the record came from, so a driver error from another statement that a callback
+        lets escape is read the same way.
         ``refusal`` is a reason the caller already has for not running the statement again; it
         is logged like any other refusal, with no delay and no autocommit read.
 
@@ -2160,9 +2164,14 @@ class Cursor:
         """
         if policy is None or max_attempts == 1:
             return False
-        sqlstate = error.sqlstate if isinstance(error, Error) else None
-        if refusal is None and sqlstate is None:
-            refusal = f"{type(error).__name__} carries no SQLSTATE"
+        if isinstance(error, Error) and getattr(error, "_from_diagnostics", False):
+            sqlstate = error.sqlstate
+            if refusal is None and sqlstate is None:
+                refusal = f"{type(error).__name__} carries no SQLSTATE"
+        else:
+            sqlstate = None
+            if refusal is None:
+                refusal = f"{type(error).__name__} did not come from a diagnostic record"
         reason = (
             refusal
             if refusal is not None
@@ -2230,9 +2239,11 @@ class Cursor:
 
             Only codes accepted by ``RetryPolicy.is_retriable_on_same_connection()`` are
             retried: class 08, HYT01 and 40003 never are, even if the policy lists them. The
-            code is the ``sqlstate`` of the raised error, so an error that carries none, such
-            as a parameter conversion error raised before the statement was sent, is never
-            retried.
+            code is the ``sqlstate`` of an error the driver raised from a diagnostic record.
+            Any other exception is never retried, such as a parameter conversion error raised
+            before the statement was sent, or a driver exception that a conversion callback (a
+            ``time.isoformat`` override, for example) raised itself, even with a SQLSTATE the
+            policy lists.
 
             Attempts after the first run on a fresh statement handle, since the failed
             attempt's handle is released; a parameterized statement is prepared again on it,
@@ -2510,8 +2521,9 @@ class Cursor:
                     # With no statement handle there is nothing to run again; after a retry
                     # the attempt that gives up is still logged with this reason.
                     refusal = f"the cursor could not be reset ({type(cleanup_error).__name__})"
-                # The SQLSTATE is read from the raised error, whether the native execute raised
-                # it, as it does for most parameterized failures, or check_error did.
+                # The SQLSTATE is read from the raised error only when the driver built it from
+                # a diagnostic record, as the native execute does for most parameterized
+                # failures and check_error does for the rest.
                 if not self._wait_to_retry_statement(policy, attempt, max_attempts, e, refusal):
                     raise
                 continue
