@@ -107,7 +107,7 @@ def apply(provider):
         for relative, expected_hash in json.loads(receipt.read_text(encoding="utf-8"))[
             "files"
         ].items():
-            path = provider / relative
+            path = provider / relative.replace("\\", "/")
             if not path.resolve().is_relative_to(provider.resolve()):
                 raise ValueError(f"Invalid receipt path: {relative}")
             if hashlib.sha256(path.read_bytes()).hexdigest() != expected_hash:
@@ -135,6 +135,14 @@ def apply(provider):
     if count != 1:
         raise ValueError("Expected one ODBC package version declaration")
     version_file.write_text(content, encoding="utf-8")
+
+
+def receipt_files(provider):
+    return {
+        path.relative_to(provider).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted((provider / "libs").rglob("*"))
+        if path.is_file()
+    }
 
 
 def prepare(platform, output):
@@ -249,13 +257,11 @@ def prepare(platform, output):
                 provider / "libs" / "macos",
                 dirs_exist_ok=True,
             )
-    hashes = {
-        str(path.relative_to(provider)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted((provider / "libs").rglob("*"))
-        if path.is_file()
-    }
     (output / "receipt.json").write_text(
-        json.dumps({"platform": platform, "packages": receipts, "files": hashes}, indent=2),
+        json.dumps(
+            {"platform": platform, "packages": receipts, "files": receipt_files(provider)},
+            indent=2,
+        ),
         encoding="utf-8",
     )
 

@@ -46,7 +46,20 @@ def test_apply_checks_receipt_before_touching_checkout(staging, monkeypatch, tmp
     assert not (tmp_path / "checkout").exists()
 
 
-def test_apply_preserves_other_platforms_and_support_libraries(staging, monkeypatch, tmp_path):
+def test_receipt_file_names_are_portable_between_windows_and_unix(staging, tmp_path):
+    provider = tmp_path / "mssql_python_odbc"
+    target = provider / "libs" / "windows" / "x64"
+    target.mkdir(parents=True)
+    (target / "payload").write_bytes(b"driver bytes")
+    assert staging.receipt_files(provider) == {
+        "libs/windows/x64/payload": hashlib.sha256(b"driver bytes").hexdigest()
+    }
+
+
+@pytest.mark.parametrize("receipt_separator", ["/", "\\"])
+def test_apply_preserves_other_platforms_and_support_libraries(
+    staging, monkeypatch, tmp_path, receipt_separator
+):
     checkout = tmp_path / "checkout"
     monkeypatch.setattr(staging, "ROOT", checkout)
     package = checkout / "mssql_python_odbc"
@@ -62,6 +75,16 @@ def test_apply_preserves_other_platforms_and_support_libraries(staging, monkeypa
     incoming = provider / "libs" / "linux" / "debian_ubuntu" / "x86_64" / "lib"
     incoming.mkdir(parents=True)
     (incoming / "libmsodbcsql-18.7.so.2.1").write_bytes(b"new synthetic driver")
+    (provider.parent / "receipt.json").write_text(
+        json.dumps(
+            {
+                "files": {
+                    relative.replace("/", receipt_separator): digest
+                    for relative, digest in staging.receipt_files(provider).items()
+                }
+            }
+        )
+    )
     staging.apply(provider)
     assert not (target / "libmsodbcsql-18.6.so.2.1").exists()
     assert (target / "libmsodbcsql-18.7.so.2.1").read_bytes() == b"new synthetic driver"
