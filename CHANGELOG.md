@@ -33,8 +33,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   Text results remain the default; execution-scoped `cursor.json_output="objects"`
   decodes native JSON result metadata, including buffered procedure results.
   Custom converters retain precedence. Requires a qualified JSON-capable classic
-  ODBC provider; shipped binaries are unchanged. Async, bulk, TVP and Arrow JSON
-  support remains deferred.
+  ODBC provider; shipped binaries are unchanged. Synchronous table-valued parameters
+  now accept `Json` or `None` in `SQL_JSON` columns. This preview requires a
+  JSON-TVP-capable `msodbcsql18` provider and a server with native JSON support;
+  the bundled provider does not support this binding. Async execution does not accept `Json`.
 - **AB#50711:** DB-API exceptions now expose optional `native_error` metadata
   alongside `sqlstate` for synchronous ODBC errors. Native numbers come from the
   same diagnostic record as SQLSTATE; zero is retained and unavailable metadata
