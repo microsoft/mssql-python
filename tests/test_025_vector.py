@@ -11,7 +11,9 @@ import decimal
 import json
 import math
 import os
+from pathlib import Path
 import struct
+import subprocess
 import sys
 import uuid
 from abc import ABCMeta
@@ -144,6 +146,39 @@ def test_trusted_vector_construction_skips_public_validation(monkeypatch):
     assert vector.dimensions == 2
     with pytest.raises(AttributeError):
         vector.values = ()
+
+
+def test_native_vector_result_factory_first_use_and_registration_failure():
+    program = """
+import sys
+from types import ModuleType
+import pytest
+sys.path.insert(0, sys.argv[1])
+from mssql_python import ddbc_bindings as bindings
+
+name = "mssql_python.vector"
+assert name not in sys.modules
+sys.modules[name] = ModuleType(name)
+with pytest.raises(RuntimeError, match="Vector result factory was not initialized"):
+    bindings._test_fetch_validation("vector_result")
+del sys.modules[name]
+
+value = bindings._test_fetch_validation("vector_result")
+from mssql_python import Vector
+assert type(value) is Vector and value.values == (1.25, -2.5) and value.base_type == "float32"
+
+class InvalidVector:
+    _from_trusted = None
+
+with pytest.raises(TypeError, match="must be callable"):
+    bindings._register_vector_type(InvalidVector)
+assert bindings._test_fetch_validation("vector_result") == value
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", program, str(Path(__file__).resolve().parents[1])],
+        check=True,
+        timeout=30,
+    )
 
 
 @pytest.mark.parametrize("mode", ["off", "v1", "v2"])
@@ -544,7 +579,7 @@ def test_callproc_rejects_malformed_bracketed_names(unit_cursor, monkeypatch, na
 def test_executemany_non_vector_columns_skip_vector_instance_checks(unit_cursor, monkeypatch):
     from abc import ABCMeta
 
-    import mssql_python.cursor as cursor_module
+    from mssql_python import _optional_types
 
     checks = []
 
@@ -556,7 +591,7 @@ def test_executemany_non_vector_columns_skip_vector_instance_checks(unit_cursor,
     class Probe(metaclass=CountingMeta):
         pass
 
-    monkeypatch.setattr(cursor_module, "Vector", Probe)
+    monkeypatch.setattr(_optional_types, "vector_type", Probe)
     unit_cursor._compute_column_type([None, 1, 2, 3])
     unit_cursor._compute_column_type(["a", None, "b"])
     assert checks == []
