@@ -69,6 +69,16 @@ from mssql_python.pooling import PoolingManager
 import mssql_python
 
 
+@pytest.fixture(scope="module")
+def require_pool_test_hooks():
+    from mssql_python import ddbc_bindings
+
+    if not hasattr(ddbc_bindings, "_TestConnectionPool"):
+        if os.environ.get("MSSQL_POOL_TEST_HOOKS", "").upper() in {"1", "ON"}:
+            pytest.fail("The opt-in build is missing its pool test bindings")
+        pytest.skip("Requires a native build with MSSQL_POOL_TEST_HOOKS=ON")
+
+
 @pytest.fixture(autouse=True)
 def reset_pooling_state():
     """Reset pooling state before each test to ensure clean test isolation."""
@@ -2614,6 +2624,7 @@ def test_pooling_state_consistency(conn_str):
     print("Pooling state consistency verified")
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_size_accounting_race_on_close_interleave(conn_str):
     """Regression test for GH-746: connection pool size accounting drift on close race.
 
@@ -2711,6 +2722,7 @@ def test_pool_size_accounting_race_on_close_interleave(conn_str):
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_size_accounting_race_on_candidate_validation_close_interleave(conn_str):
     """Regression test for GH-746: candidate validation failure racing pool close().
 
@@ -2804,6 +2816,7 @@ def test_pool_size_accounting_race_on_candidate_validation_close_interleave(conn
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_size_accounting_race_on_successful_candidate_reuse_close_interleave(conn_str):
     """Regression test for GH-746: candidate reuse success racing pool close().
 
@@ -2917,6 +2930,7 @@ def test_pool_size_accounting_race_on_successful_candidate_reuse_close_interleav
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_size_accounting_race_on_successful_open_close_interleave(conn_str):
     """Regression test for GH-746: connection open success racing pool close().
 
@@ -3036,6 +3050,7 @@ def test_pool_size_accounting_race_on_successful_open_close_interleave(conn_str)
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_in_flight_open_blocks_acquire_exceeding_max_size_1(conn_str):
     """When max_size=1 and an open is in flight across close(), new acquire is blocked.
 
@@ -3105,6 +3120,7 @@ def test_pool_in_flight_open_blocks_acquire_exceeding_max_size_1(conn_str):
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_release_from_stale_generation_does_not_pollute_pool(conn_str):
     """Regression test for GH-746: releasing a connection from an invalidated pool/generation.
 
@@ -3180,6 +3196,7 @@ def test_pool_release_from_stale_generation_does_not_pollute_pool(conn_str):
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_release_after_pool_recreation(conn_str):
     """Releasing a connection to a newly recreated pool must not corrupt the new pool's size.
 
@@ -3236,6 +3253,7 @@ def test_pool_release_after_pool_recreation(conn_str):
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_manager_defers_replacement_while_connection_checked_out(conn_str):
     """Across a disable/enable cycle, acquires respect capacity of checked-out connections.
 
@@ -3299,6 +3317,7 @@ def test_pool_manager_defers_replacement_while_connection_checked_out(conn_str):
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_release_disconnect_keeps_in_flight_until_disconnected(conn_str):
     """Regression test for GH-746: stale/overflow release disconnect retains in-flight accounting.
 
@@ -3395,6 +3414,7 @@ def test_pool_release_disconnect_keeps_in_flight_until_disconnected(conn_str):
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_close_disconnect_keeps_in_flight_until_disconnected(conn_str):
     """Regression test for GH-746: idle connection disconnect in close() retains in-flight accounting.
 
@@ -3469,6 +3489,7 @@ def test_pool_close_disconnect_keeps_in_flight_until_disconnected(conn_str):
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_prune_stale_disconnect_keeps_in_flight_until_disconnected(conn_str):
     """Regression test for GH-746: Phase 1 stale idle pruning retains in-flight capacity.
 
@@ -3554,6 +3575,7 @@ def test_pool_prune_stale_disconnect_keeps_in_flight_until_disconnected(conn_str
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_manager_discard_keeps_capacity_until_disconnected(conn_str):
     """Dropping a manager connection retains its slot until native teardown ends."""
     _run_in_subprocess(
@@ -3600,6 +3622,7 @@ def test_pool_manager_discard_keeps_capacity_until_disconnected(conn_str):
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 def test_pool_manager_retained_disconnect_hook_survives_python_shutdown(conn_str):
     """Manager-owned callbacks may outlive the Python interpreter."""
     _run_in_subprocess(
@@ -3619,6 +3642,7 @@ def test_pool_manager_retained_disconnect_hook_survives_python_shutdown(conn_str
     )
 
 
+@pytest.mark.usefixtures("require_pool_test_hooks")
 @pytest.mark.parametrize("force_b_win", [False, True])
 def test_pool_manager_serializes_same_key_replacement_while_old_pool_closing(conn_str, force_b_win):
     """Regression test for GH-746: serialize replacement-pool creation while old pool is closing.

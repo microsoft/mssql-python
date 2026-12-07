@@ -9198,16 +9198,21 @@ PYBIND11_MODULE(ddbc_bindings, m) {
              "Set connection attribute")
         .def("alloc_statement_handle", &ConnectionHandle::allocStatementHandle)
         .def("get_info", &ConnectionHandle::getInfo, py::arg("info_type"))
+#ifdef MSSQL_POOL_TEST_HOOKS
         .def_property_readonly("origin_generation", &ConnectionHandle::originGeneration)
-        .def_property_readonly("origin_pool_id", &ConnectionHandle::originPoolId);
+        .def_property_readonly("origin_pool_id", &ConnectionHandle::originPoolId)
+#endif
+        ;
     m.def("enable_pooling", &enable_pooling, "Enable global connection pooling");
     m.def("close_pooling", []() { ConnectionPoolManager::getInstance().closePools(); });
+#ifdef MSSQL_POOL_TEST_HOOKS
     m.def("_set_pool_manager_mock_mode", [](bool enable) {
         ConnectionPoolManager::getInstance().set_mock_mode(enable);
     }, py::arg("enable") = true);
     m.def("_get_pool_for_key", [](const std::u16string& key) {
         return ConnectionPoolManager::getInstance().getPool(key);
     }, py::arg("key"), "Get internal pool instance for testing (#746)");
+#endif
     m.def("disable_pooling", []() {
         // Disarm new-pool creation *before* closing so a connect racing this
         // disable cannot resurrect a pool after the map is cleared: any
@@ -9218,6 +9223,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         manager.setAccepting(false);
         manager.closePools();
     }, "Disable global connection pooling and close all pools");
+#ifdef MSSQL_POOL_TEST_HOOKS
     // Internal test seam: allows deterministic unit testing of ConnectionPool
     // concurrency and generation tracking (#746).
     py::class_<Connection, std::shared_ptr<Connection>>(m, "_TestPooledConnection")
@@ -9303,6 +9309,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
                 pool.inject_candidate(conn);
             },
             py::arg("conn_str"), py::arg("expiry") = 0, py::arg("mock") = false);
+#endif
     m.def("DDBCSQLExecDirect", &SQLExecDirect_wrap, "Execute a SQL query directly");
     m.def("DDBCSQLExecute", &SQLExecute_wrap,
           "DetectParamTypes + BindParameters + SQLExecute all in C++", py::arg("statementHandle"),

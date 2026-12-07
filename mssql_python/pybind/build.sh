@@ -116,6 +116,7 @@ if [[ "$COVERAGE_MODE" == "true" && "$OS" == "Linux" ]]; then
           -DCMAKE_CXX_COMPILER=clang++ \
           -DCMAKE_CXX_FLAGS="-fprofile-instr-generate -fcoverage-mapping" \
           -DCMAKE_C_FLAGS="-fprofile-instr-generate -fcoverage-mapping" \
+          -DMSSQL_POOL_TEST_HOOKS="${MSSQL_POOL_TEST_HOOKS:-OFF}" \
           -DMSSQL_ARROW_TEST_INTERPOSITION="${MSSQL_ARROW_TEST_INTERPOSITION:-OFF}" \
           $PROFILING_FLAG \
           "${SOURCE_DIR}"

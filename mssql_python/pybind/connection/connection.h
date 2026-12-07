@@ -63,8 +63,10 @@ class Connection {
     void prepareForPool();
     void updateLastUsed();
     std::chrono::steady_clock::time_point lastUsed() const;
+#ifdef MSSQL_POOL_TEST_HOOKS
     void setMock(bool mock) { _isMock = mock; }
     bool isMock() const { return _isMock; }
+#endif
     void setPoolOrigin(uint64_t pool_id, uint64_t generation) {
         _originPoolId = pool_id;
         _originGeneration = generation;
@@ -121,7 +123,9 @@ class Connection {
     std::u16string _connStr;
     bool _fromPool = false;
     bool _autocommit = true;
+#ifdef MSSQL_POOL_TEST_HOOKS
     bool _isMock = false;
+#endif
     uint64_t _originPoolId = 0;
     uint64_t _originGeneration = 0;
     // Only successful rollback + AUTOCOMMIT_ON establishes this proof. A new
@@ -189,8 +193,10 @@ class ConnectionHandle {
     // Get information about the driver and data source
     py::object getInfo(SQLUSMALLINT infoType) const;
 
+#ifdef MSSQL_POOL_TEST_HOOKS
     uint64_t originGeneration() const { return _conn ? _conn->originGeneration() : 0; }
     uint64_t originPoolId() const { return _conn ? _conn->originPoolId() : 0; }
+#endif
 
   private:
     std::shared_ptr<Connection> _conn;

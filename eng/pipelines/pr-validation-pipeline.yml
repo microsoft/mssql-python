@@ -238,6 +238,7 @@ jobs:
   variables:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
     MSSQL_ARROW_TEST_INTERPOSITION: '1'
+    MSSQL_POOL_TEST_HOOKS: '1'
   displayName: 'Windows x64'
   timeoutInMinutes: 160
   pool:

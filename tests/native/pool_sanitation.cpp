@@ -1428,6 +1428,33 @@ int main() {
                         "Final cleanup did not restore empty-pool accounting");
             });
         }
+        run("failed DBC release retains capacity and retries only the free", [] {
+            ConnectionPool pool(1, 30);
+            auto connection = pool.acquire(u"native pool test");
+            const auto dbc = connection->getDbcHandle()->get();
+            calls.clear();
+            failNext = "free";
+            pool.discard(connection);
+            require(failNext.empty() && handles.count(dbc) == 1,
+                    "Did not exercise the failed DBC free");
+            require(pool.current_size() == 1 && pool.in_flight() == 1 &&
+                        pool.checked_out() == 0 && !pool.canEvict(),
+                    "Failed DBC free released the reservation");
+            require(std::count(calls.begin(), calls.end(), "disconnect") == 1,
+                    "Initial teardown did not disconnect once");
+
+            failNext = "free";
+            expectFailure([&] { pool.acquire(u"native pool test"); });
+            require(failNext.empty() && logins == 1 && handles.count(dbc) == 1,
+                    "Repeated free failure released the original handle or opened another");
+            auto replacement = pool.acquire(u"native pool test");
+            require(handles.count(dbc) == 0 && logins == 2,
+                    "Successful retry did not free the old DBC and open one replacement");
+            require(std::count(calls.begin(), calls.end(), "disconnect") == 1,
+                    "Free retry tried to disconnect a disconnected connection");
+            pool.discard(replacement);
+            require(pool.canEvict(), "Final teardown retained an unnecessary reservation");
+        });
         for (bool retryViaClose : {false, true}) {
             run("retired connection retries a failed rollback before disconnect", [retryViaClose] {
                 ConnectionPool pool(1, 30);
