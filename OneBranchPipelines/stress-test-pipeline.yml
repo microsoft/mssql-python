@@ -36,6 +36,10 @@ parameters:
 variables:
   - name: MSSQL_PYTHON_RS_VERSION
     value: ${{ parameters.rsVersionOverride }}
+  - name: MSSQL_ODBC_TEST_LATEST
+    value: '1'
+  - name: MSSQL_PYTHON_NATIVE_PROVIDER
+    value: 'msodbcsql18'
   # Common variables
   - template: /OneBranchPipelines/variables/common-variables.yml@self
   - name: pythonVersion
@@ -48,6 +52,14 @@ jobs:
 # Windows Stress Tests with SQL Server 2022 (pre-installed on 1ES pool)
 # ============================================================================
 - job: StressTestWindows
+  strategy:
+    matrix:
+      Python310: {pythonVersion: '3.10', shortPyVer: '310'}
+      Python311: {pythonVersion: '3.11', shortPyVer: '311'}
+      Python312: {pythonVersion: '3.12', shortPyVer: '312'}
+      Python313: {pythonVersion: '3.13', shortPyVer: '313'}
+      Python314: {pythonVersion: '3.14', shortPyVer: '314'}
+      Python315: {pythonVersion: '3.15', shortPyVer: '315'}
   displayName: 'Windows Stress Tests - SQL Server 2022'
   # Use custom 1ES pool with Windows Server 2022 + SQL Server 2022 pre-installed
   pool:
@@ -62,6 +74,7 @@ jobs:
       versionSpec: '$(pythonVersion)'
       architecture: 'x64'
       addToPath: true
+      allowUnstable: true
     displayName: 'Use Python $(pythonVersion)'
 
   - script: |
@@ -265,6 +278,14 @@ jobs:
 # Linux Stress Tests with SQL Server 2022 (pre-installed on 1ES pool)
 # ============================================================================
 - job: StressTestLinux
+  strategy:
+    matrix:
+      Python310: {pythonVersion: '3.10', shortPyVer: '310'}
+      Python311: {pythonVersion: '3.11', shortPyVer: '311'}
+      Python312: {pythonVersion: '3.12', shortPyVer: '312'}
+      Python313: {pythonVersion: '3.13', shortPyVer: '313'}
+      Python314: {pythonVersion: '3.14', shortPyVer: '314'}
+      Python315: {pythonVersion: '3.15', shortPyVer: '315'}
   displayName: 'Linux Stress Tests - SQL Server 2022'
   # Use custom 1ES pool with Ubuntu 24.04 + Docker pre-installed
   pool:
@@ -278,6 +299,7 @@ jobs:
     inputs:
       versionSpec: '$(pythonVersion)'
       addToPath: true
+      allowUnstable: true
     displayName: 'Use Python $(pythonVersion)'
 
   - script: |

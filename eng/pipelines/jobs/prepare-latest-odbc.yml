@@ -1,0 +1,37 @@
+parameters:
+  - name: platform
+    type: string
+  - name: pool
+    type: object
+
+jobs:
+  - job: LatestODBC_${{ parameters.platform }}
+    displayName: 'Stage latest official ODBC: ${{ parameters.platform }}'
+    pool: ${{ parameters.pool }}
+    timeoutInMinutes: 30
+    variables:
+      ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
+      ob_sdl_binskim_enabled: false
+    steps:
+      - checkout: self
+      - script: |
+          python -c "import os; assert os.environ['BUILD_SOURCEBRANCH'] == 'refs/heads/jahnvi/latest-odbc-testing', 'Latest ODBC staging is restricted to the temporary qualification branch'"
+        displayName: 'Reject candidate driver staging on any production branch'
+      - task: UsePythonVersion@0
+        inputs:
+          versionSpec: '3.12'
+          addToPath: true
+      - ${{ if eq(parameters.platform, 'linux') }}:
+          - bash: |
+              set -euo pipefail
+              sudo apt-get update
+              sudo apt-get install -y libarchive-tools patchelf
+            displayName: 'Install native package extraction and rpath tooling'
+      - script: |
+          python eng/scripts/prepare_latest_odbc.py --platform ${{ parameters.platform }} --output "$(Build.ArtifactStagingDirectory)/latest-odbc"
+        displayName: 'Verify downloads and stage driver, resources, and dependency layout'
+      - task: PublishPipelineArtifact@1
+        inputs:
+          targetPath: '$(Build.ArtifactStagingDirectory)/latest-odbc'
+          artifact: 'latest-odbc-${{ parameters.platform }}'
+        displayName: 'Publish latest ODBC data and hash receipt'

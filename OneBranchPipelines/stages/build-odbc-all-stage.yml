@@ -67,7 +67,33 @@ stages:
     # link so ODBC_BuildAll has no dependencies and runs first.
     dependsOn: []
     jobs:
+      - template: /eng/pipelines/jobs/prepare-latest-odbc.yml@self
+        parameters:
+          platform: windows
+          pool:
+            type: windows
+            isCustom: true
+            name: Python-1ES-pool
+            demands:
+              - imageOverride -equals PYTHON-1ES-MMS2022
+      - template: /eng/pipelines/jobs/prepare-latest-odbc.yml@self
+        parameters:
+          platform: linux
+          pool:
+            type: linux
+            isCustom: true
+            name: Azure Pipelines
+            vmImage: ubuntu-latest
+      - template: /eng/pipelines/jobs/prepare-latest-odbc.yml@self
+        parameters:
+          platform: macos
+          pool:
+            type: linux
+            isCustom: true
+            name: Azure Pipelines
+            vmImage: macos-latest
       - job: ${{ parameters.jobName }}
+        dependsOn: [LatestODBC_windows, LatestODBC_linux, LatestODBC_macos]
         displayName: 'Build all 7 ODBC wheels on one Windows host'
         # Reuse the same custom 1ES Windows pool as the mssql-python build.
         pool:
@@ -95,6 +121,15 @@ stages:
               architecture: 'x64'
               addToPath: true
             displayName: 'Use Python ${{ parameters.pythonVersion }}'
+
+          - template: /eng/pipelines/steps/apply-latest-odbc.yml@self
+          - powershell: |
+              $ErrorActionPreference = 'Stop'
+              $target = "$(ob_outputDirectory)\provider\mssql_python_odbc"
+              New-Item -ItemType Directory -Force -Path $target | Out-Null
+              Copy-Item "$(Build.SourcesDirectory)\mssql_python_odbc\__init__.py" -Destination $target
+              Copy-Item "$(Build.SourcesDirectory)\mssql_python_odbc\libs" -Destination $target -Recurse
+            displayName: 'Retain exact prepared driver inputs for native wheel compilation'
 
           - powershell: |
               $ErrorActionPreference = "Stop"

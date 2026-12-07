@@ -13,18 +13,37 @@ parameters:
     default: ''
 
 variables:
+  MSSQL_ODBC_TEST_LATEST: '1'
+  MSSQL_PYTHON_NATIVE_PROVIDER: 'msodbcsql18'
   pytestRetryArgs: '--reruns 3 -rfER'
   # QEMU 10.2.3, qualified against the ARM64 GCC startup crash and shutdown tests.
   arm64QemuImage: 'tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0'
 
 jobs:
+- template: jobs/prepare-latest-odbc.yml
+  parameters:
+    platform: windows
+    pool:
+      vmImage: windows-latest
+- template: jobs/prepare-latest-odbc.yml
+  parameters:
+    platform: linux
+    pool:
+      vmImage: ubuntu-latest
+- template: jobs/prepare-latest-odbc.yml
+  parameters:
+    platform: macos
+    pool:
+      vmImage: macos-latest
 - job: SelectRsRuntime
+  dependsOn: [LatestODBC_windows, LatestODBC_linux, LatestODBC_macos]
   displayName: 'Select one published Rust nightly for the validation run'
   timeoutInMinutes: 90
   pool:
     vmImage: 'ubuntu-latest'
   steps:
   - checkout: self
+  - template: steps/apply-latest-odbc.yml
   - task: UsePythonVersion@0
     inputs:
       versionSpec: '3.12'
@@ -53,6 +72,7 @@ jobs:
   steps:
   - checkout: self
     persistCredentials: false
+  - template: steps/apply-latest-odbc.yml
 
   - task: UsePythonVersion@0
     inputs:
@@ -105,6 +125,7 @@ jobs:
   steps:
   - checkout: self
     persistCredentials: false
+  - template: steps/apply-latest-odbc.yml
 
   - task: UsePythonVersion@0
     inputs:
@@ -189,6 +210,7 @@ jobs:
     vmImage: 'ubuntu-latest'
 
   steps:
+  - template: steps/apply-latest-odbc.yml
   - script: |
       sudo apt-get update
       sudo apt-get install -y build-essential cmake curl git python3 python3-pip python3-dev python3-venv unixodbc-dev
@@ -261,6 +283,7 @@ jobs:
   steps:
   - checkout: self
     fetchDepth: 0
+  - template: steps/apply-latest-odbc.yml
   - task: UsePythonVersion@0
     inputs:
       versionSpec: '$(pythonVersion)'
@@ -788,6 +811,7 @@ jobs:
   steps:
   - checkout: self
     fetchDepth: 0
+  - template: steps/apply-latest-odbc.yml
 
   - task: UsePythonVersion@0
     inputs:
@@ -983,10 +1007,11 @@ jobs:
   steps:
   - checkout: self
     fetchDepth: 0
+  - template: steps/apply-latest-odbc.yml
 
   - script: |
       # Create a Docker container for testing
-      docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-$(distroName) \
+      docker run -e MSSQL_ODBC_TEST_LATEST -e MSSQL_PYTHON_NATIVE_PROVIDER -e MSSQL_PYTHON_RS_VERSION -d --name test-container-$(distroName) \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
         --network bridge \
@@ -1310,6 +1335,7 @@ jobs:
         archName: 'arm64'
 
   steps:
+  - template: steps/apply-latest-odbc.yml
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -1323,7 +1349,7 @@ jobs:
 
   - script: |
       # Create a Docker container for testing on ARM64
-      docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-$(distroName)-$(archName) \
+      docker run -e MSSQL_ODBC_TEST_LATEST -e MSSQL_PYTHON_NATIVE_PROVIDER -e MSSQL_PYTHON_RS_VERSION -d --name test-container-$(distroName)-$(archName) \
         --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
@@ -1538,9 +1564,10 @@ jobs:
     vmImage: 'ubuntu-latest'
 
   steps:
+  - template: steps/apply-latest-odbc.yml
   - script: |
       # Create a Docker container for testing
-      docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9 \
+      docker run -e MSSQL_ODBC_TEST_LATEST -e MSSQL_PYTHON_NATIVE_PROVIDER -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9 \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
         --network bridge \
@@ -1744,6 +1771,7 @@ jobs:
     vmImage: 'ubuntu-latest'
 
   steps:
+  - template: steps/apply-latest-odbc.yml
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -1757,7 +1785,7 @@ jobs:
 
   - script: |
       # Create a Docker container for testing on ARM64
-      docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9-arm64 \
+      docker run -e MSSQL_ODBC_TEST_LATEST -e MSSQL_PYTHON_NATIVE_PROVIDER -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9-arm64 \
         --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
@@ -1965,6 +1993,7 @@ jobs:
     vmImage: 'ubuntu-latest'
 
   steps:
+  - template: steps/apply-latest-odbc.yml
   - script: |
       # Set up Docker buildx for multi-architecture support
       docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
@@ -1974,7 +2003,7 @@ jobs:
 
   - script: |
       # Create a Docker container for testing on x86_64
-      docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-alpine \
+      docker run -e MSSQL_ODBC_TEST_LATEST -e MSSQL_PYTHON_NATIVE_PROVIDER -e MSSQL_PYTHON_RS_VERSION -d --name test-container-alpine \
         --platform linux/amd64 \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
@@ -2205,6 +2234,7 @@ jobs:
     vmImage: 'ubuntu-latest'
 
   steps:
+  - template: steps/apply-latest-odbc.yml
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -2220,7 +2250,7 @@ jobs:
       # Create a Docker container for testing on ARM64
       # TODO(AB#40901): Temporary pin to 3.22 due to msodbcsql ARM64 package arch mismatch
       # Revert to alpine:latest once ODBC team releases fixed ARM64 package
-      docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-alpine-arm64 \
+      docker run -e MSSQL_ODBC_TEST_LATEST -e MSSQL_PYTHON_NATIVE_PROVIDER -e MSSQL_PYTHON_RS_VERSION -d --name test-container-alpine-arm64 \
         --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
@@ -2677,6 +2707,7 @@ jobs:
     vmImage: 'ubuntu-latest'
 
   steps:
+  - template: steps/apply-latest-odbc.yml
   - task: UsePythonVersion@0
     inputs:
       versionSpec: '3.12'

@@ -1,0 +1,25 @@
+parameters:
+  - name: fromBuildWheel
+    type: boolean
+    default: false
+
+steps:
+  - ${{ if parameters.fromBuildWheel }}:
+      - task: DownloadPipelineArtifact@2
+        inputs:
+          buildType: current
+          artifactName: 'drop_ODBC_BuildAll_BuildWheel'
+          targetPath: '$(Pipeline.Workspace)/latest-odbc-bundle'
+      - script: |
+          python eng/scripts/prepare_latest_odbc.py --apply "$(Pipeline.Workspace)/latest-odbc-bundle/provider"
+        displayName: 'Use the same latest-driver inputs as the ODBC wheel producer'
+  - ${{ else }}:
+      - ${{ each platform in split('windows,linux,macos', ',') }}:
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              buildType: current
+              artifactName: 'latest-odbc-${{ platform }}'
+              targetPath: '$(Pipeline.Workspace)/latest-odbc/${{ platform }}'
+          - script: |
+              python eng/scripts/prepare_latest_odbc.py --apply "$(Pipeline.Workspace)/latest-odbc/${{ platform }}"
+            displayName: 'Apply verified latest ODBC ${{ platform }} inputs before native compilation'

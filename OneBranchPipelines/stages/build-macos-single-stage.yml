@@ -85,6 +85,10 @@ stages:
           - checkout: self
             fetchDepth: 0
 
+          - template: /eng/pipelines/steps/apply-latest-odbc.yml@self
+            parameters:
+              fromBuildWheel: true
+
           - ${{ if eq(parameters.oneBranchType, 'Official') }}:
               - task: PowerShell@2
                 displayName: 'Reject test overrides and prereleases before Official build'

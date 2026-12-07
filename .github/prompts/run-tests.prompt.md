@@ -387,6 +387,16 @@ python -m pytest tests/ -v
 
 ## Quick Reference
 
+### Temporary latest-ODBC qualification branch
+
+`jahnvi/latest-odbc-testing` stages signed Windows ODBC 18.7.1.1 and hash-verified
+Unix ODBC 18.7.2.1 before compilation. Candidate package metadata is changed only
+in CI checkouts; no driver binaries are committed. Staging fails on other branches.
+Run PR validation and the build-package pipeline as NonOfficial builds, never the
+release/publish pipelines. Select that exact build's artifacts for the stress run.
+JUnit properties record the live driver version when a test database is configured.
+Build-only Windows ARM64 and unexecuted macOS ARM64 slices are not runtime coverage.
+
 ### Common Commands
 
 ```bash

@@ -21,6 +21,8 @@
 # Example: 24365.1 = 2024, day 365, revision 1
 name: $(Year:YY)$(DayOfYear)$(Rev:.r)
 
+# Temporary qualification branch: never publish these candidate artifacts.
+
 # =========================
 # PIPELINE TRIGGERS
 # =========================
@@ -196,6 +198,10 @@ parameters:
 # PIPELINE VARIABLES
 # =========================
 variables:
+  - name: MSSQL_ODBC_TEST_LATEST
+    value: '1'
+  - name: MSSQL_PYTHON_NATIVE_PROVIDER
+    value: 'msodbcsql18'
   - name: MSSQL_PYTHON_RS_VERSION
     ${{ if eq(parameters.rsVersionOverride, 'committed') }}:
       value: ''

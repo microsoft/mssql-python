@@ -58,7 +58,7 @@ def test_nonofficial_pipeline_override_is_explicit_and_defaults_to_empty(filenam
 def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
     pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
     assert VERSION_ENV not in pipeline["variables"]
-    jobs = pipeline["jobs"]
+    jobs = [job for job in pipeline["jobs"] if "job" in job]
     selectors = [job for job in jobs if job["job"] == "SelectRsRuntime"]
     assert len(selectors) == 1
     selector = selectors[0]
@@ -455,7 +455,7 @@ def test_stress_rejects_inconsistent_binding_odbc_pins(stress_job, workspace, mo
 
 def test_coverage_selects_python_before_dependencies_native_build_and_runtime():
     pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
-    job = next(job for job in pipeline["jobs"] if job["job"] == "CodeCoverageReport")
+    job = next(job for job in pipeline["jobs"] if job.get("job") == "CodeCoverageReport")
     steps = job["steps"]
     selectors = [
         index for index, step in enumerate(steps) if step.get("task") == "UsePythonVersion@0"
@@ -517,7 +517,7 @@ def test_validation_retries_pytest_cases_not_suites():
     pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
     flags = pr["variables"]["pytestRetryArgs"]
     assert shlex.split(flags) == ["--reruns", "3", "-rfER"]
-    for job in pr["jobs"]:
+    for job in (job for job in pr["jobs"] if "job" in job):
         for step in job["steps"]:
             script = step.get("script", step.get("bash", ""))
             for line in script.splitlines():

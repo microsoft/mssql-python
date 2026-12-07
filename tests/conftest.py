@@ -15,6 +15,26 @@ import re
 from mssql_python import connect
 from mssql_python.connection_string_parser import sanitize_connection_string
 import time
+import sys
+
+
+@pytest.fixture(scope="session", autouse=True)
+def verify_latest_odbc_candidate(record_testsuite_property):
+    if os.getenv("MSSQL_ODBC_TEST_LATEST") != "1":
+        return
+    connection_string = os.getenv("DB_CONNECTION_STRING")
+    if not connection_string:
+        return
+    from mssql_python import SQL_DRIVER_VER, get_native_provider_info
+
+    expected = "18.07.0001" if sys.platform == "win32" else "18.07.0002"
+    with connect(connection_string) as connection:
+        actual = connection.getinfo(SQL_DRIVER_VER)
+    assert actual == expected, f"Expected latest ODBC {expected}, loaded {actual}"
+    info = get_native_provider_info()
+    assert info["id"] == "msodbcsql18"
+    record_testsuite_property("ODBC_DRIVER_VERSION", actual)
+    record_testsuite_property("ODBC_DRIVER_PATH", info["driver_path"])
 
 
 class _MaskedConnectionString(str):
