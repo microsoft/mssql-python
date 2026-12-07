@@ -2,6 +2,9 @@ parameters:
   - name: fromBuildWheel
     type: boolean
     default: false
+  - name: stageName
+    type: string
+    default: ''
 
 steps:
   - ${{ if parameters.fromBuildWheel }}:
@@ -18,7 +21,10 @@ steps:
           - task: DownloadPipelineArtifact@2
             inputs:
               buildType: current
-              artifactName: 'latest-odbc-${{ platform }}'
+              ${{ if eq(parameters.stageName, '') }}:
+                artifactName: 'latest-odbc-${{ platform }}'
+              ${{ else }}:
+                artifactName: ${{ format('drop_{0}_LatestODBC_{1}', parameters.stageName, platform) }}
               targetPath: '$(Pipeline.Workspace)/latest-odbc/${{ platform }}'
           - script: |
               python eng/scripts/prepare_latest_odbc.py --apply "$(Pipeline.Workspace)/latest-odbc/${{ platform }}"

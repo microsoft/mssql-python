@@ -70,6 +70,7 @@ stages:
       - template: /eng/pipelines/jobs/prepare-latest-odbc.yml@self
         parameters:
           platform: windows
+          stageName: ${{ parameters.stageName }}
           pool:
             type: windows
             isCustom: true
@@ -79,6 +80,7 @@ stages:
       - template: /eng/pipelines/jobs/prepare-latest-odbc.yml@self
         parameters:
           platform: linux
+          stageName: ${{ parameters.stageName }}
           pool:
             type: linux
             isCustom: true
@@ -87,6 +89,7 @@ stages:
       - template: /eng/pipelines/jobs/prepare-latest-odbc.yml@self
         parameters:
           platform: macos
+          stageName: ${{ parameters.stageName }}
           pool:
             type: linux
             isCustom: true
@@ -123,6 +126,8 @@ stages:
             displayName: 'Use Python ${{ parameters.pythonVersion }}'
 
           - template: /eng/pipelines/steps/apply-latest-odbc.yml@self
+            parameters:
+              stageName: ${{ parameters.stageName }}
           - powershell: |
               $ErrorActionPreference = 'Stop'
               $target = "$(ob_outputDirectory)\provider\mssql_python_odbc"

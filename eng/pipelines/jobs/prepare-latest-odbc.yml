@@ -3,6 +3,9 @@ parameters:
     type: string
   - name: pool
     type: object
+  - name: stageName
+    type: string
+    default: ''
 
 jobs:
   - job: LatestODBC_${{ parameters.platform }}
@@ -10,7 +13,7 @@ jobs:
     pool: ${{ parameters.pool }}
     timeoutInMinutes: 30
     variables:
-      ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
+      ob_outputDirectory: '$(Build.ArtifactStagingDirectory)/latest-odbc'
       ob_sdl_binskim_enabled: false
     steps:
       - checkout: self
@@ -32,6 +35,9 @@ jobs:
         displayName: 'Verify downloads and stage driver, resources, and dependency layout'
       - task: PublishPipelineArtifact@1
         inputs:
-          targetPath: '$(Build.ArtifactStagingDirectory)/latest-odbc'
-          artifact: 'latest-odbc-${{ parameters.platform }}'
+          targetPath: '$(ob_outputDirectory)'
+          ${{ if eq(parameters.stageName, '') }}:
+            artifact: 'latest-odbc-${{ parameters.platform }}'
+          ${{ else }}:
+            artifact: ${{ format('drop_{0}_LatestODBC_{1}', parameters.stageName, parameters.platform) }}
         displayName: 'Publish latest ODBC data and hash receipt'
