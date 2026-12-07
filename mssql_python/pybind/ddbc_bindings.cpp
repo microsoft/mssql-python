@@ -141,6 +141,19 @@ inline int EffectiveCharCtypeForFetch(int charCtype, const std::string& charEnco
 
 // Struct to hold parameter information for binding. Used by SQLBindParameter.
 
+struct ArrowArray;
+struct ArrowSchema;
+
+template <typename T>
+struct ArrowColumnDeleter {
+    void operator()(T* value) const {
+        if (value) {
+            if (value->release) value->release(value);
+            delete value;
+        }
+    }
+};
+
 struct ArrowArrayPrivateData {
     std::unique_ptr<uint8_t[]> valid;
 
@@ -167,11 +180,16 @@ struct ArrowArrayPrivateData {
     // Points to one of the typed *Val buffers above. Since the buffer pointers
     // don't change, this can be set once during batch initialization.
     void* ptrValueBuffer;
+    std::unique_ptr<ArrowArray> child;
+    std::array<ArrowArray*, 1> children{};
 };
 
 struct ArrowSchemaPrivateData {
     std::unique_ptr<char[]> name;
     std::unique_ptr<char[]> format;
+    std::string metadata;
+    std::unique_ptr<ArrowSchema> child;
+    std::array<ArrowSchema*, 1> children{};
 };
 
 #ifndef ARROW_C_DATA_INTERFACE
@@ -6154,6 +6172,26 @@ SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Meta
 
             // Handle complex types that couldn't use function pointers
             switch (dataType) {
+                case SQL_SS_VECTOR: {
+                    if constexpr (std::is_same_v<Metadata, py::list>) {
+                        const auto& elements = buffers.realBuffers[col - 1];
+                        const py::dict metadata = columnNames[col - 1].template cast<py::dict>();
+                        const int subtype = metadata["DecimalDigits"].cast<int>();
+                        ValidateVectorShape(elements.size(), subtype);
+                        py::tuple values(elements.size());
+                        for (size_t j = 0; j < elements.size(); ++j) {
+                            values[j] = py::float_(elements[j]);
+                        }
+                        PyTypeCache::initialize();
+                        auto value = py::reinterpret_borrow<py::object>(
+                            PyTypeCache::vector_from_trusted)(
+                            values, subtype == SQL_VECTOR_TYPE_FLOAT16 ? "float16" : "float32");
+                        PyList_SET_ITEM(row, col - 1, value.release().ptr());
+                    } else {
+                        ThrowStdException("Vector values cannot be read from a bound rowset");
+                    }
+                    break;
+                }
                 case SQL_DECIMAL:
                 case SQL_NUMERIC: {
                     try {
@@ -6847,7 +6885,8 @@ SQLRETURN ReadArrowScalar(SQLHSTMT stmt, SQLUSMALLINT column, SQLSMALLINT cType,
 
 SQLRETURN ReadArrowLobColumn(SQLHSTMT stmt, PendingArrowRows& pending,
                               SQLSMALLINT type, SQLUSMALLINT column,
-                              size_t& reservedBytes, py::handle messages) {
+                              size_t& reservedBytes, py::handle messages,
+                              SQLULEN columnSize, int subtype) {
     struct ScratchBudget {
         PendingArrowRows& pending;
         size_t& total;
@@ -6858,6 +6897,32 @@ SQLRETURN ReadArrowLobColumn(SQLHSTMT stmt, PendingArrowRows& pending,
     SQLLEN* indicator = buffers.indicators[column].data();
     const SQLUSMALLINT ordinal = column + 1;
     switch (type) {
+        case SQL_SS_VECTOR: {
+            if (columnSize < sizeof(SQL_SS_VECTOR_STRUCT) ||
+                (columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) % sizeof(float) != 0) {
+                throw py::value_error("ODBC returned invalid vector column metadata");
+            }
+            const size_t dimensions = (columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) / sizeof(float);
+            ValidateVectorShape(dimensions, subtype);
+            auto& elements = buffers.realBuffers[column];
+            ResizeNativeFetchBuffer(elements, dimensions, reservedBytes);
+            SQL_SS_VECTOR_STRUCT value{};
+            value.dimension = static_cast<SQLSMALLINT>(dimensions);
+            value.type = static_cast<SQLVECTORTYPE>(subtype);
+            value.data.f32 = elements.data();
+            SQLRETURN ret;
+            {
+                py::gil_scoped_release release;
+                ret = SQLGetData_ptr(stmt, ordinal, SQL_C_SS_VECTOR, &value,
+                                     static_cast<SQLLEN>(VectorBufferSize(dimensions)), indicator);
+            }
+            if (SQL_SUCCEEDED(ret) && *indicator != SQL_NULL_DATA &&
+                (*indicator != static_cast<SQLLEN>(VectorBufferSize(dimensions)) ||
+                 static_cast<size_t>(value.dimension) != dimensions || value.type != subtype)) {
+                throw py::value_error("ODBC returned inconsistent vector metadata");
+            }
+            return ret;
+        }
         case SQL_SS_UDT:
         case SQL_BINARY:
         case SQL_VARBINARY:
@@ -6940,7 +7005,9 @@ SQLRETURN CompletePendingArrowLobs(SqlHandlePtr handle, PendingArrowRows& pendin
             auto column = columns[pending.lobColumn].cast<py::dict>();
             const SQLRETURN ret = ReadArrowLobColumn(handle->get(), pending,
                                       column["DataType"].cast<SQLSMALLINT>(),
-                                      pending.lobColumn, reservedBytes, messages);
+                                      pending.lobColumn, reservedBytes, messages,
+                                      column["ColumnSize"].cast<SQLULEN>(),
+                                      column["DecimalDigits"].cast<int>());
             CheckFetchError(handle, ret);
             if (!SQL_SUCCEEDED(ret)) {
                 return ret;
@@ -7497,6 +7564,8 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
     std::vector<bool> columnVarLen(numCols, false);
     std::vector<int64_t> nullCounts(numCols, 0);
     size_t reservedBytes = pending ? pending->reservedBytes : 0;
+    std::vector<size_t> vectorDimensions(numCols, 0);
+    std::vector<int> vectorSubtypes(numCols, 0);
 
     std::vector<std::unique_ptr<ArrowArrayPrivateData>> arrowArrayPrivateData(numCols);
     std::vector<std::unique_ptr<ArrowSchemaPrivateData>> arrowSchemaPrivateData(numCols);
@@ -7535,6 +7604,36 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
 
         std::string format = "";
         switch (dataType) {
+            case SQL_SS_VECTOR: {
+                if (columnSize < sizeof(SQL_SS_VECTOR_STRUCT) ||
+                    (columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) % sizeof(float) != 0)
+                    throw py::value_error("ODBC returned invalid vector column metadata");
+                size_t dimensions = (columnSize - sizeof(SQL_SS_VECTOR_STRUCT)) / sizeof(float);
+                int subtype = colMeta["DecimalDigits"].cast<int>();
+                vectorSubtypes[i] = subtype;
+                ValidateVectorShape(dimensions, subtype);
+                vectorDimensions[i] = dimensions;
+                hasLobColumns = true;  // Vector ABI pointers cannot be copied as bound columns.
+                fetchSize = 1;
+                format = "+w:" + std::to_string(dimensions);
+                arrowColumnProducer->float32Val = AllocateArrowArray<float>(
+                    CheckedMultiplySize(static_cast<size_t>(arrowBatchSize), dimensions,
+                                        "Arrow vector buffer is too large"),
+                    reservedBytes, "Arrow vector buffer is too large");
+                arrowColumnProducer->ptrValueBuffer = nullptr;
+                auto& metadata = arrowSchemaPrivateData[i]->metadata;
+                auto appendInt = [&](int32_t value) {
+                    metadata.append(reinterpret_cast<const char*>(&value), sizeof(value));
+                };
+                const std::string key = "mssql.vector.base_type";
+                const std::string value = subtype == 1 ? "float16" : "float32";
+                appendInt(1);
+                appendInt(static_cast<int32_t>(key.size()));
+                metadata.append(key);
+                appendInt(static_cast<int32_t>(value.size()));
+                metadata.append(value);
+                break;
+            }
             case SQL_CHAR:
             case SQL_VARCHAR:
             case SQL_LONGVARCHAR:
@@ -7801,7 +7900,9 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                 if (hasLobColumns) {
                     for (; pending->lobColumn < numCols; ++pending->lobColumn) {
                         ret = ReadArrowLobColumn(hStmt, *pending, dataTypes[pending->lobColumn],
-                                                  pending->lobColumn, reservedBytes, messages);
+                                                  pending->lobColumn, reservedBytes, messages,
+                                                  columnSizes[pending->lobColumn],
+                                                  vectorSubtypes[pending->lobColumn]);
                         CheckFetchError(StatementHandle, ret);
                         if (!SQL_SUCCEEDED(ret)) {
                             return ret;
@@ -7912,6 +8013,18 @@ SQLRETURN FetchArrowBatch_wrap(SqlHandlePtr StatementHandle, py::list& capsules,
                 }
 
                 switch (dataType) {
+                    case SQL_SS_VECTOR: {
+                        const auto& elements = buffers.realBuffers[idxCol];
+                        const size_t dimensions = vectorDimensions[idxCol];
+                        const size_t row = static_cast<size_t>(idxRowArrow);
+                        auto* destination = arrowColumnProducer->float32Val.get();
+                        if (dimensions == 0 || elements.size() != dimensions ||
+                            row >= batchSize || destination == nullptr) {
+                            ThrowStdException("Invalid Arrow vector buffer or row index");
+                        }
+                        std::copy_n(elements.begin(), dimensions, destination + row * dimensions);
+                        break;
+                    }
                     case SQL_SS_UDT:
                     case SQL_BINARY:
                     case SQL_VARBINARY:
@@ -8183,9 +8296,10 @@ arrow_batch_complete:
     auto arrowSchemaBatch = std::make_unique<ArrowSchema>();
 
     auto arrowSchemaBatchChildren = std::make_unique<ArrowSchema*[]>(numCols);
-    auto arrowSchemaBatchChildPointers = std::make_unique<std::unique_ptr<ArrowSchema>[]>(numCols);
+    using SchemaOwner = std::unique_ptr<ArrowSchema, ArrowColumnDeleter<ArrowSchema>>;
+    auto arrowSchemaBatchChildPointers = std::make_unique<SchemaOwner[]>(numCols);
     for (SQLSMALLINT i = 0; i < numCols; i++) {
-        arrowSchemaBatchChildPointers[i] = std::make_unique<ArrowSchema>();
+        arrowSchemaBatchChildPointers[i] = SchemaOwner(new ArrowSchema{});
     }
 
     // Second, transfer ownership to arrowSchemaBatch
@@ -8195,7 +8309,8 @@ arrow_batch_complete:
         *arrowSchemaBatchChildPointers[i] = {
             arrowSchemaPrivateData[i]->format.get(),
             arrowSchemaPrivateData[i]->name.get(),
-            nullptr,
+            arrowSchemaPrivateData[i]->metadata.empty()
+                ? nullptr : arrowSchemaPrivateData[i]->metadata.data(),
             static_cast<int64_t>(columnNullable[i] ? ARROW_FLAG_NULLABLE : 0),
             0,
             nullptr,
@@ -8204,12 +8319,29 @@ arrow_batch_complete:
                 assert(schema != nullptr);
                 assert(schema->release != nullptr);
                 assert(schema->private_data != nullptr);
-                assert(schema->children == nullptr && schema->n_children == 0);
+                for (int64_t child = 0; child < schema->n_children; ++child) {
+                    if (schema->children[child]->release)
+                        schema->children[child]->release(schema->children[child]);
+                }
                 delete schema->private_data;  // Frees format and name
                 schema->release = nullptr;
             },
             arrowSchemaPrivateData[i].release(),
         };
+        if (vectorDimensions[i] != 0) {
+            auto* parent = arrowSchemaBatchChildPointers[i].get();
+            auto* owner = parent->private_data;
+            owner->child = std::make_unique<ArrowSchema>();
+            *owner->child = {
+                "f", "item", nullptr,
+                0, 0, nullptr, nullptr,
+                [](ArrowSchema* schema) { schema->release = nullptr; },
+                nullptr,
+            };
+            owner->children[0] = owner->child.get();
+            parent->n_children = 1;
+            parent->children = owner->children.data();
+        }
     }
 
     for (SQLSMALLINT i = 0; i < numCols; i++) {
@@ -8271,9 +8403,10 @@ arrow_batch_complete:
     arrowArrayBatchBuffers[0] = nullptr;
 
     auto arrowArrayBatchChildren = std::make_unique<ArrowArray*[]>(numCols);
-    auto arrowArrayBatchChildPointers = std::make_unique<std::unique_ptr<ArrowArray>[]>(numCols);
+    using ArrayOwner = std::unique_ptr<ArrowArray, ArrowColumnDeleter<ArrowArray>>;
+    auto arrowArrayBatchChildPointers = std::make_unique<ArrayOwner[]>(numCols);
     for (SQLSMALLINT i = 0; i < numCols; i++) {
-        arrowArrayBatchChildPointers[i] = std::make_unique<ArrowArray>();
+        arrowArrayBatchChildPointers[i] = ArrayOwner(new ArrowArray{});
     }
 
     // Second, transfer ownership to arrowArrayBatch
@@ -8297,14 +8430,36 @@ arrow_batch_complete:
                 assert(array != nullptr);
                 assert(array->private_data != nullptr);
                 assert(array->release != nullptr);
-                assert(array->children == nullptr);
-                assert(array->n_children == 0);
+                for (int64_t child = 0; child < array->n_children; ++child) {
+                    if (array->children[child]->release)
+                        array->children[child]->release(array->children[child]);
+                }
                 delete array->private_data;  // Frees all buffer entries
                 assert(array->buffers != nullptr);
                 array->release = nullptr;
             },
             arrowArrayPrivateData[col].release(),
         };
+        if (vectorDimensions[col] != 0) {
+            auto* parent = arrowArrayBatchChildPointers[col].get();
+            auto* owner = parent->private_data;
+            auto childOwner = std::make_unique<ArrowArrayPrivateData>();
+            childOwner->float32Val = std::move(owner->float32Val);
+            childOwner->buffers[0] = nullptr;
+            childOwner->buffers[1] = childOwner->float32Val.get();
+            owner->child = std::make_unique<ArrowArray>();
+            *owner->child = {
+                static_cast<int64_t>(idxRowArrow) *
+                    static_cast<int64_t>(vectorDimensions[col]),
+                0, 0, 2, 0, (const void**)childOwner->buffers.data(),
+                nullptr, nullptr, parent->release, childOwner.get(),
+            };
+            childOwner.release();
+            owner->children[0] = owner->child.get();
+            parent->n_buffers = 1;
+            parent->n_children = 1;
+            parent->children = owner->children.data();
+        }
     }
 
     for (SQLSMALLINT i = 0; i < numCols; i++) {
@@ -9016,6 +9171,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     arrowTestPointers["SQLFetchScroll_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFetchScroll_ptr);
     arrowTestPointers["SQLBindCol_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLBindCol_ptr);
     arrowTestPointers["SQLDescribeCol_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDescribeCol_ptr);
+    arrowTestPointers["SQLColAttribute_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLColAttribute_ptr);
     arrowTestPointers["SQLSetStmtAttr_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLSetStmtAttr_ptr);
     arrowTestPointers["SQLSetConnectAttr_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLSetConnectAttr_ptr);
     arrowTestPointers["SQLFreeStmt_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeStmt_ptr);

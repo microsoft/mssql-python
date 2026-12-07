@@ -53,8 +53,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   non-vector INPUT_OUTPUT values are rejected before binding. FLOAT16 requires
   Microsoft ODBC Driver 18.7.1.1+ (not supplied by the current bundled driver); ODBC
   encodes/decodes FLOAT16 elements and SQL Server converts between base types.
-  Vector bulk copy remains pending pycore's contract,
-  and Arrow vector fetches are not supported.
+
+- FLOAT32/FLOAT16 Arrow fetch using fixed-size float32 lists with SQL base-type
+  metadata. Vector row and Arrow bulk copy require a vector-capable pycore
+  runtime; SQL Server performs any supported conversion to the destination type.
 
 - **AB#48177:** Added explicit `TableValuedParameter(type_name, columns, rows,
   schema=...)` input values. Sync `execute()` streams lists, tuples and iterators
