@@ -1,3 +1,9 @@
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
 import pytest
 
 mssql_py_core = pytest.importorskip("mssql_py_core", exc_type=ImportError)
@@ -6,6 +12,7 @@ from mssql_python import (
     ConnectionStringParseError,
     InterfaceError,
     NotSupportedError,
+    OperationalError,
 )
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
@@ -278,15 +285,262 @@ def test_bcp_conversion_does_not_fall_through_invalid_first_synonym():
     assert context == {}
 
 
-def test_async_connection_rejects_entra_authentication():
-    with pytest.raises(
-        NotSupportedError,
-        match="Authentication mode 'ActiveDirectoryDefault' is not supported",
-    ):
+@pytest.mark.parametrize(
+    ("authentication", "expected_authentication"),
+    (
+        ("ActiveDirectoryDefault", "ActiveDirectoryDefault"),
+        ("ActiveDirectoryMSI", "ActiveDirectoryMSI"),
+        ("ActiveDirectoryManagedIdentity", "ActiveDirectoryMSI"),
+        ("activedirectorymanagedidentity", "ActiveDirectoryMSI"),
+        ("aCtIvEdIrEcToRyMaNaGeDiDeNtItY", "ActiveDirectoryMSI"),
+        ("ActiveDirectoryServicePrincipal", "ActiveDirectoryServicePrincipal"),
+        ("activedirectorydefault", "activedirectorydefault"),
+    ),
+)
+def test_async_connection_forwards_entra_authentication(authentication, expected_authentication):
+    context = build_async_connection_context(
+        f"Server=localhost;Authentication={authentication};UID=client-id;PWD=dummy-secret",
+        0,
+    )
+
+    assert context == {
+        "server": "localhost",
+        "authentication": expected_authentication,
+        "user_name": "client-id",
+        "password": "dummy-secret",
+        "application_name": "MSSQL-Python",
+    }
+
+
+@pytest.mark.parametrize(
+    "authentication",
+    (
+        "ActiveDirectoryPassword",
+        "ActiveDirectoryIntegrated",
+        "ActiveDirectoryInteractive",
+        "ActiveDirectoryDeviceCode",
+        "ActiveDirectoryWorkloadIdentity",
+    ),
+)
+def test_async_connection_rejects_unsupported_entra_modes(authentication):
+    with pytest.raises(NotSupportedError, match="is not supported for async queries"):
         build_async_connection_context(
-            "Server=test-server.example.invalid;Authentication=ActiveDirectoryDefault",
+            f"Server=localhost;Authentication={authentication}",
             0,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_options", "auth_context", "custom_provider"),
+    (
+        pytest.param("", {}, False, id="default-sql"),
+        pytest.param("", {}, True, id="custom-provider"),
+        pytest.param(
+            ";Authentication=ActiveDirectoryDefault",
+            {"authentication": "ActiveDirectoryDefault"},
+            False,
+            id="entra-default",
+        ),
+        pytest.param(
+            ";Authentication=ActiveDirectoryMSI",
+            {"authentication": "ActiveDirectoryMSI"},
+            False,
+            id="system-assigned-msi",
+        ),
+        pytest.param(
+            ";Authentication=ActiveDirectoryMSI;UID=client-id",
+            {"authentication": "ActiveDirectoryMSI", "user_name": "client-id"},
+            False,
+            id="user-assigned-msi",
+        ),
+        pytest.param(
+            ";Authentication=ActiveDirectoryManagedIdentity;UID=client-id",
+            {"authentication": "ActiveDirectoryMSI", "user_name": "client-id"},
+            False,
+            id="managed-identity-alias",
+        ),
+        pytest.param(
+            ";Authentication=ActiveDirectoryServicePrincipal;UID=client-id;PWD=dummy-secret",
+            {
+                "authentication": "ActiveDirectoryServicePrincipal",
+                "user_name": "client-id",
+                "password": "dummy-secret",
+            },
+            False,
+            id="service-principal",
+        ),
+    ),
+)
+async def test_async_connect_forwards_authentication_to_direct_native_connection(
+    auth_options, auth_context, custom_provider
+):
+    provider = Mock(get_token=AsyncMock(), close=AsyncMock()) if custom_provider else None
+    native_connection = Mock(close=AsyncMock())
+    native_connect = AsyncMock(return_value=native_connection)
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+    custom_logger = Mock()
+
+    with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
+        connection = await _AsyncConnection.connect(
+            "Server=localhost;Database=example" + auth_options,
+            autocommit=True,
+            timeout=12,
+            python_logger=custom_logger,
+            token_provider=provider,
+        )
+        await connection.close()
+
+    native_connect.assert_awaited_once_with(
+        {
+            "server": "localhost",
+            "database": "example",
+            "application_name": "MSSQL-Python",
+            "connect_timeout": 12,
+            **auth_context,
+        },
+        python_logger=custom_logger,
+        autocommit=True,
+        token_provider=provider,
+    )
+    native_connection.close.assert_awaited_once()
+    if provider is not None:
+        provider.get_token.assert_not_called()
+        provider.close.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("authentication", "suffix"),
+    (
+        ("ActiveDirectoryManagedIdentity", ""),
+        ("activedirectorymanagedidentity", ";UID=client-id"),
+        ("aCtIvEdIrEcToRyMaNaGeDiDeNtItY", ""),
+    ),
+)
+async def test_managed_identity_alias_reaches_native_credential_validation(
+    monkeypatch, authentication, suffix
+):
+    monkeypatch.setitem(sys.modules, "aiohttp", None)
+
+    with pytest.raises(OperationalError, match="azure-async") as caught:
+        await _AsyncConnection.connect(
+            f"Server=localhost;Authentication={authentication}" + suffix,
+            timeout=1,
+        )
+
+    assert isinstance(caught.value.__cause__, mssql_py_core.OperationalError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "suffix",
+    (
+        ";Authentication=SqlPassword",
+        ";Authentication=ActiveDirectoryDefault",
+        ";UID=client-id",
+        ";PWD=dummy-secret",
+        ";Trusted_Connection=Yes",
+    ),
+)
+async def test_async_provider_authentication_conflicts_use_native_validation(suffix):
+    provider = Mock(get_token=AsyncMock())
+
+    with pytest.raises(InterfaceError, match="token_provider cannot be combined") as caught:
+        await _AsyncConnection.connect("Server=localhost" + suffix, token_provider=provider)
+
+    assert isinstance(caught.value.__cause__, mssql_py_core.InterfaceError)
+    provider.get_token.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_await", (False, True))
+@pytest.mark.parametrize("custom_provider", (False, True), ids=("built-in", "custom-provider"))
+async def test_async_entra_failure_is_translated(during_await, custom_provider):
+    native_error = mssql_py_core.OperationalError("Token acquisition failed")
+    native_connect = (
+        AsyncMock(side_effect=native_error) if during_await else Mock(side_effect=native_error)
+    )
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+    provider = Mock(get_token=AsyncMock(), close=AsyncMock()) if custom_provider else None
+    connection_string = (
+        "Server=localhost"
+        if custom_provider
+        else "Server=localhost;Authentication=ActiveDirectoryDefault"
+    )
+
+    with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
+        with pytest.raises(OperationalError, match="Token acquisition failed") as caught:
+            await _AsyncConnection.connect(connection_string, token_provider=provider)
+
+    assert caught.value.__cause__ is native_error
+    if provider is not None:
+        provider.close.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_provider", (False, True), ids=("built-in", "custom-provider"))
+async def test_async_entra_connect_cancellation_propagates(custom_provider):
+    cancelled = asyncio.CancelledError()
+    backend = SimpleNamespace(
+        PyAsyncConnection=SimpleNamespace(connect=AsyncMock(side_effect=cancelled))
+    )
+    provider = Mock(get_token=AsyncMock(), close=AsyncMock()) if custom_provider else None
+    connection_string = (
+        "Server=localhost"
+        if custom_provider
+        else "Server=localhost;Authentication=ActiveDirectoryDefault"
+    )
+
+    with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await _AsyncConnection.connect(connection_string, token_provider=provider)
+
+    assert caught.value is cancelled
+    if provider is not None:
+        provider.close.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_provider", (False, True), ids=("built-in", "custom-provider"))
+async def test_async_entra_live_connection(custom_provider):
+    variable = (
+        "DB_ASYNC_ENTRA_TOKEN_CONNECTION_STRING"
+        if custom_provider
+        else "DB_ASYNC_ENTRA_CONNECTION_STRING"
+    )
+    connection_string = os.environ.get(variable)
+    if not connection_string:
+        pytest.skip(f"{variable} is required for live async Entra authentication")
+    if not custom_provider:
+        context = build_async_connection_context(connection_string, 30)
+        assert context.get("authentication", "").lower() in {
+            "activedirectorydefault",
+            "activedirectorymsi",
+            "activedirectorymanagedidentity",
+            "activedirectoryserviceprincipal",
+        }, "The live built-in connection string must select an async Entra authentication mode"
+
+    async def query(provider=None):
+        async with await _AsyncConnection.connect(
+            connection_string, token_provider=provider, timeout=30
+        ) as connection:
+            cursor = connection.cursor()
+            try:
+                await cursor.execute("SELECT 1, SUSER_SNAME()")
+                row = await cursor.fetchone()
+                assert row[0] == 1
+                assert row[1]
+            finally:
+                await cursor.close()
+
+    if custom_provider:
+        from azure.identity.aio import DefaultAzureCredential
+
+        async with DefaultAzureCredential() as credential:
+            await query(credential)
+    else:
+        await query()
 
 
 def test_async_connection_reports_invalid_authentication_mode():
