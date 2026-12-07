@@ -1485,11 +1485,12 @@ def test_bulk_json_bridge_preserves_invalid_row_shape(value):
     carrier.assert_not_called()
 
 
-def test_bulk_json_bridge_preserves_vector_rejection(bulk_json_cursor, monkeypatch):
+def test_bulk_json_bridge_preserves_vector_rejection_without_carrier(bulk_json_cursor, monkeypatch):
     from mssql_python import Vector
     import mssql_python.cursor as cursor_module
 
     cursor, core = bulk_json_cursor
+    del core.BulkCopyVector
     monkeypatch.setattr(cursor_module, "_BULKCOPY_JSON_RUNTIME_QUALIFIED", True)
     native = core.PyCoreConnection.return_value.cursor.return_value
     native.bulkcopy.side_effect = lambda _table, rows, **kwargs: list(rows)
