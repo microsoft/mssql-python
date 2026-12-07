@@ -7,7 +7,6 @@ from typing import Any, ClassVar, TypeAlias, cast
 from uuid import UUID
 
 from .constants import ConstantsDDBC as SQL
-from .json import Json
 
 _TVPColumn: TypeAlias = tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int]
 _TVPRow: TypeAlias = list[Any] | tuple[Any, ...]
@@ -70,6 +69,10 @@ class TableValuedParameter:
             if type(sql_type) is not int:
                 raise TypeError(f"TVP column {name}: sql_type must be an SQL_* integer constant")
             sql_type = {9: 91, 10: 92, 11: 93}.get(sql_type, sql_type)
+            if sql_type == SQL.SQL_JSON.value and sql_type not in self._types:
+                from .json import Json
+
+                self._types[sql_type] = Json
             if sql_type not in self._types:
                 raise ValueError(f"TVP column {name}: unsupported SQL type {sql_type}")
             variable = sql_type in self._variable
@@ -170,7 +173,6 @@ class TableValuedParameter:
         93: datetime,
         -155: datetime,
         -11: UUID,
-        SQL.SQL_JSON.value: Json,
     }
     _sizes: ClassVar[dict[int, int]] = {
         -7: 1,
