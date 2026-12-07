@@ -5,14 +5,19 @@ This module defines the RetryPolicy class, which describes how connect() retries
 attempt that fails with a transient error.
 """
 
-import random
 import time
 from typing import FrozenSet, Iterable, Optional
 
 # Seams for tests. Both are looked up on this module at call time, so a test can replace them
 # and assert on the exact delay sequence without sleeping or depending on the random source.
 _sleep = time.sleep
-_random = random.random
+
+
+def _random() -> float:
+    from random import random
+
+    return random()
+
 
 # SQLSTATEs the driver treats as transient at connect time. These are the seven transient codes
 # from the retry logic page for the driver on Microsoft Learn
