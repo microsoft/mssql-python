@@ -376,11 +376,12 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
 
         // Phase 3: Construct and connect the new connection outside the mutex.
         if (needs_connect) {
+            std::shared_ptr<Connection> new_conn;
             try {
                 // Construct the Connection outside _mutex (#671): the constructor
                 // allocates ODBC handles and emits log records that acquire the GIL,
                 // so it must not run while _mutex is held.
-                auto new_conn = std::make_shared<Connection>(connStr, true);
+                new_conn = std::make_shared<Connection>(connStr, true);
 #ifdef MSSQL_POOL_TEST_HOOKS
                 if (_mock_mode) {
                     new_conn->setMock(true);
@@ -441,9 +442,11 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                 finishDisconnect(new_conn);
                 continue;
             } catch (...) {
-                // Construction/login failed; the local Connection was destroyed
-                // before releasing its reservation.
-                finishDisconnect(nullptr);
+                // Keep the reservation if cleanup cannot free an allocated DBC.
+                if (new_conn) {
+                    new_conn->disconnectNoThrow();
+                }
+                finishDisconnect(new_conn);
                 throw;
             }
         }

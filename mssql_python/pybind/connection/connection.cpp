@@ -112,6 +112,8 @@ Connection::Connection(const std::u16string& conn_str, bool use_pool)
       _fromPool(use_pool),
       _lastUsed(std::chrono::steady_clock::now()) {
     PERF_TIMER("Connection::Connection");
+    // An allocated DBC needs only a free until it has successfully connected.
+    _cleanupState->disconnected = true;
     allocateDbcHandle();
 }
 
@@ -167,6 +169,7 @@ void Connection::connect(const py::dict& attrs_before) {
                                    0, nullptr, SQL_DRIVER_NOPROMPT);
     }
     checkError(ret);
+    _cleanupState->disconnected = false;
     updateLastUsed();
 }
 

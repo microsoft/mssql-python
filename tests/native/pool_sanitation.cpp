@@ -1396,8 +1396,14 @@ int main() {
                         failNext = "reset";
                         expectFailure([&] { pool.acquire(u"native pool test"); });
                     } else if (path == 4) {
-                        CallbackScope closing(duringReset, [&] { pool.close(); });
+                        bool closedDuringReset = false;
+                        CallbackScope closing(duringReset, [&] {
+                            closedDuringReset = true;
+                            pool.close();
+                        });
                         expectFailure([&] { pool.acquire(u"native pool test"); });
+                        require(closedDuringReset && pool.generation() == 1,
+                                "Checkout did not close the pool during reset");
                     } else {
                         expectFailure([&] { pool.acquire(u"native pool test"); });
                     }
@@ -1455,6 +1461,48 @@ int main() {
             pool.discard(replacement);
             require(pool.canEvict(), "Final teardown retained an unnecessary reservation");
         });
+        for (bool failBeforeLogin : {false, true}) {
+            run("failed open retains its reservation when DBC free fails", [failBeforeLogin] {
+                ConnectionPool pool(1, 30);
+                py::object tokenFactory = py::none();
+                if (failBeforeLogin) {
+                    tokenFactory = py::cpp_function([] { throw std::runtime_error("token failure"); });
+                } else {
+                    failNext = "login";
+                }
+                {
+                    CallbackScope failFree(duringFree, [] { failNext = "free"; });
+                    if (failBeforeLogin) {
+                        try {
+                            pool.acquire(u"native pool test", py::dict(), tokenFactory);
+                            throw std::runtime_error("Expected token failure");
+                        } catch (const py::error_already_set& error) {
+                            require(error.matches(PyExc_RuntimeError) &&
+                                        std::string(error.what()).find("token failure") != std::string::npos,
+                                    "Cleanup replaced the token factory error");
+                        }
+                    } else {
+                        expectFailure([&] { pool.acquire(u"native pool test"); });
+                    }
+                    const int failedLogins = failBeforeLogin ? 0 : 1;
+                    require(logins == failedLogins && failNext.empty(),
+                            "Did not exercise open and free failure");
+                    require(pool.current_size() == 1 && pool.in_flight() == 1 && !pool.canEvict(),
+                            "Failed open lost its handle reservation");
+                    expectFailure([&] { pool.acquire(u"native pool test"); });
+                    require(logins == failedLogins,
+                            "Opened a replacement before the failed handle was freed");
+                }
+                require(std::count(calls.begin(), calls.end(), "disconnect") == 0,
+                        "Tried to disconnect a handle that did not connect");
+                auto replacement = pool.acquire(u"native pool test");
+                require(pool.current_size() == 1 && pool.in_flight() == 0 &&
+                            pool.checked_out() == 1 && logins == (failBeforeLogin ? 1 : 2),
+                        "Successful free did not allow one replacement");
+                pool.discard(replacement);
+                require(pool.canEvict(), "Final teardown left a reservation");
+            });
+        }
         for (bool retryViaClose : {false, true}) {
             run("retired connection retries a failed rollback before disconnect", [retryViaClose] {
                 ConnectionPool pool(1, 30);
