@@ -2572,6 +2572,7 @@ jobs:
   dependsOn: SelectRsRuntime
   variables:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
+    MSSQL_ARROW_TEST_INTERPOSITION: '1'
   displayName: 'Full Code Coverage Report in Ubuntu x86_64'
   pool:
     vmImage: 'ubuntu-latest'
