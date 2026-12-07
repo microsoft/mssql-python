@@ -40,8 +40,7 @@ from mssql_python.exceptions import (
     DataError,
 )
 from mssql_python.row import Row, OutputConverter, _ColumnNames
-from mssql_python.json import Json, _bulkcopy_json_rows, _decode_json
-from mssql_python.vector import Vector, _vector_from_hint
+from mssql_python import _optional_types
 from mssql_python.table_valued_parameter import TableValuedParameter
 from mssql_python.perf_timer import perf_phase
 from mssql_python import get_settings
@@ -919,7 +918,7 @@ class Cursor:
             - A tuple containing the SQL type, C type, column size, and decimal digits.
         """
         logger.debug("_map_sql_type: Mapping param index=%d, type=%s", i, type(param).__name__)
-        if isinstance(param, Vector):
+        if isinstance(param, _optional_types.vector_type):
             info = ddbc_bindings._detect_param_types([param])[0]
             return (
                 info.paramSQLType,
@@ -1787,6 +1786,10 @@ class Cursor:
                 json_indices.append(i)
             converter_map.append(converter)
 
+        if json_indices:
+            from mssql_python.json import _decode_json
+
+            self._json_decoder = _decode_json
         self._json_decode_indices = tuple(json_indices)
         self._cached_converters_generation = generation
         return converter_map if any(converter is not None for converter in converter_map) else ()
@@ -1795,7 +1798,7 @@ class Cursor:
         for index in self._json_decode_indices:
             if values[index] is not None:
                 try:
-                    values[index] = _decode_json(values[index])
+                    values[index] = self._json_decoder(values[index])
                 except DataError as error:
                     name = self.description[index][0] if self.description else None
                     raise DataError(
@@ -1897,6 +1900,10 @@ class Cursor:
         Returns:
             Corresponding Python data type.
         """
+        if sql_type == ddbc_sql_const.SQL_SS_VECTOR.value:
+            from mssql_python.vector import Vector
+
+            return Vector
         sql_to_python_type = {
             # String types
             ddbc_sql_const.SQL_CHAR.value: str,
@@ -1914,7 +1921,6 @@ class Cursor:
             ddbc_sql_const.SQL_FLOAT.value: float,
             ddbc_sql_const.SQL_DOUBLE.value: float,
             ddbc_sql_const.SQL_REAL.value: float,
-            ddbc_sql_const.SQL_SS_VECTOR.value: Vector,
             # Exact numeric types
             ddbc_sql_const.SQL_DECIMAL.value: decimal.Decimal,
             ddbc_sql_const.SQL_NUMERIC.value: decimal.Decimal,
@@ -2209,7 +2215,7 @@ class Cursor:
             (bound_parameters or self._inputsizes)
             and ProviderManager.effective() != "msodbcsql18"
             and (
-                any(isinstance(value, Json) for value in bound_parameters)
+                any(isinstance(value, _optional_types.json_type) for value in bound_parameters)
                 or (
                     self._inputsizes
                     and any(
@@ -2831,9 +2837,10 @@ class Cursor:
         if not non_nulls:
             return None, None, None, 0
         # A vector-only column needs shape validation, not scalar inference.
-        if type(non_nulls[0]) is Vector:
+        vector_type = _optional_types.vector_type
+        if type(non_nulls[0]) is vector_type:
             sample = non_nulls[0]
-            if any(type(v) is not Vector for v in non_nulls):
+            if any(type(v) is not vector_type for v in non_nulls):
                 raise TypeError("Vector batch columns must contain only Vector or None")
             if any(
                 v.dimensions != sample.dimensions or v.base_type != sample.base_type
@@ -2843,18 +2850,18 @@ class Cursor:
             return sample, None, None, 0
 
         int_values: list[int] = []
-        json_value: Json | None = None
+        json_value = None
         for v in non_nulls:
             if isinstance(v, int):
                 int_values.append(v)
-            elif type(v) is Vector:
+            elif type(v) is vector_type:
                 raise TypeError("Vector batch columns must contain only Vector or None")
             elif isinstance(v, decimal.Decimal):
                 if not v.is_finite():
                     raise ValueError(
                         "Cannot infer precision/scale from non-finite Decimal (NaN/Infinity)"
                     )
-            elif isinstance(v, Json):
+            elif isinstance(v, _optional_types.json_type):
                 json_value = v
         if json_value is not None:
             return json_value, None, None, 0
@@ -3047,6 +3054,8 @@ class Cursor:
                 and index < param_count
             ]
             if vector_hints:
+                from mssql_python.vector import _vector_from_hint
+
                 normalized_rows = []
                 for row in seq_of_parameters:
                     normalized_row = list(row)
@@ -3077,7 +3086,7 @@ class Cursor:
                     else None
                 )
                 sample_value, min_val, max_val, max_decimal_len = self._compute_column_type(column)
-                has_json = isinstance(sample_value, Json)
+                has_json = isinstance(sample_value, _optional_types.json_type)
                 if has_json or (
                     size_override and size_override[0] == ddbc_sql_const.SQL_SS_JSON.value
                 ):
@@ -3092,7 +3101,7 @@ class Cursor:
                     for value in column:
                         if value is None:
                             continue
-                        if not isinstance(value, Json):
+                        if not isinstance(value, _optional_types.json_type):
                             raise TypeError("SQL_JSON requires Json or None")
                         max_units = max(max_units, value._utf16_length)
                     paraminfo = param_info()
@@ -3916,7 +3925,7 @@ class Cursor:
         self._check_closed()  # Check if the cursor is closed
         batch_size = self._validate_native_row_count(batch_size, "batch_size", allow_zero=True)
         if getattr(self, "_procedure_rows", None) is not None or any(
-            column[1] is Vector for column in (self.description or ())
+            column[1] is _optional_types.vector_type for column in (self.description or ())
         ):
             raise NotSupportedError(
                 driver_error="Use row fetch methods for vectors and buffered callproc results",
@@ -4549,6 +4558,8 @@ class Cursor:
             nonlocal vector_validation_error
             try:
                 if _BULKCOPY_JSON_RUNTIME_QUALIFIED:
+                    from mssql_python.json import _bulkcopy_json_rows
+
                     rows = _bulkcopy_json_rows(rows, mssql_py_core.BulkCopyJson, column_mappings)
                 yield from self._validate_bulkcopy_vectors(rows)
             except NotSupportedError as error:
@@ -5151,7 +5162,7 @@ class Cursor:
         rows: Iterable[tuple[Any, ...]],
     ) -> Iterator[tuple[Any, ...]]:
         for row in rows:
-            if any(type(value) is Vector for value in row):
+            if any(type(value) is _optional_types.vector_type for value in row):
                 raise NotSupportedError(
                     driver_error="Vector bulk copy requires the developing pycore vector contract",
                     ddbc_error="No vector serialization is performed by the Python wrapper",

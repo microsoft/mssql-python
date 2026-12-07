@@ -11,10 +11,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   once after a full batch to at most 1,000 rows. Batch sizing targets 8 MiB
   of native column data and length/null indicators, accounting for character
   conversion and terminators; a single wider row is still allowed. This is
-  not a limit on retained Python results or total process memory. Declared-width
-  string buffers and the existing LOB streaming path remain unchanged (#455,
-  partially addressed). Smaller rowsets can increase driver fetch calls; these
-  calls do not necessarily correspond to network round trips.
+  not a limit on retained Python results or total process memory. Smaller
+  rowsets can increase driver fetch calls, which need not be network round trips.
+- Wide bounded string columns in `fetchall()` use demand-zero memory for large
+  buffers. Short strings can use fewer resident pages without changing the rowset
+  size, issuing extra fetches, or truncating later full-width values (#455).
+  Full declared-width address space is still required, as is the corresponding
+  Windows commit charge. LOB streaming is unchanged.
+- Ordinary connections no longer import file logging, token hashing, or retry
+  jitter dependencies until those features are used. On Windows the driver
+  also selects its binary from the interpreter's architecture without probing
+  the host OS for its name. Synchronous scalar queries also avoid loading the
+  JSON and vector value classes until those features are requested.
 - Batch fetch cleanup failures retire the statement and retain native column,
   indicator, and rows-fetched storage until successful statement release or
   connection disconnect, including partially rebound batches.
