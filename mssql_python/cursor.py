@@ -3911,6 +3911,8 @@ class Cursor:
 
         Returns:
             A pyarrow RecordBatch object containing up to batch_size rows.
+            Vector columns use fixed-size float32 lists with
+            ``mssql.vector.base_type`` field metadata preserving SQL storage.
             Native JSON columns contain large_string text, independent of
             json_output; SQL NULL remains Arrow null.
         """
@@ -3924,12 +3926,10 @@ class Cursor:
     ) -> Optional["pyarrow.RecordBatch"]:
         self._check_closed()  # Check if the cursor is closed
         batch_size = self._validate_native_row_count(batch_size, "batch_size", allow_zero=True)
-        if getattr(self, "_procedure_rows", None) is not None or any(
-            column[1] is _optional_types.vector_type for column in (self.description or ())
-        ):
+        if getattr(self, "_procedure_rows", None) is not None:
             raise NotSupportedError(
-                driver_error="Use row fetch methods for vectors and buffered callproc results",
-                ddbc_error="Arrow vector conversion is not implemented",
+                driver_error="Use row fetch methods for buffered callproc results",
+                ddbc_error="Arrow conversion of buffered procedure results is not supported",
             )
         pa = self._ensure_pyarrow()
 
@@ -4455,6 +4455,8 @@ class Cursor:
                 Row objects from fetchone/fetchmany/fetchall are automatically
                 converted to tuples. Lists and other types are not accepted.
                 Rows must use the same representation throughout the iterable.
+                Vector dimensions must match the destination. Pycore preserves and
+                encodes the source base type; SQL Server handles supported conversions.
 
                 Data Format Requirements:
                 - Each element in the iterable represents one row
@@ -4550,7 +4552,7 @@ class Cursor:
 
         pycore_connection = None
         pycore_cursor = None
-        vector_validation_error: NotSupportedError | None = None
+        vector_validation_error: NotSupportedError | TypeError | ValueError | None = None
 
         def _validated_vector_rows(
             rows: Iterable[tuple[Any, ...]],
@@ -4561,8 +4563,8 @@ class Cursor:
                     from mssql_python.json import _bulkcopy_json_rows
 
                     rows = _bulkcopy_json_rows(rows, mssql_py_core.BulkCopyJson, column_mappings)
-                yield from self._validate_bulkcopy_vectors(rows)
-            except NotSupportedError as error:
+                yield from self._adapt_bulkcopy_vectors(rows, mssql_py_core)
+            except (NotSupportedError, TypeError, ValueError) as error:
                 vector_validation_error = error
                 raise
 
@@ -5158,16 +5160,28 @@ class Cursor:
             raise
 
     @staticmethod
-    def _validate_bulkcopy_vectors(
-        rows: Iterable[tuple[Any, ...]],
+    def _adapt_bulkcopy_vectors(
+        rows: Iterable[tuple[Any, ...]], core: PyCoreModule
     ) -> Iterator[tuple[Any, ...]]:
+        carrier = getattr(core, "BulkCopyVector", None)
         for row in rows:
-            if any(type(value) is _optional_types.vector_type for value in row):
-                raise NotSupportedError(
-                    driver_error="Vector bulk copy requires the developing pycore vector contract",
-                    ddbc_error="No vector serialization is performed by the Python wrapper",
+            vector_type = _optional_types.vector_type
+            if isinstance(row, tuple) and any(type(value) is vector_type for value in row):
+                if carrier is None:
+                    raise NotSupportedError(
+                        driver_error="Vector bulk copy requires a vector-capable pycore build",
+                        ddbc_error="The installed pycore does not expose BulkCopyVector",
+                    )
+                yield tuple(
+                    (
+                        carrier(value.values, value.base_type)
+                        if type(value) is vector_type
+                        else value
+                    )
+                    for value in row
                 )
-            yield row
+            else:
+                yield row
 
     def _next_procedure_result(self) -> bool:
         self._json_decode_indices = ()
