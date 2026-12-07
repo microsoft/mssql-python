@@ -5163,9 +5163,9 @@ class Cursor:
     def _adapt_bulkcopy_vectors(
         rows: Iterable[tuple[Any, ...]], core: PyCoreModule
     ) -> Iterator[tuple[Any, ...]]:
-        vector_type = _optional_types.vector_type
         carrier = getattr(core, "BulkCopyVector", None)
         for row in rows:
+            vector_type = _optional_types.vector_type
             if isinstance(row, tuple) and any(type(value) is vector_type for value in row):
                 if carrier is None:
                     raise NotSupportedError(

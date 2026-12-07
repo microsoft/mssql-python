@@ -869,6 +869,31 @@ def test_bulkcopy_preserves_later_list_row_for_native_validation(has_carrier):
     carrier.assert_not_called()
 
 
+@pytest.mark.parametrize("has_carrier", [False, True])
+def test_bulkcopy_detects_vector_registered_during_iteration(monkeypatch, has_carrier):
+    from mssql_python import _optional_types
+
+    monkeypatch.setattr(_optional_types, "vector_type", ())
+    value = Vector([1, 2, 3])
+    wrapped = object()
+    carrier = Mock(return_value=wrapped)
+    core = SimpleNamespace(BulkCopyVector=carrier) if has_carrier else SimpleNamespace()
+
+    def source():
+        yield (None,)
+        _optional_types.vector_type = Vector
+        yield (value,)
+
+    rows = Cursor._adapt_bulkcopy_vectors(source(), core)
+    assert next(rows) == (None,)
+    if has_carrier:
+        assert next(rows) == (wrapped,)
+        carrier.assert_called_once_with(value.values, value.base_type)
+    else:
+        with pytest.raises(mssql_python.NotSupportedError, match="Vector bulk copy"):
+            next(rows)
+
+
 @pytest.mark.parametrize("leading_row", [False, True])
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("wrap_error", [False, True])
