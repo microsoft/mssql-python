@@ -8,8 +8,6 @@ module based on the current platform, architecture, and Python version.
 import os
 import importlib.util
 import sys
-import platform
-import sysconfig
 import warnings
 from typing import TYPE_CHECKING
 
@@ -37,6 +35,8 @@ if TYPE_CHECKING:
         _make_row_mapping_base as _make_row_mapping_base,
         _native_fetch_context as _native_fetch_context,
         _native_fetch_methods as _native_fetch_methods,
+        _register_json_type as _register_json_type,
+        _register_vector_type as _register_vector_type,
         _set_odbc_provider as _set_odbc_provider,
         _watch_fetch_dependencies as _watch_fetch_dependencies,
         _vector_buffer_size as _vector_buffer_size,
@@ -79,7 +79,7 @@ def normalize_architecture(platform_name_param: str, architecture_param: str) ->
 
     if platform_name_param == "darwin":
         # For macOS, return runtime architecture
-        return platform.machine().lower()
+        return get_interpreter_architecture(platform_name_param)
 
     if platform_name_param == "linux":
         arch_map = {
@@ -123,8 +123,12 @@ def get_interpreter_architecture(platform_name_param: str) -> str:
         str: Lower case architecture string accepted by normalize_architecture()
     """
     if platform_name_param == "windows":
+        import sysconfig
+
         # 'win-amd64' -> 'amd64', 'win-arm64' -> 'arm64', 'win32' -> 'win32'
         return sysconfig.get_platform().lower().removeprefix("win-")
+    import platform
+
     return platform.machine().lower()
 
 
@@ -212,10 +216,18 @@ def find_module_path(
     return os.path.join(module_dir_param, module_files[0])
 
 
+def _get_platform_name() -> str:
+    # The interpreter already identifies Windows; platform.system() also probes the host.
+    if sys.platform == "win32":
+        return "windows"
+    import platform
+
+    return platform.system().lower()
+
+
 # Get current Python version and architecture
 python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
-
-platform_name = platform.system().lower()
+platform_name = _get_platform_name()
 architecture = get_module_architecture(platform_name)
 
 # Validate supported platforms

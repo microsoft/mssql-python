@@ -16,7 +16,16 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from mssql_python import Cursor, DataError, Json, NotSupportedError, SQL_JSON, SQL_SS_JSON, connect
+from mssql_python import (
+    Cursor,
+    DataError,
+    Json,
+    NotSupportedError,
+    SQL_JSON,
+    SQL_SS_JSON,
+    SQL_VARCHAR,
+    connect,
+)
 from mssql_python.json import _decode_json, _reject_json_parameters
 
 
@@ -108,6 +117,22 @@ def test_json_output_validation(value):
 def test_json_decode_errors_are_not_text_fallbacks(value):
     with pytest.raises(DataError):
         _decode_json(value)
+
+
+def test_result_metadata_decodes_only_native_json_and_preserves_nulls():
+    cursor = Cursor.__new__(Cursor)
+    cursor.closed = True
+    cursor._connection = SimpleNamespace(_converters_generation=0, get_output_converter={}.get)
+    cursor.description = [("label", str), ("doc", str)]
+    cursor._column_sql_types = [SQL_VARCHAR, SQL_SS_JSON]
+    cursor._execution_json_output = "objects"
+    cursor._build_converter_map()
+    for doc, expected in [('{"ok":true}', {"ok": True}), (None, None)]:
+        row = ["{}", doc]
+        cursor._decode_json_row(row)
+        assert row == ["{}", expected]
+    with pytest.raises(DataError, match=r"column 2 \('doc'\)"):
+        cursor._decode_json_row(["{}", "not JSON"])
 
 
 def test_deferred_backends_reject_json():
@@ -748,10 +773,8 @@ def test_json_converters_nulls_and_text_columns(json_connection):
 
 
 def test_json_parse_once_and_independent_rows(json_connection, monkeypatch):
-    import mssql_python.cursor as cursor_module
-
     decode = Mock(wraps=_decode_json)
-    monkeypatch.setattr(cursor_module, "_decode_json", decode)
+    monkeypatch.setattr("mssql_python.json._decode_json", decode)
     with json_connection.cursor() as cursor:
         cursor.json_output = "objects"
         cursor.execute("SELECT CAST(N'{\"v\":[]}' AS JSON) FROM (VALUES(1),(2),(3)) t(id)")
@@ -815,10 +838,8 @@ def test_json_parse_errors_propagate_from_fetch(json_connection, monkeypatch, me
 @pytest.mark.parametrize("method", ["fetchone", "fetchmany", "fetchall"])
 @pytest.mark.parametrize("mode", ["text", "objects"])
 def test_json_callproc_execution_snapshot_and_nextset(json_connection, monkeypatch, method, mode):
-    import mssql_python.cursor as cursor_module
-
     decode = Mock(wraps=_decode_json)
-    monkeypatch.setattr(cursor_module, "_decode_json", decode)
+    monkeypatch.setattr("mssql_python.json._decode_json", decode)
     with json_connection.cursor() as cursor:
         cursor.execute(
             "CREATE PROCEDURE #json_results AS BEGIN SET NOCOUNT ON; "
@@ -1102,10 +1123,8 @@ def test_json_empty_result_rowcount_matches_text(json_connection, method):
 
 @pytest.mark.parametrize("method", ["skip", "scroll"])
 def test_json_relative_positioning_preserves_row_values(json_connection, method, monkeypatch):
-    import mssql_python.cursor as cursor_module
-
     decode = Mock(wraps=_decode_json)
-    monkeypatch.setattr(cursor_module, "_decode_json", decode)
+    monkeypatch.setattr("mssql_python.json._decode_json", decode)
     with json_connection.cursor() as cursor:
         cursor.json_output = "objects"
         cursor.execute(
@@ -1121,10 +1140,8 @@ def test_json_relative_positioning_preserves_row_values(json_connection, method,
 
 
 def test_json_cursor_isolation_empty_schema_and_no_text_parsing(json_connection, monkeypatch):
-    import mssql_python.cursor as cursor_module
-
     decode = Mock(wraps=_decode_json)
-    monkeypatch.setattr(cursor_module, "_decode_json", decode)
+    monkeypatch.setattr("mssql_python.json._decode_json", decode)
     with json_connection.cursor() as objects, json_connection.cursor() as text:
         objects.json_output = "objects"
         objects.execute("SELECT CAST(N'{\"v\":[]}' AS JSON)")

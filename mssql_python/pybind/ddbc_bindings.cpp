@@ -28,6 +28,9 @@
 #include <mutex>
 #include <stdexcept>
 #include <utility>  // std::forward
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <datetime.h>  // CPython datetime API (PyDateTime_IMPORT, PyDateTime_GET_*, etc.)
 
 
@@ -5705,12 +5708,51 @@ static size_t BoundColumnBufferBytes(SQLSMALLINT dataType, SQLULEN columnSize, i
     }
 }
 
+void ColumnBuffers::ReleasePages::operator()(void* address) const noexcept {
+#ifdef _WIN32
+    VirtualFree(address, 0, MEM_RELEASE);
+#else
+    munmap(address, bytes);
+#endif
+}
+
+static ColumnBuffers::TextPages AllocateTextPages(size_t bytes) {
+#ifdef _WIN32
+    void* data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!data)
+#else
+    void* data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (data == MAP_FAILED)
+#endif
+        throw std::bad_alloc();
+    return ColumnBuffers::TextPages(data, ColumnBuffers::ReleasePages{bytes});
+}
+
+static constexpr size_t minPagedTextStride = 4096;
+
+template <typename T>
+static T* AllocateBoundText(ColumnBuffers& buffers, std::vector<std::vector<T>>& ordinary,
+                            size_t index, size_t stride, size_t bytes, size_t& reserved,
+                            bool allowPages) {
+    // Keep small, densely spaced bindings on the heap. For large slots an
+    // anonymous mapping supplies zeroes without faulting in every unused page.
+    if (!allowPages || stride < minPagedTextStride || bytes < 64 * 1024) {
+        ResizeNativeFetchBuffer(ordinary[index], bytes / sizeof(T), reserved);
+        return ordinary[index].data();
+    }
+    ReserveNativeFetchBytes(reserved, bytes, 1);
+    if (buffers.textPages.empty())
+        buffers.textPages.resize(ordinary.size());
+    buffers.textPages[index] = AllocateTextPages(bytes);
+    return static_cast<T*>(buffers.textPages[index].get());
+}
+
 // For column in the result set, binds a buffer to retrieve column data
 // TODO: Move to anonymous namespace, since it is not used outside this file
 template <typename Metadata>
 SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
                         SQLUSMALLINT numCols, int fetchSize, size_t& reservedBytes,
-                        int charCtype = SQL_C_WCHAR, py::handle messages = {}) {
+                        int charCtype = SQL_C_WCHAR, py::handle messages = {}, bool pageText = false) {
     PERF_TIMER("SQLBindColums");
     struct UnbindOnFailure {
         SQLHSTMT hStmt;
@@ -5734,32 +5776,20 @@ SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& 
         switch (dataType) {
             case SQL_CHAR:
             case SQL_VARCHAR:
-            case SQL_LONGVARCHAR: {
-                if (useWideChar) {
-                    // Bind VARCHAR columns as SQL_C_WCHAR so the ODBC driver
-                    // returns UTF-16 data, avoiding code-page decode issues.
-                    ResizeNativeFetchBuffer(buffers.wcharBuffers[col - 1],
-                                            batchBytes / sizeof(SQLWCHAR), reservedBytes);
-                    ret = SQLBindCol_ptr(
-                        hStmt, col, SQL_C_WCHAR, buffers.wcharBuffers[col - 1].data(),
-                        bufferBytes, buffers.indicators[col - 1].data());
-                } else {
-                    ResizeNativeFetchBuffer(buffers.charBuffers[col - 1], batchBytes, reservedBytes);
-                    ret = SQLBindCol_ptr(
-                        hStmt, col, SQL_C_CHAR, buffers.charBuffers[col - 1].data(),
-                        bufferBytes, buffers.indicators[col - 1].data());
-                }
-                break;
-            }
+            case SQL_LONGVARCHAR:
             case SQL_WCHAR:
             case SQL_WVARCHAR:
             case SQL_WLONGVARCHAR: {
-                // TODO: handle variable length data correctly. This logic wont
-                // suffice
-                ResizeNativeFetchBuffer(buffers.wcharBuffers[col - 1],
-                                        batchBytes / sizeof(SQLWCHAR), reservedBytes);
-                ret = SQLBindCol_ptr(hStmt, col, SQL_C_WCHAR, buffers.wcharBuffers[col - 1].data(),
-                                     bufferBytes,
+                const bool wide = useWideChar || dataType == SQL_WCHAR ||
+                                  dataType == SQL_WVARCHAR || dataType == SQL_WLONGVARCHAR;
+                SQLPOINTER data;
+                if (wide)
+                    data = AllocateBoundText(buffers, buffers.wcharBuffers, col - 1, bufferBytes,
+                                             batchBytes, reservedBytes, pageText);
+                else
+                    data = AllocateBoundText(buffers, buffers.charBuffers, col - 1, bufferBytes,
+                                             batchBytes, reservedBytes, pageText);
+                ret = SQLBindCol_ptr(hStmt, col, wide ? SQL_C_WCHAR : SQL_C_CHAR, data, bufferBytes,
                                      buffers.indicators[col - 1].data());
                 break;
             }
@@ -6026,6 +6056,10 @@ SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Meta
                 case SQL_VARCHAR:
                 case SQL_LONGVARCHAR:
                     columnProcessors[col] = ColumnProcessors::ProcessChar;
+                    if (useWideChar)
+                        columnInfosExt[col].textData = buffers.textData(col, buffers.wcharBuffers);
+                    else
+                        columnInfosExt[col].textData = buffers.textData(col, buffers.charBuffers);
                     break;
                 case SQL_WCHAR:
                 case SQL_WVARCHAR:
@@ -6033,6 +6067,7 @@ SQLRETURN ConvertBufferedRows(SQLHSTMT hStmt, ColumnBuffers& buffers, const Meta
                 case SQL_SS_XML:
                 case SQL_SS_JSON:
                     columnProcessors[col] = ColumnProcessors::ProcessWChar;
+                    columnInfosExt[col].textData = buffers.textData(col, buffers.wcharBuffers);
                     break;
                 case SQL_SS_UDT:
                 case SQL_BINARY:
@@ -6319,13 +6354,17 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
 }
 
 static size_t BoundRowBufferBytes(const py::list& columnNames, SQLUSMALLINT numCols,
-                                 int charCtype) {
+                                 int charCtype, bool* allPageText = nullptr) {
     size_t rowSize = 0;
     const size_t limit = static_cast<size_t>(std::numeric_limits<SQLLEN>::max());
     for (SQLUSMALLINT col = 0; col < numCols; ++col) {
         const auto columnMeta = GetFetchColumnMetadata(columnNames, col);
-        const size_t bytes = BoundColumnBufferBytes(
-            GetFetchColumnType(columnMeta), GetFetchColumnSize(columnMeta), charCtype);
+        const auto type = GetFetchColumnType(columnMeta);
+        const size_t bytes = BoundColumnBufferBytes(type, GetFetchColumnSize(columnMeta), charCtype);
+        if (allPageText && (bytes < minPagedTextStride ||
+                            !(type == SQL_CHAR || type == SQL_VARCHAR || type == SQL_LONGVARCHAR ||
+                              type == SQL_WCHAR || type == SQL_WVARCHAR || type == SQL_WLONGVARCHAR)))
+            *allPageText = false;
         if (bytes > limit - sizeof(SQLLEN) || rowSize > limit - bytes - sizeof(SQLLEN))
             throw std::length_error("Fetch row buffer size exceeds supported limits");
         rowSize += bytes + sizeof(SQLLEN);
@@ -6988,7 +7027,16 @@ SQLRETURN SQL_API TestSQLGetDiagRecFailure(SQLSMALLINT, SQLHANDLE, SQLSMALLINT,
 }
 
 py::object RunFetchValidationTest(const std::string& scenario) {
-    if (scenario == "oversized_rows") {
+    if (scenario == "text_page_allocation_failure") {
+        // Both mmap and VirtualAlloc reject zero bytes without imposing memory pressure.
+        AllocateTextPages(0);
+    } else if (scenario == "vector_result") {
+        VectorBinding binding(2, SQL_VECTOR_TYPE_FLOAT32);
+        binding.elements[0] = 1.25f;
+        binding.elements[1] = -2.5f;
+        binding.indicator = static_cast<SQLLEN>(VectorBufferSize(binding.elements.size()));
+        return binding.toPython();
+    } else if (scenario == "oversized_rows") {
         ColumnBuffers buffers(1, 1);
         ValidateFetchedRowCount(buffers, 1, 2);
     } else if (scenario == "rows_without_columns") {
@@ -7003,6 +7051,7 @@ py::object RunFetchValidationTest(const std::string& scenario) {
         buffers.indicators[0][0] = 3;
         ColumnInfoExt columnInfo{};
         columnInfo.useWideChar = true;
+        columnInfo.textData = buffers.wcharBuffers[0].data();
         columnInfo.fetchBufferSize = 2;
         py::list row;
         row.append(py::none());
@@ -7013,6 +7062,7 @@ py::object RunFetchValidationTest(const std::string& scenario) {
         buffers.indicators[0][0] = 3;
         ColumnInfoExt columnInfo{};
         columnInfo.useWideChar = true;
+        columnInfo.textData = buffers.wcharBuffers[0].data();
         columnInfo.fetchBufferSize = 2;
         py::list row;
         row.append(py::none());
@@ -8572,26 +8622,31 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
     constexpr size_t bufferBudgetBytes = size_t{8} * 1024 * 1024;
     constexpr int initialBatchRows = 100;
     constexpr int maximumBatchRows = 1000;
-    const size_t rowBytes = BoundRowBufferBytes(columnNames, numCols, charCtype);
+    bool allPageText = numCols > 0;
+    const size_t rowBytes = BoundRowBufferBytes(columnNames, numCols, charCtype, &allPageText);
     const size_t rowsWithinBudget = rowBytes == 0 ? 1 : bufferBudgetBytes / rowBytes;
     const int maxFetchSize =
         static_cast<int>(std::clamp<size_t>(rowsWithinBudget, 1, maximumBatchRows));
     int fetchSize = std::min(initialBatchRows, maxFetchSize);
-    LOG("FetchAll_wrap: Binding %d rows, %zu bytes per row", fetchSize, rowBytes);
+    // Keep the first fetch small. For sparse text only, reserve at most one extra
+    // initial batch so growth can reuse the pages and column pointers already in use.
+    const int bindSize =
+        allPageText && maxFetchSize <= 2 * initialBatchRows ? maxFetchSize : fetchSize;
+    LOG("FetchAll_wrap: Binding %d rows, %zu bytes per row", bindSize, rowBytes);
 
     size_t reservedBytes = 0;
     ReserveNativeFetchBytes(
         reservedBytes,
-        CheckedMultiplySize(static_cast<size_t>(numCols), static_cast<size_t>(fetchSize),
+        CheckedMultiplySize(static_cast<size_t>(numCols), static_cast<size_t>(bindSize),
                             "Native fetch indicator buffer is too large"),
         sizeof(SQLLEN));
-    FetchStateGuard fetchStateGuard(StatementHandle, messages, numCols, fetchSize);
+    FetchStateGuard fetchStateGuard(StatementHandle, messages, numCols, bindSize);
     auto& buffers = fetchStateGuard.storage->columns;
     auto& numRowsFetched = fetchStateGuard.storage->rowsFetched;
 
     // Bind columns
-    ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, reservedBytes, charCtype,
-                        messages);
+    ret = SQLBindColums(hStmt, buffers, columnNames, numCols, bindSize, reservedBytes, charCtype,
+                        messages, true);
     if (!SQL_SUCCEEDED(ret)) {
         LOG("FetchAll_wrap: Error when binding columns - SQLRETURN=%d", ret);
         return ret;
@@ -8609,6 +8664,11 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
         }
         if (SQL_SUCCEEDED(ret) && numRowsFetched == static_cast<SQLULEN>(fetchSize) &&
             fetchSize < maxFetchSize) {
+            if (bindSize == maxFetchSize) {
+                fetchSize = maxFetchSize;
+                fetchStateGuard.setRowArraySize(fetchSize);
+                continue;
+            }
             // Unbind before releasing any storage still referenced by the driver.
             fetchStateGuard.observe(SQLFreeStmt_ptr(hStmt, SQL_UNBIND));
             buffers = ColumnBuffers(numCols, maxFetchSize);
@@ -8621,7 +8681,7 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
                 sizeof(SQLLEN));
             LOG("FetchAll_wrap: Binding %d rows, %zu bytes per row", fetchSize, rowBytes);
             ret = SQLBindColums(hStmt, buffers, columnNames, numCols, fetchSize, reservedBytes,
-                                charCtype, messages);
+                                charCtype, messages, true);
             fetchStateGuard.observe(ret);
             fetchStateGuard.setRowArraySize(fetchSize);
         }
@@ -8987,6 +9047,8 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     });
 
     PyTypeCache::initialize();
+    m.def("_register_json_type", &PyTypeCache::register_json);
+    m.def("_register_vector_type", &PyTypeCache::register_vector);
     NativeFetch::bind(m);
 
     // Add architecture information as module attribute
