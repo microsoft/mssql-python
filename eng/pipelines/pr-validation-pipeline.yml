@@ -1172,6 +1172,24 @@ jobs:
       DB_PASSWORD: $(DB_PASSWORD)
       DB_CONNECTION_STRING: $(AZURE_CONNECTION_STRING)
 
+  # Smoke-run the async pool benchmark (reset, return cleanup, contention and
+  # queue/cancellation matrix) on one leg; hosted-agent numbers are not evidence.
+  - script: |
+      export SQLSERVER_IP=$(docker inspect sqlserver-$(distroName) --format='{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+      export DB_CONNECTION_STRING="Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=$DB_PASSWORD;TrustServerCertificate=yes"
+      docker exec \
+        -e DB_CONNECTION_STRING \
+        test-container-$(distroName) bash -c "
+        source /opt/venv/bin/activate
+        PYTHONPATH=. python benchmarks/bench_async_pool.py --iterations 50 --concurrency 40 --max-size 4 --queue-matrix --depths 1,4 --cancel-rates 0,0.25
+      "
+    displayName: 'Async pool benchmark smoke in $(distroName) container'
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), eq(variables['distroName'], 'Ubuntu'))
+    continueOnError: true
+    timeoutInMinutes: 5
+    env:
+      DB_PASSWORD: $(DB_PASSWORD)
+
   - script: |
       # Download and restore AdventureWorks2022 for both Unix profiler legs.
       if [[ "$(distroName)" =~ ^Ubuntu(-SQL2025)?$ ]] && [ "$(useAzureSQL)" = "false" ]; then

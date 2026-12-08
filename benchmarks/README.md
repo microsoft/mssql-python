@@ -31,9 +31,29 @@ DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;******;Encrypt=no"
   --iterations 100 --concurrency 100 --max-size 10
 ```
 
-The output reports median, p95, and p99 wall-clock latency in milliseconds.
-Record the OS, Python version, native runtime version, SQL Server topology, and
-command line whenever results are used as qualification evidence.
+The output starts with the platform, Python, `mssql-python`, `mssql-python-rs`
+and SQL Server versions, then reports median, p95, and p99 wall-clock latency in
+milliseconds. Record the SQL Server topology and command line alongside it
+whenever results are used as qualification evidence.
+
+Add `--queue-matrix` to measure contended acquisition at a fixed `--max-size`
+across queue depths (`--depths`, callers per pool slot) and cancellation rates
+(`--cancel-rates`), once with unlimited `max_waiting` and once bounded at twice
+`max_size`. Each borrower holds its connection for `--hold-ms`. Cancellations
+are spread across the expected drain window, so they land while callers are
+queued, around assignment and while holding. Each row reports completions,
+cancellations while waiting or holding, acquisition timeouts, queue-full
+rejections, throughput and p50/p95/p99 acquisition wait for completed callers.
+
+```bash
+python benchmarks/bench_async_pool.py --iterations 200 --concurrency 100 \
+  --max-size 10 --queue-matrix --depths 1,2,5,10 --cancel-rates 0,0.1,0.25
+```
+
+This is a live SQL workload, so waits include checkout reset and return cleanup.
+It does not isolate the native queue bookkeeping; use the Rust pool tests for
+that. PR validation runs a small configuration on Ubuntu as a smoke check; its
+numbers come from shared hosted agents and are not qualification evidence.
 
 ## Why Benchmarks?
 - To measure the efficiency of `pyodbc` and `mssql_python` in handling database operations.
