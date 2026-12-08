@@ -71,7 +71,6 @@ def test_registered_application_physical_pool_isolation(conn_str):
 
         ms.pooling(max_size=5)
         attribute = ms.SQL_COPT_SS_REGISTERED_APPLICATION
-        retained = []
 
         def acquire(application_id):
             options = {} if application_id is None else {
@@ -98,7 +97,7 @@ def test_registered_application_physical_pool_isolation(conn_str):
         first.close()
         explicit, same_session = acquire(1)
         assert python_session == same_session
-        retained.append(explicit)
+        explicit.close()
         sessions = {same_session}
         for application_id in (0, 3, 6):
             conn, session = acquire(application_id)
@@ -107,9 +106,7 @@ def test_registered_application_physical_pool_isolation(conn_str):
             conn.close()
             again, again_session = acquire(application_id)
             assert again_session == session
-            retained.append(again)
-        for conn in retained:
-            conn.close()
+            again.close()
         """,
         str(conn_str),
     )
@@ -232,6 +229,7 @@ def test_pooled_positive_login_timeout_reaches_native_attrs():
             assert create.call_args.args[2] == {
                 ConstantsDDBC.SQL_ATTR_LOGIN_TIMEOUT.value: 30,
                 ConstantsDDBC.SQL_ATTR_AUTOCOMMIT.value: ConstantsDDBC.SQL_AUTOCOMMIT_ON.value,
+                ConstantsDDBC.SQL_COPT_SS_REGISTERED_APPLICATION.value: ConstantsDDBC.SQL_REGISTERED_APPLICATION_PYTHON.value,
             }
             assert connection.timeout == 0  # Query timeout is independent.
             connection.close()
