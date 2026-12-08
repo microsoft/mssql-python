@@ -59,6 +59,10 @@ struct TableParamState {
             if (declared.paramCType == SQL_C_GUID) {
                 row[i] = row[i].attr("bytes_le");
             }
+            if (declared.paramSQLType == SQL_SS_JSON) {
+                // Unwrap only the copied binding row, never the caller's snapshot.
+                row[i] = row[i].attr("_text");
+            }
             // ApplyInputSizeOverride preserves decimal coefficients (no float or
             // decimal-context arithmetic) and fractional time via isoformat.
             ParamInfo converted;
@@ -137,7 +141,10 @@ static SQLRETURN BindTableValuedParameter(const SqlHandlePtr& handle, int paramI
                 hStmt, static_cast<SQLUSMALLINT>(i + 1), SQL_PARAM_INPUT,
                 column.paramCType, column.paramSQLType, column.columnSize, column.decimalDigits,
                 &table.columns[i], 0, &table.indicators[i]);
-            if (!SQL_SUCCEEDED(rc)) ThrowParameterError(handle, rc, "Failed to bind TVP column");
+            if (!SQL_SUCCEEDED(rc)) {
+                if (column.paramSQLType == SQL_SS_JSON) CheckJsonBindError(hStmt, rc);
+                ThrowParameterError(handle, rc, "Failed to bind TVP column");
+            }
         }
     } catch (...) {
         SQLSetStmtAttr_ptr(hStmt, SQL_SOPT_SS_PARAM_FOCUS, nullptr, SQL_IS_INTEGER);
