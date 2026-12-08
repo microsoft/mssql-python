@@ -34,7 +34,7 @@ async def test_async_pool_wraps_native_configuration_and_lifecycle():
             max_waiting=16,
             idle_timeout=60,
         )
-        assert pool._native.config == {
+        assert pool._native_pool.config == {
             "acquire_timeout": 30,
             "cleanup_timeout": 5,
             "shutdown_timeout": 10,
@@ -49,11 +49,11 @@ async def test_async_pool_wraps_native_configuration_and_lifecycle():
             assert entered is pool
         await pool.aclose()
 
-        pool._native.disable.assert_called_once_with()
-        pool._native.enable.assert_called_once_with()
-        pool._native.__aenter__.assert_awaited_once_with()
-        pool._native.__aexit__.assert_awaited_once()
-        pool._native.aclose.assert_awaited_once_with()
+        pool._native_pool.disable.assert_called_once_with()
+        pool._native_pool.enable.assert_called_once_with()
+        pool._native_pool.__aenter__.assert_awaited_once_with()
+        pool._native_pool.__aexit__.assert_awaited_once()
+        pool._native_pool.aclose.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

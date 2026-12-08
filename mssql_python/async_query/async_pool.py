@@ -1,7 +1,7 @@
 """Internal asyncio pool wrapper backed by mssql-py-core."""
 
 from types import TracebackType
-from typing import Any, cast
+from typing import cast
 
 from ._native import load_py_core
 from .exception_translator import translate_py_core_exceptions
@@ -69,7 +69,3 @@ class _AsyncPool:
                 bool | None,
                 await self._native_pool.__aexit__(exc_type, exc_value, traceback),
             )
-
-    @property
-    def _native(self) -> Any:
-        return self._native_pool

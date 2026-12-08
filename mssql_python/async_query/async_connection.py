@@ -147,7 +147,7 @@ class _AsyncConnection:
                     raise error
                 native_options["acquire_timeout"] = remaining
             if pool is not None:
-                native_options["pool"] = pool._native
+                native_options["pool"] = pool._native_pool
             if isolation_level is not None:
                 native_options["isolation_level"] = isolation_level
 
