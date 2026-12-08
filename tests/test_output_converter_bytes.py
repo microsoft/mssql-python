@@ -101,6 +101,14 @@ def test_converter_empty_nul_and_bom_values(connection, method):
     assert calls == [value.encode("utf-16-le") for value in expected]
 
 
+def test_fetchall_converter_reads_wide_bound_text_after_unbind(connection):
+    connection.add_output_converter(mssql_python.SQL_WVARCHAR, lambda raw: raw)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT CAST(NCHAR(233) + NCHAR(0) AS nvarchar(4000))")
+        value = cursor.fetchall()[0][0]
+    assert value == "\u00e9\0".encode("utf-16le")
+
+
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("fail", (False, True))
 def test_converter_releases_owned_payload_after_wrapping(connection, method, fail):

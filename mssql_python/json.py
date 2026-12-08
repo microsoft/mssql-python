@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, final
 
+from . import _optional_types, ddbc_bindings
 from .exceptions import DataError, NotSupportedError
 
 
@@ -61,6 +62,10 @@ class Json:
         return "Json(<serialized>)"
 
 
+ddbc_bindings._register_json_type(Json)
+_optional_types.json_type = Json
+
+
 def _decode_json(value: str) -> dict[str, Any] | list[Any]:
     try:
         result = json.loads(value)
@@ -78,3 +83,30 @@ def _reject_json_parameters(values: Any, backend: str) -> None:
         return
     if any(isinstance(value, Json) for value in values):
         raise NotSupportedError(f"Json parameters are not supported by {backend}", "")
+
+
+def _bulkcopy_json_rows(
+    rows: Iterable[tuple[Any, ...]],
+    carrier: Callable[[str], object],
+    column_mappings: list[str] | list[tuple[int, str]] | None,
+) -> Iterator[tuple[Any, ...]]:
+    mapped = (
+        None
+        if column_mappings is None
+        else {
+            index if isinstance(mapping, str) else mapping[0]
+            for index, mapping in enumerate(column_mappings)
+        }
+    )
+    for row in rows:
+        if not isinstance(row, tuple):
+            # Preserve invalid row shapes for the native writer to reject.
+            yield row
+            continue
+        converted = None
+        for index, value in enumerate(row):
+            if (mapped is None or index in mapped) and type(value) is Json:
+                if converted is None:
+                    converted = list(row)
+                converted[index] = carrier(value._text)
+        yield row if converted is None else tuple(converted)

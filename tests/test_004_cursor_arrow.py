@@ -76,6 +76,91 @@ def _run_arrow_budget_script(conn_str, script, *args):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("column_size", [0, 1, 4000])
+@pytest.mark.parametrize("method", ["arrow", "arrow_batch", "arrow_reader"])
+def test_native_json_arrow_streams_text_with_small_metadata(conn_str, column_size, method):
+    """Interpose JSON metadata over real wide-text SQLGetData in an isolated process."""
+    _require_arrow_interposition()
+    _run_arrow_budget_script(
+        conn_str,
+        r"""
+        import ctypes
+        import json
+        import pyarrow as pa
+        from mssql_python import SQL_SS_JSON, ddbc_bindings as ddbc
+
+        column_size, method = int(sys.argv[1]), sys.argv[2]
+        callback = ctypes.WINFUNCTYPE if os.name == "nt" else ctypes.CFUNCTYPE
+        short_pointer = ctypes.POINTER(ctypes.c_short)
+        describe_type = callback(
+            ctypes.c_short, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_void_p,
+            ctypes.c_short, short_pointer, short_pointer,
+            ctypes.POINTER(ctypes.c_size_t), short_pointer, short_pointer,
+        )
+        data_type = callback(
+            ctypes.c_short, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_short,
+            ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(ctypes.c_ssize_t),
+        )
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+            conn.setdecoding(mssql_python.SQL_CHAR, encoding="utf-8", ctype=mssql_python.SQL_CHAR)
+            addresses = ddbc.module._arrow_test_pointer_addresses
+            describe_pointer = ctypes.c_void_p.from_address(addresses["SQLDescribeCol_ptr"])
+            data_pointer = ctypes.c_void_p.from_address(addresses["SQLGetData_ptr"])
+            original_describe, original_data = describe_pointer.value, data_pointer.value
+            describe, get_data = describe_type(original_describe), data_type(original_data)
+            ctypes_seen = []
+
+            @describe_type
+            def describe_json(stmt, ordinal, name, size, name_length, sql_type, width, scale, nullable):
+                result = describe(stmt, ordinal, name, size, name_length, sql_type, width, scale, nullable)
+                if result in (0, 1) and ordinal == 1:
+                    sql_type[0] = SQL_SS_JSON
+                    width[0] = column_size
+                return result
+
+            @data_type
+            def read_json(stmt, ordinal, ctype, buffer, length, indicator):
+                if ordinal == 1:
+                    ctypes_seen.append(ctype)
+                return get_data(stmt, ordinal, ctype, buffer, length, indicator)
+
+            text = json.dumps({"text": "\u03bb\U0001f600" * 6000, "escaped": "\0"}, ensure_ascii=False)
+            try:
+                describe_pointer.value = ctypes.cast(describe_json, ctypes.c_void_p).value
+                data_pointer.value = ctypes.cast(read_json, ctypes.c_void_p).value
+                with conn.cursor() as cur:
+                    cur.json_output = "objects"
+                    cur.execute(
+                        "SELECT CAST(? AS NVARCHAR(MAX)) AS doc, 0 AS id "
+                        "UNION ALL SELECT NULL, 1 UNION ALL SELECT N'[]', 2 ORDER BY id", text
+                    )
+                    assert cur._column_sql_types[0] == SQL_SS_JSON
+                    schema_only = cur.arrow_batch(0)
+                    assert schema_only.num_rows == 0
+                    assert schema_only.schema.field("doc").type == pa.large_string()
+                    if method == "arrow":
+                        result = cur.arrow(batch_size=2)
+                    elif method == "arrow_reader":
+                        with cur.arrow_reader(batch_size=2) as reader:
+                            result = reader.read_all()
+                    else:
+                        batches = [cur.arrow_batch(2), cur.arrow_batch(2)]
+                        result = pa.Table.from_batches(batches)
+                    assert result.column("doc").to_pylist() == [text, None, "[]"]
+                    assert result.column("id").to_pylist() == [0, 1, 2]
+                    assert ctypes_seen and set(ctypes_seen) == {-8}, ctypes_seen
+                    cur.execute("SELECT CAST(NULL AS NVARCHAR(MAX)) AS doc WHERE 1=0")
+                    empty = cur.arrow()
+                    assert empty.num_rows == 0
+                    assert empty.schema.field("doc").type == pa.large_string()
+            finally:
+                describe_pointer.value, data_pointer.value = original_describe, original_data
+        """,
+        str(column_size),
+        method,
+    )
+
+
 def test_wide_lob_probe_respects_native_budget(conn_str):
     from mssql_python import ddbc_bindings as ddbc
 
@@ -127,6 +212,7 @@ def test_wide_lob_probe_respects_native_budget(conn_str):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 @pytest.mark.parametrize("method", ["arrow", "arrow_batch"])
 @pytest.mark.parametrize("columns", [7, 9])
@@ -180,15 +266,32 @@ def test_arrow_native_budget_lossless_batches(conn_str, sql_type, method, column
     )
 
 
-@pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
-@pytest.mark.parametrize("remaining", ["mixed", "fetchall", "arrow_reader"])
+@pytest.mark.stress
+@pytest.mark.parametrize(
+    "sql_type,remaining",
+    [
+        (sql_type, remaining)
+        for sql_type in ("nvarchar(4000)", "nvarchar(max)")
+        for remaining in ("mixed", "fetchall", "arrow_reader")
+    ]
+    + [("json", "mixed")],
+)
 def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining):
     """A quota boundary preserves the overflow row and the rest of its native rowset."""
+    if sql_type == "json":
+        _require_arrow_interposition()
     _run_arrow_budget_script(
         conn_str,
-        """
+        r"""
+        import ctypes
+        import json
+        from contextlib import ExitStack
+        from mssql_python import SQL_SS_JSON, ddbc_bindings
+
         sql_type = sys.argv[1]
         remaining = sys.argv[2]
+        is_json = sql_type == "json"
+        document = json.dumps({"text": "\u03bb\U0001f600" + "A" * 3970}, ensure_ascii=False)
         row_count = 8192
         extra = '''
             , CAST('123.45' AS DECIMAL(10,2)) amount
@@ -200,26 +303,62 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
         '''
         def check_row(row, expected):
             assert row[0] == expected
-            assert all(value == "A" * 4000 for value in row[1:10])
+            assert row[1] == (document if is_json else "A" * 4000)
+            assert all(value == "A" * 4000 for value in row[2:10])
             assert row[10] == Decimal("123.45")
             assert row[11] == date(2025, 1, 2)
             assert row[12] == UUID("58185E0D-3A91-44D8-BC46-7107217E0A6D")
-            assert row[13] == b"\\x01\\x02\\x03"
+            assert row[13] == b"\x01\x02\x03"
             assert row[14] is None
             assert row[15] is True
 
-        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    wide_query(sql_type, 9, count=row_count, identifiers=True, extra=extra)
+        with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn, ExitStack() as restore:
+            if is_json:
+                # Only the JSON metadata is interposed; data and quota handling stay native.
+                callback = ctypes.WINFUNCTYPE if os.name == "nt" else ctypes.CFUNCTYPE
+                short_pointer = ctypes.POINTER(ctypes.c_short)
+                describe_type = callback(
+                    ctypes.c_short, ctypes.c_void_p, ctypes.c_ushort, ctypes.c_void_p,
+                    ctypes.c_short, short_pointer, short_pointer,
+                    ctypes.POINTER(ctypes.c_size_t), short_pointer, short_pointer,
                 )
+                address = ddbc_bindings.module._arrow_test_pointer_addresses["SQLDescribeCol_ptr"]
+                describe_pointer = ctypes.c_void_p.from_address(address)
+                original_describe = describe_pointer.value
+                restore.callback(setattr, describe_pointer, "value", original_describe)
+                describe = describe_type(original_describe)
+
+                @describe_type
+                def describe_json(stmt, ordinal, name, size, name_length, data_type, width, scale, nullable):
+                    result = describe(stmt, ordinal, name, size, name_length, data_type, width, scale, nullable)
+                    if result in (0, 1) and ordinal == 2:
+                        data_type[0] = SQL_SS_JSON
+                        width[0] = 1
+                    return result
+
+                describe_pointer.value = ctypes.cast(describe_json, ctypes.c_void_p).value
+            with conn.cursor() as cur:
+                query = wide_query(
+                    "nvarchar(max)" if is_json else sql_type,
+                    9, count=row_count, identifiers=True, extra=extra,
+                )
+                if is_json:
+                    query = query.replace(
+                        "CAST(REPLICATE(N'A', 4000) AS nvarchar(max)) AS c0",
+                        "CAST(? AS nvarchar(max)) AS c0",
+                    )
+                    cur.execute(query, document)
+                    assert cur._column_sql_types[1] == SQL_SS_JSON
+                else:
+                    cur.execute(query)
                 first = cur.arrow_batch(8192)
                 n = first.num_rows
                 assert 0 < n < row_count
                 assert first.column(0).to_pylist() == list(range(1, n + 1))
+                if is_json:
+                    assert first.column(1).to_pylist() == [document] * n
                 del first
                 assert cur.arrow_batch(0).num_rows == 0
-                from mssql_python import ddbc_bindings
                 from mssql_python.constants import ConstantsDDBC
                 # Updating the timeout invalidates metadata, not pending result rows.
                 assert ddbc_bindings.DDBCSQLSetStmtAttr(
@@ -238,6 +377,8 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
                     n += 5
                     small = cur.arrow_batch(1)
                     assert small.column(0).to_pylist() == [n + 1]
+                    if is_json:
+                        assert small.column(1).to_pylist() == [document]
                     n += 1
                     del small, rows
                     rows = cur.fetchmany(100)
@@ -248,6 +389,8 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
                     del rows
                     rest = cur.arrow()
                     assert rest.column(0).to_pylist() == list(range(n + 1, row_count + 1))
+                    if is_json:
+                        assert rest.column(1).to_pylist() == [document] * (row_count - n)
                     del rest
                 elif remaining == "fetchall":
                     rows = cur.fetchall()
@@ -275,6 +418,7 @@ def test_arrow_native_budget_pending_mixed_fetches(conn_str, sql_type, remaining
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 def test_arrow_native_budget_pending_scroll_skip(conn_str, sql_type):
     """Forward skips consume logical pending rows before advancing the driver."""
@@ -335,6 +479,7 @@ def test_arrow_native_budget_pending_scroll_skip(conn_str, sql_type):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
     """Raw Fetch/FetchScroll select rows; GetData reads the selected cached row."""
@@ -472,6 +617,7 @@ def test_arrow_native_budget_pending_raw_fetches(conn_str, sql_type):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 def test_arrow_native_budget_pending_fetchall_after_raw_fetch(conn_str, sql_type):
     """Fetchall resumes after a raw fetch selects a pending row."""
@@ -506,6 +652,7 @@ def test_arrow_native_budget_pending_fetchall_after_raw_fetch(conn_str, sql_type
     )
 
 
+@pytest.mark.stress
 def test_arrow_native_budget_native_scroll_orientations(conn_str):
     """Driver-rejected forward-only orientations raise and leave the result untouched."""
     _run_arrow_budget_script(
@@ -546,6 +693,7 @@ def test_arrow_native_budget_native_scroll_orientations(conn_str):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("recovery", ["arrow_batch", "fetchone", "raw_fetch"])
 def test_arrow_native_budget_resumes_partial_lob(conn_str, recovery):
     """Resume SQLGetData when source growth, rather than Arrow growth, hits the budget."""
@@ -600,6 +748,7 @@ def test_arrow_native_budget_resumes_partial_lob(conn_str, recovery):
     )
 
 
+@pytest.mark.stress
 def test_arrow_native_budget_single_row_recovery(conn_str):
     """A row that cannot coexist with its Arrow output stays available to row-wise fetches."""
     _run_arrow_budget_script(
@@ -650,6 +799,7 @@ def test_arrow_native_budget_single_row_recovery(conn_str):
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 @pytest.mark.parametrize(
     "operation", ["execute", "nextset", "close", "reader_close", "connection_close"]
@@ -692,6 +842,7 @@ def test_arrow_native_budget_pending_reset_cleanup(conn_str, sql_type, operation
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("sql_type", ["nvarchar(4000)", "nvarchar(max)"])
 @pytest.mark.parametrize("autocommit", [0, 1])
 def test_arrow_native_budget_pending_set_attr_autocommit(conn_str, sql_type, autocommit):
@@ -732,6 +883,7 @@ def test_arrow_native_budget_pending_set_attr_autocommit(conn_str, sql_type, aut
     )
 
 
+@pytest.mark.stress
 @pytest.mark.parametrize("autocommit", [0, 1])
 def test_arrow_native_budget_idempotent_autocommit_preserves_rows(conn_str, autocommit):
     _run_arrow_budget_script(
@@ -1701,6 +1853,157 @@ def _arrow_odbc_pointers():
     addresses = ddbc_bindings.module._arrow_test_pointer_addresses
     names = ("SQLFetch_ptr", "SQLCancel_ptr", "SQLGetDiagRec_ptr")
     return {name: ctypes.c_void_p.from_address(addresses[name]) for name in names}
+
+
+@pytest.mark.parametrize("subtype,limit", [(0, 1998), (1, 3996)], ids=["float32", "float16"])
+@pytest.mark.parametrize(
+    "mode,case",
+    [
+        ("row", "values"),
+        ("row", "null"),
+        ("row", "dimensions"),
+        ("row", "metadata"),
+        ("row", "subtype"),
+        ("row", "length"),
+        ("arrow", "values"),
+        ("arrow", "null"),
+        ("arrow", "dimensions"),
+        ("arrow", "metadata"),
+        ("arrow", "subtype"),
+        ("arrow", "length"),
+        ("pending", "values"),
+        ("pending", "null"),
+    ],
+)
+def test_vector_native_conversion_without_server_vector(conn_str, subtype, limit, mode, case):
+    if not conn_str:
+        pytest.skip("DB_CONNECTION_STRING is not configured")
+    _require_arrow_interposition()
+    _run_arrow_probe(
+        "_vector_native_conversion_probe", str(subtype), str(limit), mode, case, timeout=90
+    )
+
+
+def _vector_native_conversion_probe(subtype, limit, mode, case):
+    import ctypes as c
+    import gc
+
+    from mssql_python import ddbc_bindings
+
+    subtype, limit = int(subtype), int(limit)
+    base_type = ("float32", "float16")[subtype]
+    values = (1.25, -2.5, 0.0) * (limit // 3)
+    assert len(values) == limit
+
+    class VectorResult(c.Structure):
+        _fields_ = [("dimensions", c.c_short), ("subtype", c.c_int), ("data", c.POINTER(c.c_float))]
+
+    callback = c.WINFUNCTYPE if os.name == "nt" else c.CFUNCTYPE
+    ptr, short, ushort = c.c_void_p, c.c_short, c.c_ushort
+    length, size = c.c_ssize_t, c.c_size_t
+    pshort = c.POINTER(short)
+    describe_fn = callback(
+        short, ptr, ushort, ptr, short, pshort, pshort, c.POINTER(size), pshort, pshort
+    )
+    attribute_fn = callback(short, ptr, ushort, ushort, ptr, short, pshort, c.POINTER(length))
+    get_data_fn = callback(short, ptr, ushort, short, ptr, length, c.POINTER(length))
+    payload = (c.c_float * limit)(*values)
+    byte_count = c.sizeof(VectorResult) + c.sizeof(payload)
+    reads = []
+
+    with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn, conn.cursor() as cur:
+        addresses = ddbc_bindings.module._arrow_test_pointer_addresses
+        names = ("SQLDescribeCol_ptr", "SQLColAttribute_ptr", "SQLGetData_ptr")
+        pointers = [ptr.from_address(addresses[name]) for name in names]
+        originals = [pointer.value for pointer in pointers]
+        real_describe, real_attribute, real_get_data = (
+            signature(address)
+            for signature, address in zip((describe_fn, attribute_fn, get_data_fn), originals)
+        )
+
+        @describe_fn
+        def describe(stmt, col, name, capacity, name_len, dtype, width, scale, nullable):
+            rc = real_describe(stmt, col, name, capacity, name_len, dtype, width, scale, nullable)
+            if col == 1 and rc in (0, 1):
+                dtype[0] = -156  # SQL_SS_VECTOR
+                width[0] = byte_count + (1 if case == "metadata" else 0)
+                scale[0] = 2 if case == "subtype" else subtype
+            return rc
+
+        @attribute_fn
+        def attribute(stmt, col, field, chars, capacity, chars_len, numeric):
+            if col == 1 and field == 1006:  # SQL_DESC_SCALE
+                numeric[0] = 2 if case == "subtype" else subtype
+                return 0
+            return real_attribute(stmt, col, field, chars, capacity, chars_len, numeric)
+
+        @get_data_fn
+        def get_data(stmt, col, ctype, target, capacity, indicator):
+            if col != 1 or ctype != 0x4002:  # SQL_C_SS_VECTOR
+                return real_get_data(stmt, col, ctype, target, capacity, indicator)
+            reads.append(capacity)
+            if capacity != byte_count:
+                return -1
+            if case == "null":
+                indicator[0] = -1
+                return 0
+            result = VectorResult.from_address(target)
+            c.memmove(result.data, payload, c.sizeof(payload))
+            if case == "dimensions":
+                result.dimensions += 1
+            indicator[0] = byte_count - 4 if case == "length" else byte_count
+            return 0
+
+        callbacks = (describe, attribute, get_data)
+        try:
+            for pointer, hook in zip(pointers, callbacks):
+                pointer.value = c.cast(hook, ptr).value
+            # Use three-byte UTF-8 characters so the source fits but the Arrow copy does not.
+            cur.execute(
+                "SELECT CAST(0 AS INT) AS embedding, "
+                "REPLICATE(CAST(NCHAR(20013) AS NVARCHAR(MAX)), 56 * 1024 * 1024) AS payload"
+                if mode == "pending"
+                else "SELECT CAST(0 AS INT) AS embedding"
+            )
+            if case in ("metadata", "subtype", "dimensions", "length"):
+                error = {
+                    "metadata": "invalid vector column metadata",
+                    "subtype": "Invalid vector subtype",
+                    "dimensions": "Invalid vector dimensions|inconsistent vector metadata",
+                    "length": "invalid vector length|inconsistent vector metadata",
+                }[case]
+                with pytest.raises(ValueError, match=error):
+                    cur.fetchone() if mode == "row" else cur.arrow_batch(1)
+                assert reads == ([byte_count] if case in ("dimensions", "length") else [])
+            elif mode == "arrow":
+                batch = cur.arrow_batch(1)
+                assert (
+                    batch.schema.field(0).metadata[b"mssql.vector.base_type"] == base_type.encode()
+                )
+                parent = batch.column(0)
+                assert parent.is_null().to_pylist() == [case == "null"]
+                child = parent.values
+                del parent, batch
+                gc.collect()
+                assert child.type == pa.float32() and len(child) == limit
+                if case == "values":
+                    assert tuple(child.to_pylist()) == values
+                assert reads == [byte_count]
+            else:
+                if mode == "pending":
+                    with pytest.raises(RuntimeError, match="row remains pending"):
+                        cur.arrow_batch(8192)
+                    assert reads == [byte_count]
+                row = cur.fetchone()
+                assert cur.fetchone() is None
+                if case == "null":
+                    assert row[0] is None
+                else:
+                    assert (row[0].base_type, row[0].values) == (base_type, values)
+                assert reads == [byte_count]
+        finally:
+            for pointer, original in zip(pointers, originals):
+                pointer.value = original
 
 
 @pytest.mark.parametrize("cancel_result", ["driver", "success_with_info"])

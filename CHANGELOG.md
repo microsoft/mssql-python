@@ -11,10 +11,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   once after a full batch to at most 1,000 rows. Batch sizing targets 8 MiB
   of native column data and length/null indicators, accounting for character
   conversion and terminators; a single wider row is still allowed. This is
-  not a limit on retained Python results or total process memory. Declared-width
-  string buffers and the existing LOB streaming path remain unchanged (#455,
-  partially addressed). Smaller rowsets can increase driver fetch calls; these
-  calls do not necessarily correspond to network round trips.
+  not a limit on retained Python results or total process memory. Smaller
+  rowsets can increase driver fetch calls, which need not be network round trips.
+- Wide bounded string columns in `fetchall()` use demand-zero memory for large
+  buffers. Short strings can use fewer resident pages without changing the rowset
+  size, issuing extra fetches, or truncating later full-width values (#455).
+  Full declared-width address space is still required, as is the corresponding
+  Windows commit charge. LOB streaming is unchanged.
+- Ordinary connections no longer import file logging, token hashing, or retry
+  jitter dependencies until those features are used. On Windows the driver
+  also selects its binary from the interpreter's architecture without probing
+  the host OS for its name. Synchronous scalar queries also avoid loading the
+  JSON and vector value classes until those features are requested.
 - Batch fetch cleanup failures retire the statement and retain native column,
   indicator, and rows-fetched storage until successful statement release or
   connection disconnect, including partially rebound batches.
@@ -25,8 +33,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   Text results remain the default; execution-scoped `cursor.json_output="objects"`
   decodes native JSON result metadata, including buffered procedure results.
   Custom converters retain precedence. Requires a qualified JSON-capable classic
-  ODBC provider; shipped binaries are unchanged. Async, bulk, TVP and Arrow JSON
-  support remains deferred.
+  ODBC provider; shipped binaries are unchanged. Synchronous table-valued parameters
+  now accept `Json` or `None` in `SQL_JSON` columns. This preview requires a
+  JSON-TVP-capable `msodbcsql18` provider and a server with native JSON support;
+  the bundled provider does not support this binding. Async execution does not accept `Json`.
 - **AB#50711:** DB-API exceptions now expose optional `native_error` metadata
   alongside `sqlstate` for synchronous ODBC errors. Native numbers come from the
   same diagnostic record as SQLSTATE; zero is retained and unavailable metadata
@@ -45,8 +55,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   non-vector INPUT_OUTPUT values are rejected before binding. FLOAT16 requires
   Microsoft ODBC Driver 18.7.1.1+ (not supplied by the current bundled driver); ODBC
   encodes/decodes FLOAT16 elements and SQL Server converts between base types.
-  Vector bulk copy remains pending pycore's contract,
-  and Arrow vector fetches are not supported.
+
+- FLOAT32/FLOAT16 Arrow fetch using fixed-size float32 lists with SQL base-type
+  metadata. Vector row and Arrow bulk copy require a vector-capable pycore
+  runtime; SQL Server performs any supported conversion to the destination type.
 
 - **AB#48177:** Added explicit `TableValuedParameter(type_name, columns, rows,
   schema=...)` input values. Sync `execute()` streams lists, tuples and iterators
