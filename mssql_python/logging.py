@@ -7,13 +7,11 @@ This module provides fine-grained logging control with zero overhead when disabl
 """
 
 import logging
-from logging.handlers import RotatingFileHandler
 import os
 import sys
 import threading
 import datetime
 import re
-import platform
 import atexit
 from typing import Any, Optional, TextIO
 
@@ -97,7 +95,7 @@ class MSSQLLogger:
 
         # Output mode and handlers
         self._output_mode = FILE  # Default to file only
-        self._file_handler: RotatingFileHandler | None = None
+        self._file_handler: logging.FileHandler | None = None
         self._stdout_handler: logging.StreamHandler[TextIO] | None = None
         self._log_file: str | None = None
         self._custom_log_path: str | None = None  # Custom log file path (if specified)
@@ -196,6 +194,8 @@ class MSSQLLogger:
 
         # Setup file handler if needed
         if self._output_mode in (FILE, BOTH):
+            from logging.handlers import RotatingFileHandler
+
             # Use custom path or auto-generate
             if self._custom_log_path:
                 self._log_file = self._custom_log_path
@@ -329,6 +329,8 @@ class MSSQLLogger:
         """
         if not self._log_file or not self._file_handler:
             return
+
+        import platform
 
         try:
             # Get script name from sys.argv or __main__
