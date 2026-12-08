@@ -2,7 +2,9 @@ import datetime
 from decimal import Decimal
 
 import sys
+import subprocess
 from importlib.machinery import ModuleSpec
+from pathlib import Path
 from types import ModuleType
 
 import pytest
@@ -10,6 +12,35 @@ import pytest
 import mssql_python.async_query as async_query
 import mssql_python.async_query._native as native
 from mssql_python.constants import ConstantsDDBC
+from mssql_python import NotSupportedError
+
+
+def test_async_json_adaptation_preserves_lazy_value_loading():
+    program = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from mssql_python.async_query import async_execute
+
+assert "mssql_python.json" not in sys.modules
+parameters = (None, 42, "plain")
+assert async_execute._adapt_json_parameters(parameters) is parameters
+assert "mssql_python.json" not in sys.modules
+
+from mssql_python import Json
+snapshot = Json(' {"items":[null]} ')
+async_execute.json_snapshot_factory = lambda: lambda text: ("snapshot", text)
+assert async_execute._adapt_json_parameters((snapshot, None)) == (
+    ("snapshot", ' {"items":[null]} '), None
+)
+assert async_execute._adapt_json_parameters({"doc": snapshot}) == {
+    "doc": ("snapshot", ' {"items":[null]} ')
+}
+assert "mssql_python.vector" not in sys.modules
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", program, str(Path(__file__).resolve().parents[2])],
+        check=True,
+    )
 
 
 def test_async_entry_points_are_internal():
@@ -66,6 +97,49 @@ def test_load_py_core_reports_missing_async_types(monkeypatch):
 
     with pytest.raises(ImportError, match="PyAsyncConnection, PyAsyncCursor"):
         native.load_py_core()
+
+
+@pytest.mark.parametrize("version", (None, 0, 2, True, "1"))
+def test_json_snapshot_requires_explicit_dispatch_capability(monkeypatch, version):
+    py_core = ModuleType("mssql_py_core.mssql_py_core")
+    py_core._JsonSnapshot = lambda text: pytest.fail("Unsupported bridge was called")
+    py_core._ASYNC_JSON_SNAPSHOT_VERSION = version
+    monkeypatch.setattr(native, "load_py_core", lambda: py_core)
+    with pytest.raises(NotSupportedError, match="JSON snapshot bridge version 1"):
+        native.json_snapshot_factory()
+
+
+def test_json_snapshot_requires_carrier_and_reports_missing_core(monkeypatch):
+    py_core = ModuleType("mssql_py_core.mssql_py_core")
+    py_core._ASYNC_JSON_SNAPSHOT_VERSION = 1
+    monkeypatch.setattr(native, "load_py_core", lambda: py_core)
+    with pytest.raises(NotSupportedError, match="JSON snapshot bridge"):
+        native.json_snapshot_factory()
+
+    failure = ImportError("missing core")
+
+    def missing():
+        raise failure
+
+    monkeypatch.setattr(native, "load_py_core", missing)
+    with pytest.raises(NotSupportedError) as caught:
+        native.json_snapshot_factory()
+    assert caught.value.__cause__ is failure
+
+
+def test_native_json_snapshot_constructor_is_strict_and_private():
+    py_core = native.load_py_core()
+    if not hasattr(py_core, "_ASYNC_JSON_SNAPSHOT_VERSION"):
+        pytest.skip("Installed core predates the async snapshot bridge")
+    snapshot = native.json_snapshot_factory()
+    value = snapshot(' {"astral":"\U0001f600","escaped":"\\u0000"} ')
+    assert type(value) is py_core._JsonSnapshot
+    with pytest.raises(UnicodeError):
+        snapshot("\ud800")
+    with pytest.raises(TypeError):
+        snapshot(b"{}")
+    assert "_JsonSnapshot" not in async_query.__all__
+    assert not hasattr(async_query, "_JsonSnapshot")
 
 
 @pytest.mark.parametrize(
