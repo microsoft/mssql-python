@@ -10,6 +10,7 @@ import asyncio
 import math
 import time
 from collections.abc import Awaitable
+from contextlib import suppress
 from types import TracebackType
 from typing import Any, Optional, Protocol, TYPE_CHECKING
 
@@ -36,6 +37,12 @@ from .exception_translator import (
 )
 
 _monotonic = time.monotonic
+
+
+def _acquire_timeout_error(message: str) -> OperationalError:
+    error = OperationalError("Async operation failed", message)
+    setattr(error, "pool_reason", "AcquireTimeout")
+    return error
 
 
 class _AccessToken(Protocol):
@@ -135,16 +142,14 @@ class _AsyncConnection:
             client_context_dict = build_async_connection_context(connection_str, timeout)
             py_core = load_py_core()
             native_options: dict[str, Any] = {"token_provider": token_provider}
-            remaining: float | None = None
+            deadline: float | None = None
             if budget is not None:
-                remaining = budget - (_monotonic() - started)
+                deadline = started + budget
+                remaining = deadline - _monotonic()
                 if remaining <= 0:
-                    error = OperationalError(
-                        "Async operation failed",
-                        "Async connection acquisition timed out during Python preparation",
+                    raise _acquire_timeout_error(
+                        "Async connection acquisition timed out during Python preparation"
                     )
-                    setattr(error, "pool_reason", "AcquireTimeout")
-                    raise error
                 native_options["acquire_timeout"] = remaining
             if pool is not None:
                 native_options["pool"] = pool._native_pool
@@ -157,19 +162,21 @@ class _AsyncConnection:
                 autocommit=autocommit,
                 **native_options,
             )
-            try:
-                py_core_async_connection = (
-                    await connect
-                    if remaining is None
-                    else await asyncio.wait_for(connect, timeout=remaining)
-                )
-            except asyncio.TimeoutError as native_error:
-                error = OperationalError(
-                    "Async operation failed",
-                    "Async connection acquisition timed out",
-                )
-                setattr(error, "pool_reason", "AcquireTimeout")
-                raise error from native_error
+            if deadline is None:
+                py_core_async_connection = await connect
+            else:
+                try:
+                    py_core_async_connection = await asyncio.wait_for(
+                        connect, timeout=max(0.0, deadline - _monotonic())
+                    )
+                except asyncio.TimeoutError as native_error:
+                    raise _acquire_timeout_error(
+                        "Async connection acquisition timed out"
+                    ) from native_error
+                if _monotonic() > deadline:
+                    with suppress(Exception):
+                        await py_core_async_connection.close()
+                    raise _acquire_timeout_error("Async connection acquisition timed out")
         logger.debug("AsyncConnection.connect: connected")
         return cls(py_core_async_connection)
 

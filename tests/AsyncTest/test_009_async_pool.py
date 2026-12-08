@@ -9,6 +9,7 @@ import pytest
 
 from mssql_python import InterfaceError, OperationalError
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
 
 
@@ -83,11 +84,11 @@ async def test_pooled_connect_forwards_native_pool_and_remaining_deadline():
         ),
         patch(
             "mssql_python.async_query.async_connection._monotonic",
-            side_effect=(100.0, 103.0),
+            side_effect=(100.0, 103.0, 104.0, 105.0),
         ),
     ):
         connection = await _AsyncConnection.connect(
-            "Server=localhost;Database=example",
+            "Server=test-server.example.invalid;Database=example",
             pool=pool,
             isolation_level="SNAPSHOT",
         )
@@ -95,7 +96,7 @@ async def test_pooled_connect_forwards_native_pool_and_remaining_deadline():
     assert connection._py_core_async_connection is native_connection
     native_connect.assert_awaited_once_with(
         {
-            "server": "localhost",
+            "server": "test-server.example.invalid",
             "database": "example",
             "application_name": "MSSQL-Python",
         },
@@ -126,7 +127,7 @@ async def test_python_preparation_consumes_the_acquisition_deadline():
         ),
     ):
         with pytest.raises(OperationalError) as caught:
-            await _AsyncConnection.connect("Server=localhost", pool=pool)
+            await _AsyncConnection.connect("Server=test-server.example.invalid", pool=pool)
 
     assert caught.value.pool_reason == "AcquireTimeout"
     backend.PyAsyncConnection.connect.assert_not_called()
@@ -146,7 +147,7 @@ async def test_outer_deadline_covers_native_connect_delivery():
     ):
         with pytest.raises(OperationalError) as caught:
             await _AsyncConnection.connect(
-                "Server=localhost",
+                "Server=test-server.example.invalid",
                 acquire_timeout=0.01,
             )
 
@@ -154,9 +155,62 @@ async def test_outer_deadline_covers_native_connect_delivery():
 
 
 @pytest.mark.asyncio
+async def test_synchronous_native_setup_consumes_the_acquisition_deadline():
+    pending = asyncio.get_running_loop().create_future()
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=Mock(return_value=pending)))
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 101.0, 111.0),
+        ),
+    ):
+        with pytest.raises(OperationalError) as caught:
+            await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    "Server=test-server.example.invalid",
+                    acquire_timeout=10,
+                ),
+                timeout=1,
+            )
+
+    assert caught.value.pool_reason == "AcquireTimeout"
+    assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_late_delivered_connection_is_released_before_timeout():
+    native_connection = Mock(close=AsyncMock())
+    backend = SimpleNamespace(
+        PyAsyncConnection=SimpleNamespace(connect=AsyncMock(return_value=native_connection))
+    )
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 101.0, 102.0, 111.0),
+        ),
+    ):
+        with pytest.raises(OperationalError) as caught:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                acquire_timeout=10,
+            )
+
+    assert caught.value.pool_reason == "AcquireTimeout"
+    native_connection.close.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
 async def test_connect_rejects_non_pool_object():
     with pytest.raises(TypeError, match="pool must be an _AsyncPool or None"):
-        await _AsyncConnection.connect("Server=localhost", pool=object())
+        await _AsyncConnection.connect("Server=test-server.example.invalid", pool=object())
 
 
 @pytest.mark.asyncio
@@ -164,7 +218,7 @@ async def test_connect_rejects_non_pool_object():
 async def test_connect_rejects_invalid_acquire_timeout(value):
     with pytest.raises(InterfaceError, match="finite positive"):
         await _AsyncConnection.connect(
-            "Server=localhost",
+            "Server=test-server.example.invalid",
             acquire_timeout=value,
         )
 
@@ -178,7 +232,7 @@ async def test_native_pool_reuses_and_resets_sql_session(async_connection_string
             autocommit=True,
             pool=pool,
         )
-        first_spid = await _scalar(first, "SELECT @@SPID")
+        first_connection_id = await _physical_connection_id(first)
         cursor = first.cursor()
         await cursor.execute(
             "CREATE TABLE #pool_probe (id int); INSERT INTO #pool_probe VALUES (1)",
@@ -192,15 +246,12 @@ async def test_native_pool_reuses_and_resets_sql_session(async_connection_string
             autocommit=True,
             pool=pool,
         )
-        second_spid = await _scalar(second, "SELECT @@SPID")
-        temp_table_count = await _scalar(
-            second,
-            "SELECT COUNT(*) FROM tempdb.sys.tables WHERE name LIKE '#pool_probe%'",
-        )
+        second_connection_id = await _physical_connection_id(second)
+        probe = await _scalar(second, "SELECT OBJECT_ID('tempdb..#pool_probe')")
         await second.close()
 
-        assert second_spid == first_spid
-        assert temp_table_count == 0
+        assert second_connection_id == first_connection_id
+        assert probe is None
     finally:
         await pool.aclose()
 
@@ -290,20 +341,12 @@ async def test_zero_idle_timeout_discards_returned_connection(async_connection_s
         idle_timeout=0,
     )
     first = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
-    first_connection_id = await _scalar(
-        first,
-        "SELECT CONVERT(varchar(36), connection_id) "
-        "FROM sys.dm_exec_connections WHERE session_id = @@SPID",
-    )
+    first_connection_id = await _physical_connection_id(first)
     await first.close()
 
     second = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
     try:
-        second_connection_id = await _scalar(
-            second,
-            "SELECT CONVERT(varchar(36), connection_id) "
-            "FROM sys.dm_exec_connections WHERE session_id = @@SPID",
-        )
+        second_connection_id = await _physical_connection_id(second)
         assert second_connection_id != first_connection_id
     finally:
         await second.close()
@@ -479,11 +522,7 @@ async def test_closed_cursor_does_not_retain_last_pooled_lease(async_connection_
 async def test_cancelled_execute_discards_pooled_session(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
     first = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
-    first_connection_id = await _scalar(
-        first,
-        "SELECT CONVERT(varchar(36), connection_id) "
-        "FROM sys.dm_exec_connections WHERE session_id = @@SPID",
-    )
+    first_connection_id = await _physical_connection_id(first)
     cursor = first.cursor()
     execute = asyncio.create_task(
         cursor.execute("WAITFOR DELAY '00:00:02'; SELECT 1", use_prepare=False)
@@ -499,11 +538,7 @@ async def test_cancelled_execute_discards_pooled_session(async_connection_string
 
     second = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
     try:
-        second_connection_id = await _scalar(
-            second,
-            "SELECT CONVERT(varchar(36), connection_id) "
-            "FROM sys.dm_exec_connections WHERE session_id = @@SPID",
-        )
+        second_connection_id = await _physical_connection_id(second)
         assert second_connection_id != first_connection_id
     finally:
         await second.close()
@@ -524,6 +559,102 @@ async def test_concurrent_close_returns_one_reusable_lease(async_connection_stri
         await pool.aclose()
 
 
+class GatedNativeOperation:
+    """Native awaitable whose cancellation settlement blocks until released."""
+
+    def __init__(self, cursor):
+        self.cursor = cursor
+        self.started = asyncio.Event()
+        self.settling = asyncio.Event()
+        self.release = asyncio.Event()
+        self.settled = False
+
+    def __await__(self):
+        return self._run().__await__()
+
+    async def _run(self):
+        self.cursor.description = [("new_value", int, None, None, None, None, True)]
+        self.started.set()
+        await asyncio.Event().wait()
+
+    async def _cancel_and_settle(self):
+        self.settling.set()
+        await self.release.wait()
+        self.settled = True
+
+
+class SettlingNativeCursor:
+    description = [("old_value", int, None, None, None, None, True)]
+    rowcount = -1
+
+    def __init__(self):
+        self.operation = GatedNativeOperation(self)
+
+    def execute(self, *_args, **_kwargs):
+        return self.operation
+
+    def executemany(self, *_args, **_kwargs):
+        return self.operation
+
+    def fetchone(self):
+        return self.operation
+
+    def fetchmany(self, *_args):
+        return self.operation
+
+    def fetchall(self):
+        return self.operation
+
+    def nextset(self):
+        return self.operation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "expected_description"),
+    (
+        ("execute", "new_value"),
+        ("executemany", "new_value"),
+        ("fetchone", None),
+        ("fetchmany", None),
+        ("fetchall", None),
+        ("nextset", "new_value"),
+    ),
+)
+async def test_repeated_cancellation_waits_for_native_settlement(operation, expected_description):
+    native = SettlingNativeCursor()
+    cursor = _AsyncCursor(native)
+    cursor._initialize_result_metadata()
+    cursor._record_fetch(cursor._result_generation, 3, False)
+    calls = {
+        "execute": lambda: cursor.execute("SELECT 1"),
+        "executemany": lambda: cursor.executemany("SELECT ?", [(1,)]),
+        "fetchone": cursor.fetchone,
+        "fetchmany": lambda: cursor.fetchmany(2),
+        "fetchall": cursor.fetchall,
+        "nextset": cursor.nextset,
+    }
+    task = asyncio.create_task(calls[operation]())
+    await asyncio.wait_for(native.operation.started.wait(), 1)
+
+    task.cancel()
+    await asyncio.wait_for(native.operation.settling.wait(), 1)
+    task.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done()
+
+    native.operation.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert native.operation.settled
+    assert cursor.rowcount == -1
+    description = cursor.description
+    assert (description[0][0] if description else None) == expected_description
+    assert cursor._result_ready.is_set()
+
+
 async def _scalar(connection, operation):
     cursor = connection.cursor()
     try:
@@ -532,3 +663,20 @@ async def _scalar(connection, operation):
         return row[0]
     finally:
         await cursor.close()
+
+
+async def _physical_connection_id(connection):
+    try:
+        return await _scalar(
+            connection,
+            "SELECT CONVERT(nvarchar(36), connection_id) "
+            "FROM sys.dm_exec_connections "
+            "WHERE session_id = @@SPID AND parent_connection_id IS NULL",
+        )
+    except Exception as error:
+        if "permission" in str(error).lower():
+            # Return the lease so the caller's pool shutdown does not mask the skip.
+            with suppress(Exception):
+                await connection.close()
+            pytest.skip("requires VIEW SERVER STATE to read sys.dm_exec_connections")
+        raise

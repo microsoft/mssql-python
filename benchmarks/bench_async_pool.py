@@ -22,7 +22,7 @@ def percentile(samples: list[float], value: float) -> float:
 
 def report(name: str, samples: list[float]) -> None:
     print(
-        f"{name:28} count={len(samples):5d} "
+        f"{name:32} count={len(samples):5d} "
         f"median={statistics.median(samples):8.3f} ms "
         f"p95={percentile(samples, 0.95):8.3f} ms "
         f"p99={percentile(samples, 0.99):8.3f} ms"
@@ -53,13 +53,15 @@ async def run_async(
         max_waiting=concurrency,
     )
 
-    async def pooled() -> None:
-        connection = await _AsyncConnection.connect(
+    async def acquire() -> _AsyncConnection:
+        return await _AsyncConnection.connect(
             connection_string,
             autocommit=True,
             pool=pool,
         )
-        await connection.close()
+
+    async def pooled() -> None:
+        await (await acquire()).close()
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FutureWarning)
@@ -72,8 +74,10 @@ async def run_async(
         async def contended() -> float:
             await ready.wait()
             started = time.perf_counter()
-            await pooled()
-            return (time.perf_counter() - started) * 1000
+            connection = await acquire()
+            elapsed = (time.perf_counter() - started) * 1000
+            await connection.close()
+            return elapsed
 
         tasks = [asyncio.create_task(contended()) for _ in range(concurrency)]
         ready.set()
@@ -82,7 +86,7 @@ async def run_async(
 
     report("async direct connect/close", direct_samples)
     report("async pooled hit/reset/return", pooled_samples)
-    report(f"async contention max={max_size}", contention_samples)
+    report(f"async contended acquire max={max_size}", contention_samples)
 
 
 def run_sync(connection_string: str, iterations: int) -> None:
