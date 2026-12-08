@@ -18,6 +18,22 @@ scripts and from the runtime profiler. See
 [`eng/profiler_benchmarks/README.md`](../eng/profiler_benchmarks/README.md).
 Their reviewer-facing output is the impact-first **PR Performance Report**.
 
+### 4. `bench_async_pool.py` - Async Connection Pooling
+
+Measures synchronous pooled connect/close, direct async connect/close, warmed
+async pool hits (including reset and return cleanup), and contended acquisition
+latency.
+
+```bash
+DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;******;Encrypt=no" \
+  python benchmarks/bench_async_pool.py \
+  --iterations 100 --concurrency 100 --max-size 10
+```
+
+The output reports median, p95, and p99 wall-clock latency in milliseconds.
+Record the OS, Python version, native runtime version, SQL Server topology, and
+command line whenever results are used as qualification evidence.
+
 ## Why Benchmarks?
 - To measure the efficiency of `pyodbc` and `mssql_python` in handling database operations.
 - To identify performance bottlenecks and optimize database interactions.
