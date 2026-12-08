@@ -100,6 +100,27 @@ bulk copy, or optional features across the full matrix. Validate-only success do
 authorize production publication.
 
 ## Key Features
+
+### Registered application identity
+
+The Microsoft ODBC path automatically identifies connections as Python using
+`SQL_COPT_SS_REGISTERED_APPLICATION`. This requires a native Microsoft ODBC build
+supporting User Agent V2. The currently pinned 18.6 runtime rejects this attribute;
+local testing requires an isolated supporting build. Upgrade the ODBC package pin
+to a supporting release before publishing this change.
+
+Django and SQLAlchemy integrations can pass `SQL_REGISTERED_APPLICATION_PYTHON_DJANGO`
+or `SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY` in `attrs_before`, respectively.
+Explicit unsigned 16-bit integer IDs, including `SQL_REGISTERED_APPLICATION_UNKNOWN`
+(`0`), override the Python default. Different IDs use separate pools while preserving
+authentication isolation. IDs cannot be changed after login. A rejected setting
+raises an error rather than reconnecting without it.
+
+Customer connection code and `APP` / `Application Name` behavior are unchanged.
+Framework-specific identification requires an updated backend/dialect. Rust-backed
+async, bulk copy, and the alternate `mssql-odbc` provider are not covered; explicit
+registered identity on that provider raises `NotSupportedError`.
+
 ### Supported Platforms
  
 Windows, MacOS and Linux (manylinux - Debian, Ubuntu, RHEL, SUSE (x64 only) & musllinux - Alpine)

@@ -28,6 +28,9 @@ def connect(
         autocommit (bool): If True, causes a commit to be performed after each SQL statement.
         attrs_before (dict, optional): A dictionary of connection attributes to set before
                                       connecting.
+            With a supporting Microsoft ODBC runtime, the registered application ID defaults
+            to ``SQL_REGISTERED_APPLICATION_PYTHON``. Integrations can override it with
+            ``SQL_COPT_SS_REGISTERED_APPLICATION`` and an integer from 0 through 65535.
         timeout (int): Login (connection-attempt) timeout in seconds. 0 (default)
             uses the driver default. This bounds the login/network handshake (via
             SQL_ATTR_LOGIN_TIMEOUT), not query execution — it is distinct from the

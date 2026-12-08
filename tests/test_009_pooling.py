@@ -60,6 +60,136 @@ def _run_in_subprocess(body: str, conn_str: str) -> None:
         )
 
 
+def test_registered_application_physical_pool_isolation(conn_str):
+    if not conn_str:
+        pytest.skip("Requires SQL Server and a User Agent V2 ODBC runtime")
+    _run_in_subprocess(
+        """
+        import os
+        import sys
+        import mssql_python as ms
+
+        ms.pooling(max_size=5)
+        attribute = ms.SQL_COPT_SS_REGISTERED_APPLICATION
+        retained = []
+
+        def acquire(application_id):
+            options = {} if application_id is None else {
+                "attrs_before": {attribute: application_id}
+            }
+            conn = ms.connect(os.environ["DB_CONNECTION_STRING"], **options)
+            with conn.cursor() as cursor:
+                try:
+                    row = cursor.execute(
+                        "SELECT CONVERT(nvarchar(36), connection_id) "
+                        "FROM sys.dm_exec_connections "
+                        "WHERE session_id = @@SPID AND parent_connection_id IS NULL"
+                    ).fetchone()
+                except ms.ProgrammingError as exc:
+                    if "permission" in str(exc).lower():
+                        sys.stderr.write("Requires permission to read sys.dm_exec_connections")
+                        sys.exit(77)
+                    raise
+                assert row is not None
+                session = row[0]
+            return conn, session
+
+        first, python_session = acquire(None)
+        first.close()
+        explicit, same_session = acquire(1)
+        assert python_session == same_session
+        retained.append(explicit)
+        sessions = {same_session}
+        for application_id in (0, 3, 6):
+            conn, session = acquire(application_id)
+            assert session not in sessions
+            sessions.add(session)
+            conn.close()
+            again, again_session = acquire(application_id)
+            assert again_session == session
+            retained.append(again)
+        for conn in retained:
+            conn.close()
+        """,
+        str(conn_str),
+    )
+
+
+def test_registered_application_preserves_clean_pool_fast_path(conn_str):
+    from mssql_python import ddbc_bindings
+
+    if not hasattr(ddbc_bindings, "profiling"):
+        pytest.skip("Requires a profiling-enabled native build")
+    _run_in_subprocess(
+        """
+        import os
+        import mssql_python as ms
+        from mssql_python import ddbc_bindings
+
+        ms.pooling(max_size=2)
+        profiling = ddbc_bindings.profiling
+        for application_id, extra_attrs, sanitizations in (
+            (None, {}, 1), (0, {}, 1), (3, {}, 1), (6, {}, 1),
+            (65535, {ms.SQL_ATTR_PACKET_SIZE: 4096}, 4),
+        ):
+            attrs = dict(extra_attrs)
+            if application_id is not None:
+                attrs[ms.SQL_COPT_SS_REGISTERED_APPLICATION] = application_id
+            profiling.reset()
+            profiling.enable()
+            try:
+                for _ in range(4):
+                    conn = ms.connect(
+                        os.environ["DB_CONNECTION_STRING"],
+                        attrs_before=attrs, autocommit=True
+                    )
+                    conn.close()
+            finally:
+                profiling.disable()
+            stats = profiling.get_stats()
+            assert stats["ddbc::Connection::connect"]["calls"] == 1
+            assert stats["ddbc::Connection::prepareForPool::sanitize"]["calls"] == sanitizations
+            assert stats.get("ddbc::Connection::prepareForPool::clean", {}).get(
+                "calls", 0
+            ) == 4 - sanitizations
+        """,
+        str(conn_str),
+    )
+
+
+def test_registered_application_native_failure_stops_before_login(conn_str):
+    from mssql_python import ddbc_bindings
+
+    if not hasattr(ddbc_bindings, "profiling"):
+        pytest.skip("Requires a profiling-enabled native build")
+    _run_in_subprocess(
+        """
+        import os
+        import pytest
+        from mssql_python import ddbc_bindings, SQL_COPT_SS_REGISTERED_APPLICATION
+
+        profiling = ddbc_bindings.profiling
+        for invalid_value in (-1, 65536, "invalid"):
+            profiling.reset()
+            profiling.enable()
+            try:
+                with pytest.raises(RuntimeError, match="Failed to set attribute 1406 before connect"):
+                    ddbc_bindings.Connection(
+                        os.environ["DB_CONNECTION_STRING"], False,
+                        {SQL_COPT_SS_REGISTERED_APPLICATION: invalid_value}, "", None
+                    )
+            finally:
+                profiling.disable()
+            stats = profiling.get_stats()
+            assert stats["ddbc::Connection::connect"]["calls"] == 1
+            assert stats.get("ddbc::Connection::connect::SQLDriverConnect_call", {}).get(
+                "calls", 0
+            ) == 0
+        """,
+        str(conn_str),
+    )
+
+
 import statistics
 from mssql_python import connect, pooling
 from mssql_python.pooling import PoolingManager

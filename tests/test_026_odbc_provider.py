@@ -13,11 +13,14 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 import mssql_python
 import mssql_python_odbc
+from mssql_python import connect
+from mssql_python.exceptions import DatabaseError, NotSupportedError, ProgrammingError
 from mssql_python.odbc_provider import (
     NATIVE_PROVIDER_ENV_VAR,
     PROVIDER_MSODBCSQL18,
@@ -38,6 +41,104 @@ def _reset_provider(monkeypatch):
 def test_default_is_msodbcsql18():
     assert ProviderManager.effective() == PROVIDER_MSODBCSQL18
     assert ProviderManager.resolve() == PROVIDER_MSODBCSQL18
+
+
+@pytest.mark.parametrize("application_id", [None, 0, 1, 3, 6, 65535])
+def test_registered_application_forwarding(application_id):
+    attribute = mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION
+    caller_attrs = {mssql_python.SQL_ATTR_LOGIN_TIMEOUT: 12}
+    if application_id is not None:
+        caller_attrs[attribute] = application_id
+    original = caller_attrs.copy()
+    expected = 1 if application_id is None else application_id
+    with (
+        patch(
+            "mssql_python.connection.ProviderManager.ensure_available", return_value="msodbcsql18"
+        ),
+        patch("mssql_python.connection.ddbc_bindings.Connection") as native,
+    ):
+        with connect("Server=test;Database=testdb", attrs_before=caller_attrs) as connection:
+            args = native.call_args.args
+            assert args[2][attribute] == expected
+            assert args[2][mssql_python.SQL_ATTR_LOGIN_TIMEOUT] == 12
+            assert args[3] == connection.connection_str + f"\x00ua_app:{expected}"
+            assert caller_attrs == original
+            with pytest.raises(ProgrammingError, match="before connection"):
+                connection.set_attr(attribute, expected)
+
+
+@pytest.mark.parametrize("application_id", [-1, 65536, True, False, "3", 3.0, b"3", None])
+def test_registered_application_invalid_before_auth(application_id):
+    with (
+        patch("mssql_python.connection.get_auth_token_info") as auth,
+        patch("mssql_python.connection.ddbc_bindings.Connection") as native,
+        patch("mssql_python.connection.ProviderManager.ensure_available") as provider,
+    ):
+        with pytest.raises(ProgrammingError, match="registered application"):
+            connect(
+                "Server=test;Authentication=ActiveDirectoryMSI",
+                attrs_before={mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION: application_id},
+            )
+        auth.assert_not_called()
+        native.assert_not_called()
+        provider.assert_not_called()
+
+
+def test_registered_application_alternate_provider():
+    attribute = mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION
+    with (
+        patch("mssql_python.connection.ProviderManager.effective", return_value="mssql-odbc"),
+        patch(
+            "mssql_python.connection.ProviderManager.ensure_available", return_value="mssql-odbc"
+        ),
+        patch("mssql_python.connection.ddbc_bindings._set_odbc_provider"),
+        patch("mssql_python.connection.ddbc_bindings.Connection") as native,
+    ):
+        with pytest.raises(NotSupportedError, match="Registered application"):
+            connect("Server=test", attrs_before={attribute: 3})
+        native.assert_not_called()
+        with connect("Server=test"):
+            assert attribute not in native.call_args.args[2]
+            assert native.call_args.args[3] == ""
+
+
+def test_registered_application_failure_is_not_retried_without_identity():
+    with (
+        patch(
+            "mssql_python.connection.ProviderManager.ensure_available", return_value="msodbcsql18"
+        ),
+        patch(
+            "mssql_python.connection.ddbc_bindings.Connection",
+            side_effect=RuntimeError("HY092 unsupported attribute"),
+        ) as native,
+    ):
+        with pytest.raises((DatabaseError, RuntimeError), match="unsupported attribute"):
+            connect("Server=test")
+        assert native.call_count == 1
+        assert native.call_args.args[2][mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION] == 1
+
+
+def test_registered_application_rechecks_provider_after_authentication():
+    from mssql_python.auth import TokenInfo
+
+    with (
+        patch("mssql_python.connection.ProviderManager.effective", return_value="msodbcsql18"),
+        patch(
+            "mssql_python.connection.ProviderManager.ensure_available", return_value="mssql-odbc"
+        ),
+        patch(
+            "mssql_python.connection.get_auth_token_info",
+            return_value=TokenInfo(b"test-token", 1893456000),
+        ) as auth,
+        patch("mssql_python.connection.ddbc_bindings.Connection") as native,
+    ):
+        with pytest.raises(NotSupportedError, match="Registered application"):
+            connect(
+                "Server=test;Authentication=ActiveDirectoryDefault",
+                attrs_before={mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION: 3},
+            )
+        auth.assert_called_once()
+        native.assert_not_called()
 
 
 def test_env_var_selects_provider(monkeypatch):
