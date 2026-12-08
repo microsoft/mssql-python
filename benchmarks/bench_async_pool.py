@@ -109,7 +109,7 @@ async def run_queue_matrix(
     expected drain window, so cancellations land while queued, around
     assignment, and while holding a connection.
     """
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # DevSkim: ignore DS148264 - reproducible benchmark timing
     print(
         f"{'max_waiting':>11} {'callers':>7} {'cancel':>6} {'done':>5} {'cxl_wait':>8} "
         f"{'cxl_hold':>8} {'timeout':>7} {'full':>5} {'other':>5} {'conn/s':>8} "

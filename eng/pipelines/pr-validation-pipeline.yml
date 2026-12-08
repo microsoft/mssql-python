@@ -1176,7 +1176,7 @@ jobs:
   # queue/cancellation matrix) on one leg; hosted-agent numbers are not evidence.
   - script: |
       export SQLSERVER_IP=$(docker inspect sqlserver-$(distroName) --format='{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
-      export DB_CONNECTION_STRING="Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=$DB_PASSWORD;TrustServerCertificate=yes"
+      export DB_CONNECTION_STRING="Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=$DB_PASSWORD;TrustServerCertificate=yes" # DevSkim: ignore DS114352 - local CI container
       docker exec \
         -e DB_CONNECTION_STRING \
         test-container-$(distroName) bash -c "
