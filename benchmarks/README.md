@@ -22,8 +22,8 @@ Their reviewer-facing output is the impact-first **PR Performance Report**.
 
 Measures synchronous pooled connect/close, direct async connect/close, warmed
 async pool hits (including reset and return cleanup), and contended acquisition
-latency. Contended samples stop timing once `connect()` returns, so a borrower's
-own reset and return cleanup is not counted as acquisition latency.
+latency. Contended samples time the pooled `connect()`, so they include queueing
+and checkout reset; the timer stops before the borrower's own return cleanup.
 
 ```bash
 DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;******;Encrypt=no" \

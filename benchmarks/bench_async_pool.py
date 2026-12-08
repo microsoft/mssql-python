@@ -153,12 +153,13 @@ async def run_queue_matrix(
                             )
                         ] += 1
                         return
-                    waits.append((time.perf_counter() - started) * 1000)
+                    waited = (time.perf_counter() - started) * 1000
                     acquired.add(index)
                     try:
                         await asyncio.sleep(hold_ms / 1000)
                     finally:
                         await connection.close()
+                    waits.append(waited)
                     outcomes["done"] += 1
 
                 tasks = [asyncio.create_task(caller(index)) for index in range(callers)]

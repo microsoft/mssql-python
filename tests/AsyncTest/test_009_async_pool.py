@@ -1160,7 +1160,8 @@ async def test_connection_option_changes_partition_physical_reuse(
     options = variant(params) if callable(variant) else variant
     if "database" in options:
         _skip_on_azure_sql_database(async_connection_string, "cannot connect to tempdb")
-    if options and all(params.get(key) == value for key, value in options.items()):
+    current = {_canonical_key(key): value for key, value in params.items()}
+    if options and all(current.get(_canonical_key(key)) == value for key, value in options.items()):
         pytest.skip("connection string already uses the variant value")
     variant_string = _with_options(async_connection_string, **options)
     pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5)
@@ -1560,8 +1561,31 @@ async def _pool_table(connection_string):
 
 def _with_options(connection_string, **options):
     params = _ConnectionStringParser()._parse(connection_string)
-    params.update({key.lower(): str(value) for key, value in options.items()})
+    for key, value in options.items():
+        canonical = _canonical_key(key)
+        params = {name: kept for name, kept in params.items() if _canonical_key(name) != canonical}
+        params[key.lower()] = str(value)
     return _ConnectionStringBuilder(params).build()
+
+
+def _canonical_key(key):
+    return _ConnectionStringParser.normalize_key(key) or key.lower()
+
+
+def test_with_options_replaces_existing_synonyms():
+    rebuilt = _with_options(
+        "Addr=old-host;Packet Size=4096;APP=old;UID=user",
+        server="new-host",
+        packetsize="8192",
+        app="new",
+    )
+    params = _ConnectionStringParser()._parse(rebuilt)
+    assert {_canonical_key(key): value for key, value in params.items()} == {
+        "Server": "new-host",
+        "PacketSize": "8192",
+        "APP": "new",
+        "UID": "user",
+    }
 
 
 def _skip_on_azure_sql_database(connection_string, reason):
