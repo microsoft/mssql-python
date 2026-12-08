@@ -79,6 +79,18 @@ class AsyncCoreCursor(Protocol):
     async def nextset(self) -> bool: ...
     async def close(self) -> None: ...
 
+class AsyncCorePool(Protocol):
+    def enable(self) -> None: ...
+    def disable(self) -> None: ...
+    async def aclose(self) -> None: ...
+    async def __aenter__(self) -> AsyncCorePool: ...
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None: ...
+
 class AsyncCoreConnection(Protocol):
     timeout: int
     @property
@@ -93,6 +105,9 @@ class AsyncCoreConnection(Protocol):
         autocommit: bool = False,
         *,
         token_provider: AsyncTokenProvider | None = None,
+        pool: AsyncCorePool | None = None,
+        acquire_timeout: float | None = None,
+        isolation_level: str | None = None,
     ) -> AsyncCoreConnection: ...
     def cursor(self) -> AsyncCoreCursor: ...
     async def commit(self) -> None: ...
@@ -114,3 +129,4 @@ class PyCoreModule(Protocol):
     PyCoreCursor: type[CoreCursor]
     PyAsyncConnection: type[AsyncCoreConnection]
     PyAsyncCursor: type[AsyncCoreCursor]
+    _AsyncPool: type[AsyncCorePool]

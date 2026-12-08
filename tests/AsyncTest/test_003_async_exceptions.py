@@ -55,11 +55,13 @@ def test_translation_preserves_native_diagnostic_attributes():
     native_error = getattr(mssql_py_core, "DatabaseError")("query failed")
     native_error.sql_errors = [{"number": 50001}]
     native_error.info_messages = [{"message": "notice"}]
+    native_error.pool_reason = "AcquireTimeout"
 
     translated = cast(Any, translate_py_core_exception(native_error))
 
     assert translated.sql_errors == native_error.sql_errors
     assert translated.info_messages == native_error.info_messages
+    assert translated.pool_reason == native_error.pool_reason
 
 
 @pytest.mark.parametrize(
