@@ -47,6 +47,11 @@ struct __attribute__((visibility("hidden"))) TableParamState;
 struct TableParamState;
 #endif
 
+struct JsonOutputBinding {
+    std::vector<SQLWCHAR> text;
+    SQLLEN indicator = SQL_NULL_DATA;
+};
+
 // This struct is shared between C++ & Python code.
 // Suppress -Wattributes warning for ParamInfo struct
 // The warning is triggered because pybind11 handles visibility attributes automatically,
@@ -73,6 +78,7 @@ struct ParamInfo {
     py::object dataPtr;
     Py_ssize_t utf16Len = 0;  // UTF-16 code unit count for string params
     std::shared_ptr<VectorBinding> vectorBinding;
+    std::shared_ptr<JsonOutputBinding> jsonOutputBinding;
 };
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
