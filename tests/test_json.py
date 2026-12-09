@@ -143,9 +143,11 @@ def test_deferred_backends_reject_json():
 
 
 @pytest.mark.parametrize("parameters", [(Json({}),), ([Json({})],), ({"doc": Json({})},)])
-def test_async_json_is_rejected_before_core_execute(parameters):
+def test_async_json_is_rejected_before_core_execute(parameters, monkeypatch):
     from mssql_python.async_query.async_execute import execute
+    from mssql_python.async_query import _native
 
+    monkeypatch.setattr(_native, "load_py_core", lambda: SimpleNamespace())
     core = Mock()
     cursor = SimpleNamespace(_py_core_async_cursor=core)
     with pytest.raises(NotSupportedError, match="async"):
@@ -181,9 +183,11 @@ def test_sync_json_name_does_not_replace_async_symbol(monkeypatch):
         _AsyncCursor.setinputsizes(cursor, [SQL_JSON])
 
 
-def test_async_json_batch_guard_preserves_iterator_boundary():
+def test_async_json_batch_guard_preserves_iterator_boundary(monkeypatch):
     from mssql_python.async_query.async_execute import executemany
+    from mssql_python.async_query import _native
 
+    monkeypatch.setattr(_native, "load_py_core", lambda: SimpleNamespace())
     consumed = []
 
     def rows():
