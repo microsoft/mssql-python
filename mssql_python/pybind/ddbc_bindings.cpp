@@ -1095,6 +1095,14 @@ static void PrepareParamBuffer(const py::handle& param, ParamInfo& paramInfo,
                 break;
             }
             case SQL_C_WCHAR: {
+                if (paramInfo.jsonOutputBinding) {
+                    auto binding = paramInfo.jsonOutputBinding;
+                    paramBuffers.push_back(binding);
+                    dataPtr = binding->text.data();
+                    bufferLength = CheckedFetchBufferLength(binding->text.size(), sizeof(SQLWCHAR));
+                    strLenOrIndPtr = &binding->indicator;
+                    break;
+                }
                 if (param.is_none() && paramInfo.paramSQLType == SQL_SS_JSON) {
                     dataPtr = nullptr;
                     strLenOrIndPtr = AllocateParamBuffer<SQLLEN>(paramBuffers);
@@ -8734,6 +8742,13 @@ SQLRETURN FetchOne_wrap(SqlHandlePtr StatementHandle, py::list& row,
     return ret;
 }
 
+[[noreturn]] static void ThrowJsonOutputError(const std::string& message) {
+    auto exceptionType = py::module_::import("mssql_python.exceptions").attr("DataError");
+    auto exception = exceptionType(message, "", py::arg("sqlstate") = "22001");
+    PyErr_SetObject(exceptionType.ptr(), exception.ptr());
+    throw py::error_already_set();
+}
+
 py::tuple CallProcedure_wrap(SqlHandlePtr statement, const std::u16string& query,
                              py::list parameters, const py::dict& encodingSettings,
                              py::list messages, const std::string& charEncoding,
@@ -8746,11 +8761,34 @@ py::tuple CallProcedure_wrap(SqlHandlePtr statement, const std::u16string& query
     auto inoutClass = vectorModule.attr("InputOutputParameter");
     std::vector<SQLSMALLINT> directions(parameters.size(), SQL_PARAM_INPUT);
     std::vector<bool> nullInputs(parameters.size(), false);
+    std::vector<std::shared_ptr<JsonOutputBinding>> jsonOutputs(parameters.size());
+    size_t jsonOutputBytes = 0;
     for (size_t i = 0; i < parameters.size(); ++i) {
         auto item = parameters[i];
         if (py::isinstance(item, outputClass)) {
             directions[i] = py::isinstance(item, inoutClass)
                 ? SQL_PARAM_INPUT_OUTPUT : SQL_PARAM_OUTPUT;
+            if (item.attr("sql_type").cast<int>() == SQL_SS_JSON) {
+                // Revalidate mutable wrappers before allocating or executing.
+                outputClass.attr("_check_json_size")(item.attr("size"), item.attr("scale"));
+                const size_t capacity = item.attr("size").cast<size_t>();
+                ReserveNativeParameterBytes(jsonOutputBytes, capacity + 1, sizeof(SQLWCHAR));
+                auto binding = std::make_shared<JsonOutputBinding>();
+                binding->text.resize(capacity + 1);
+                if (directions[i] == SQL_PARAM_INPUT_OUTPUT) {
+                    py::object input = item.attr("_json_input_text")();
+                    if (!input.is_none()) {
+                        auto text = input.cast<std::u16string>();
+                        if (text.size() > capacity)
+                            throw py::value_error("JSON INPUT_OUTPUT initial value exceeds its output size");
+                        std::copy(text.begin(), text.end(), binding->text.begin());
+                        binding->indicator = CheckedFetchBufferLength(text.size(), sizeof(SQLWCHAR));
+                    }
+                }
+                jsonOutputs[i] = std::move(binding);
+                values[i] = py::none();
+                continue;
+            }
             py::object input = item.attr("value");
             if (directions[i] == SQL_PARAM_INPUT_OUTPUT && !input.is_none()) {
                 if (!py::isinstance(input, vectorModule.attr("Vector")))
@@ -8772,6 +8810,12 @@ py::tuple CallProcedure_wrap(SqlHandlePtr statement, const std::u16string& query
     auto infos = DetectParamTypes(values.ptr(), Py_None);
     for (size_t i = 0; i < infos.size(); ++i) {
         infos[i].inputOutputType = directions[i];
+        if (jsonOutputs[i]) {
+            infos[i].paramCType = SQL_C_WCHAR;
+            infos[i].paramSQLType = SQL_SS_JSON;
+            infos[i].columnSize = 0;
+            infos[i].jsonOutputBinding = jsonOutputs[i];
+        }
         if (infos[i].isDAE)
             throw py::value_error("callproc input strings/binary must fit inline parameter limits");
         if (nullInputs[i]) infos[i].vectorBinding->indicator = SQL_NULL_DATA;
@@ -8821,7 +8865,7 @@ py::tuple CallProcedure_wrap(SqlHandlePtr statement, const std::u16string& query
         rc = SQLExecute_ptr(hStmt);
     }
     CheckFetchError(statement, rc);
-    CaptureFetchDiagnostics(hStmt, rc, messages);
+    bool outputTruncated = CaptureFetchDiagnostics(hStmt, rc, messages).value_or(false);
     py::list results;
     while (rc != SQL_NO_DATA) {
         py::list metadata, rows;
@@ -8842,21 +8886,44 @@ py::tuple CallProcedure_wrap(SqlHandlePtr statement, const std::u16string& query
             rc = SQLMoreResults_ptr(hStmt);
         }
         CheckFetchError(statement, rc);
-        CaptureFetchDiagnostics(hStmt, rc, messages);
+        outputTruncated = CaptureFetchDiagnostics(hStmt, rc, messages).value_or(false) ||
+                          outputTruncated;
     }
+    if (jsonOutputBytes && outputTruncated)
+        ThrowJsonOutputError("JSON output parameter exceeds its output size; procedure was not retried");
     py::list output;
     for (size_t i = 0; i < infos.size(); ++i) {
         if (directions[i] == SQL_PARAM_INPUT) {
             output.append(parameters[i]);
+        } else if (jsonOutputs[i]) {
+            const auto& binding = *jsonOutputs[i];
+            if (binding.indicator == SQL_NULL_DATA) {
+                output.append(py::none());
+            } else {
+                const size_t capacityBytes = (binding.text.size() - 1) * sizeof(SQLWCHAR);
+                if (binding.indicator < 0 ||
+                    static_cast<size_t>(binding.indicator) > capacityBytes ||
+                    binding.indicator % sizeof(SQLWCHAR) != 0) {
+                    ThrowJsonOutputError("JSON output parameter " + std::to_string(i + 1) +
+                                         " exceeds its output size or has an invalid length; "
+                                         "procedure was not retried");
+                }
+                output.append(py::cast(dupeSqlWCharAsUtf16Le(
+                    binding.text.data(), binding.indicator / sizeof(SQLWCHAR))));
+            }
         } else {
             auto result = infos[i].vectorBinding->toPython();
-            parameters[i].attr("value") = result;
             output.append(result);
         }
     }
     rc = ResetParamBindings(*statement, hStmt);
     CheckFetchError(statement, rc);
     reset.active = false;
+    for (size_t i = 0; i < infos.size(); ++i) {
+        // JSON policy and publication are handled atomically by Cursor.callproc.
+        if (directions[i] != SQL_PARAM_INPUT && !jsonOutputs[i])
+            parameters[i].attr("value") = output[i];
+    }
     return py::make_tuple(output, results);
 }
 
@@ -9165,6 +9232,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     arrowTestPointers["SQLDescribeParam_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDescribeParam_ptr);
     arrowTestPointers["SQLBindParameter_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLBindParameter_ptr);
     arrowTestPointers["SQLExecute_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLExecute_ptr);
+    arrowTestPointers["SQLMoreResults_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLMoreResults_ptr);
     arrowTestPointers["SQLParamData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLParamData_ptr);
     arrowTestPointers["SQLPutData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLPutData_ptr);
     arrowTestPointers["SQLGetData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLGetData_ptr);

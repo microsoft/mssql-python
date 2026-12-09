@@ -5,11 +5,14 @@ from dataclasses import dataclass
 import math
 import struct
 from numbers import Real
-from typing import Literal, Optional, Union, overload
+from typing import Any, Literal, Optional, TYPE_CHECKING, Union, overload
 
 from . import _optional_types, ddbc_bindings
 from .constants import ConstantsDDBC
 from .exceptions import NotSupportedError
+
+if TYPE_CHECKING:
+    from .json import Json
 
 VectorBaseType = Literal["float32", "float16"]
 _FLOAT32_MAX = 3.4028234663852886e38
@@ -135,25 +138,54 @@ _optional_types.vector_type = Vector
 class OutputParameter:
     """An OUTPUT parameter for callproc(); value is filled before return.
 
-    Takes the same (sql_type, size, scale) triple as setinputsizes(). Only
-    SQL_SS_VECTOR is supported today: size is the dimension count and scale is
-    0 (FLOAT32) or 1 (FLOAT16).
+    SQL_SS_VECTOR uses size as dimensions and scale as 0 (FLOAT32) or 1 (FLOAT16).
+    SQL_JSON uses size as output capacity in UTF-16 code units, excluding the
+    terminator, and requires scale=0. JSON overflow raises DataError after the
+    procedure executes; it is never retried. JSON values follow cursor.json_output.
     """
 
     def __init__(self, sql_type: int, size: int, scale: int = 0) -> None:
-        if sql_type != ConstantsDDBC.SQL_SS_VECTOR.value:
+        if sql_type == ConstantsDDBC.SQL_SS_JSON.value:
+            self._check_json_size(size, scale)
+        elif sql_type == ConstantsDDBC.SQL_SS_VECTOR.value:
+            if isinstance(scale, bool) or scale not in (0, 1):
+                raise ValueError("Vector subtype must be 0 (FLOAT32) or 1 (FLOAT16)")
+            base_type: VectorBaseType = "float16" if scale else "float32"
+            _check_shape(size, base_type)
+        else:
             raise NotSupportedError(
-                driver_error="callproc() output parameters currently support SQL_SS_VECTOR only",
+                driver_error="callproc() output parameters support SQL_SS_VECTOR and SQL_JSON only",
                 ddbc_error="Unsupported output parameter SQL type",
             )
-        if isinstance(scale, bool) or scale not in (0, 1):
-            raise ValueError("Vector subtype must be 0 (FLOAT32) or 1 (FLOAT16)")
-        base_type: VectorBaseType = "float16" if scale else "float32"
-        _check_shape(size, base_type)
         self.sql_type = sql_type
         self.size = size
         self.scale = scale
-        self.value: Optional[Vector] = None
+        self.value: Union[Vector, "Json", str, dict[str, Any], list[Any], None] = None
+
+    @staticmethod
+    def _check_json_size(size: int, scale: int) -> None:
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError("JSON output size must be an integer")
+        if not 1 <= size <= 134217727:
+            raise ValueError("JSON output size must be between 1 and 134217727 UTF-16 code units")
+        if isinstance(scale, bool) or not isinstance(scale, int) or scale != 0:
+            raise ValueError("JSON output scale must be 0")
+
+    def _json_input_text(self) -> Optional[str]:
+        from .json import Json
+
+        value = self.value
+        if value is None:
+            return None
+        if isinstance(value, Json):
+            snapshot = value
+        elif isinstance(value, (str, dict, list)):
+            snapshot = Json(value)
+        else:
+            raise TypeError("JSON INPUT_OUTPUT value must be Json, JSON text, dict, list or None")
+        if snapshot._utf16_length > self.size:
+            raise ValueError("JSON INPUT_OUTPUT initial value exceeds its output size")
+        return snapshot._text
 
     @property
     def dimensions(self) -> int:
@@ -165,14 +197,28 @@ class OutputParameter:
 
 
 class InputOutputParameter(OutputParameter):
-    """An INPUT_OUTPUT parameter whose SQL type is inferred from its initial Vector."""
+    """A Vector, or JSON with an explicit size in UTF-16 code units.
 
-    def __init__(self, value: Vector) -> None:
-        if not isinstance(value, Vector):
-            raise TypeError("InputOutputParameter requires a Vector")
-        super().__init__(
-            ConstantsDDBC.SQL_SS_VECTOR.value,
-            value.dimensions,
-            int(value.base_type == "float16"),
-        )
+    Use Json(...) or None with size=... for JSON, including a typed SQL NULL.
+    """
+
+    def __init__(self, value: Union[Vector, "Json", None], *, size: Optional[int] = None) -> None:
+        if isinstance(value, Vector):
+            if size is not None:
+                raise TypeError("Vector INPUT_OUTPUT size is inferred from its dimensions")
+            super().__init__(
+                ConstantsDDBC.SQL_SS_VECTOR.value,
+                value.dimensions,
+                int(value.base_type == "float16"),
+            )
+        else:
+            from .json import Json
+
+            if value is not None and not isinstance(value, Json):
+                raise TypeError("InputOutputParameter requires a Vector, Json or None")
+            if size is None:
+                raise TypeError("JSON InputOutputParameter requires an explicit size")
+            super().__init__(ConstantsDDBC.SQL_SS_JSON.value, size)
         self.value = value
+        if self.sql_type == ConstantsDDBC.SQL_SS_JSON.value:
+            self._json_input_text()
