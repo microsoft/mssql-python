@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 import gc
+import itertools
 import os
 import re
 import socket
@@ -252,6 +253,80 @@ async def test_cancellation_racing_delivery_returns_the_connection(acquire_timeo
             await task
 
     native_connection.close.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_handled_earlier_cancellation_keeps_deadline_a_timeout():
+    pending = asyncio.get_running_loop().create_future()
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=Mock(return_value=pending)))
+
+    async def cancelled_once_then_connect():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            pass
+        return await _AsyncConnection.connect(
+            "Server=test-server.example.invalid", acquire_timeout=10
+        )
+
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 101.0, 111.0),
+        ),
+    ):
+        task = asyncio.create_task(cancelled_once_then_connect())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(OperationalError) as caught:
+            await task
+
+    assert caught.value.pool_reason == "AcquireTimeout"
+    assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_accepted_caller_cancellation_is_never_reported_as_timeout():
+    loop = asyncio.get_running_loop()
+    outcomes = set()
+    with patch(
+        "mssql_python.async_query.async_connection._monotonic",
+        side_effect=itertools.cycle((100.0, 101.0, 111.0)),
+    ):
+        # Cancel the caller at each loop step around an already-expired budget.
+        for steps in range(8):
+            pending = loop.create_future()
+            backend = SimpleNamespace(
+                PyAsyncConnection=SimpleNamespace(connect=Mock(return_value=pending))
+            )
+            with patch(
+                "mssql_python.async_query.async_connection.load_py_core",
+                return_value=backend,
+            ):
+                task = asyncio.create_task(
+                    _AsyncConnection.connect(
+                        "Server=test-server.example.invalid", acquire_timeout=10
+                    )
+                )
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                accepted = task.cancel()
+                try:
+                    await task
+                    outcome = "connected"
+                except asyncio.CancelledError:
+                    outcome = "cancelled"
+                except OperationalError as error:
+                    outcome = error.pool_reason
+            assert outcome == ("cancelled" if accepted else "AcquireTimeout"), steps
+            assert pending.cancelled() or not backend.PyAsyncConnection.connect.called
+            outcomes.add(outcome)
+
+    assert outcomes == {"cancelled", "AcquireTimeout"}
 
 
 @pytest.mark.asyncio

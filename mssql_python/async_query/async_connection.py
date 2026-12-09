@@ -50,24 +50,18 @@ async def _release_undelivered(connect: "asyncio.Future[Any]") -> None:
 
 
 async def _await_within(future: "asyncio.Future[Any]", timeout: float) -> Any:
-    # asyncio.wait_for before Python 3.12 returns a result that finished just
-    # before the caller was cancelled, losing the cancellation.
-    expired = False
-
-    def expire() -> None:
-        nonlocal expired
-        expired = future.cancel()
-
-    handle = asyncio.get_running_loop().call_later(timeout, expire)
+    # asyncio.wait never cancels on timeout, so expiry and caller cancellation
+    # stay distinct on every Python version. asyncio.wait_for before 3.12 could
+    # instead return a result that finished just before the caller was cancelled.
     try:
-        return await future
+        done, _ = await asyncio.wait((future,), timeout=timeout)
     except asyncio.CancelledError:
-        cancelling = getattr(asyncio.current_task(), "cancelling", None)
-        if expired and not (cancelling and cancelling()):
-            raise asyncio.TimeoutError from None
+        future.cancel()
         raise
-    finally:
-        handle.cancel()
+    if not done:
+        future.cancel()
+        raise asyncio.TimeoutError
+    return future.result()
 
 
 def _acquire_timeout_error(message: str) -> OperationalError:
