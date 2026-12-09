@@ -549,10 +549,41 @@ ordinary application SQL is not rewritten or retried.
 
 The synchronous `SQL_JSON` constant maps to `SQL_SS_JSON` (`-157`). The existing
 `mssql_python.async_query.SQL_JSON` is a separate Rust-backed symbol; do not pass
-type codes between backends. Async execution does not support `Json`.
+type codes between backends.
 Synchronous TVPs accept `Json` under the
 [native JSON TVP provider requirements](#native-json-columns-in-synchronous-tvps)
 below, which currently require a qualified preview provider.
+
+The internal async cursor can adapt `Json` inputs in `execute()` and `executemany()`
+only with a compatible Rust runtime implementing **JSON snapshot bridge version 1**
+and a native-JSON-capable server. The currently pinned `mssql-python-rs==0.5.0`
+does not implement that bridge: it raises `NotSupportedError` before dispatch.
+An unpublished source-built wheel can be qualified locally; this does not change
+the release pin or make the async API production-ready. Carrier presence alone is
+insufficient: the runtime must declare the scalar/batch dispatch contract.
+
+```python
+from mssql_python import Json
+
+# Existing internal async cursor, compatible core, and JSON-capable server:
+document = Json(' {"items":[1,null]} ')
+await async_cursor.execute("SELECT %(doc)s AS document", {"doc": document})
+row = await async_cursor.fetchone()  # document is text, not a decoded object
+```
+
+Positional values and existing tuple/list/Row normalization are also supported.
+Snapshots are passed as owned native JSON text without another `dumps` or `loads`.
+Bare `None` remains SQL NULL; nested `None` remains JSON null. Results remain text;
+there is no async `json_output` option. Batch input is still consumed and validated
+eagerly before dispatch, not streamed; source errors stop consumption without replay.
+The existing internal async hint `244` retains its dict/list serialization contract
+and can type SQL NULL. A snapshot accepts only no hint or hint `244` with zero or
+omitted size/scale; conflicting hints fail before dispatch. The synchronous `-157`
+hint remains rejected. Public async TVPs are not enabled by this adapter.
+
+Run the opt-in async JSON integration cases with `MSSQL_TEST_ASYNC_JSON=1` only
+against an explicitly provisioned JSON-capable server and compatible core. These
+tests do not require the synchronous ODBC JSON preview provider.
 
 Arrow fetching returns native JSON as `large_string()` text, including with
 `json_output="objects"`; it does not parse documents or produce an extension

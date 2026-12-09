@@ -1,6 +1,9 @@
 import asyncio
+import json
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import pytest
 from uuid import UUID, uuid4
 
@@ -13,8 +16,451 @@ import mssql_python.async_query as async_query
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import async_execute
-from mssql_python import DataError, DatabaseError, OperationalError, ProgrammingError
+from mssql_python import (
+    DataError,
+    DatabaseError,
+    Json,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+)
 from mssql_python.row import Row
+from mssql_python.async_query import _native
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", (False, True))
+@pytest.mark.parametrize("shape", ("positional", "tuple", "list", "row", "named"))
+@pytest.mark.parametrize("kind", ("dict", "list", "text"))
+async def test_json_snapshot_adaptation_preserves_owned_text(monkeypatch, batch, shape, kind):
+    source = {"items": [None, "\U0001f600", "\x00"]}
+    text = ' \n{"key":1,"key":2,"escaped":"\\u0000","astral":"\U0001f600"}\t'
+    dumps = []
+    real_dumps = json.dumps
+
+    def counted_dumps(*args, **kwargs):
+        dumps.append(True)
+        return real_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", counted_dumps)
+    value = Json(source if kind == "dict" else source["items"] if kind == "list" else text)
+    expected = value._text
+    assert len(dumps) == (kind != "text")
+    source["items"].append("changed after snapshot")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("A snapshot must not be parsed or serialized again")
+
+    monkeypatch.setattr(json, "dumps", forbidden)
+    monkeypatch.setattr(json, "loads", forbidden)
+
+    class Snapshot:
+        def __init__(self, text):
+            self.text = text
+
+    monkeypatch.setattr(async_execute, "json_snapshot_factory", lambda: Snapshot)
+    plain = object()
+    values = (value, None, plain)
+    if shape == "list":
+        parameters = list(values)
+    elif shape == "row":
+        parameters = Row(values, {"doc": 0, "null": 1, "plain": 2})
+    elif shape == "named":
+        parameters = dict(zip(("doc", "null", "plain"), values))
+    else:
+        parameters = values
+
+    received = []
+
+    class NativeCursor:
+        description = None
+        rowcount = 0
+
+        async def execute(self, _operation, *args, **_kwargs):
+            received.append(args[0] if shape == "named" else args)
+            await asyncio.sleep(0)
+
+        async def executemany(self, _operation, rows, **_kwargs):
+            received.extend(rows)
+            await asyncio.sleep(0)
+
+    cursor = _AsyncCursor(NativeCursor())
+    if batch:
+        await cursor.executemany("unused", iter([parameters, parameters]))
+    elif shape == "positional":
+        await cursor.execute("unused", *parameters)
+    else:
+        await cursor.execute("unused", parameters)
+    assert len(received) == (2 if batch else 1)
+    for row in received:
+        actual = list(row.values()) if shape == "named" else row
+        assert isinstance(actual[0], Snapshot)
+        assert actual[0].text == expected
+        assert actual[1] is None
+        assert actual[2] is plain
+    assert (parameters["doc"] if shape == "named" else parameters[0]) is value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", (False, True))
+async def test_json_missing_bridge_preserves_previous_result(monkeypatch, batch):
+    monkeypatch.setattr(_native, "load_py_core", lambda: object())
+    consumed = []
+
+    def rows():
+        consumed.append(1)
+        yield (Json({}),)
+        consumed.append(2)
+        yield (Json([]),)
+
+    class NativeCursor:
+        description = [("value", int, None, None, None, None, True)]
+        rowcount = -1
+
+        def execute(self, *_args, **_kwargs):
+            pytest.fail("Missing bridge must reject before execute")
+
+        async def executemany(self, _operation, parameters, **_kwargs):
+            list(parameters)
+            pytest.fail("Missing bridge must reject before dispatch")
+
+        async def fetchone(self):
+            return (42,)
+
+    cursor = _AsyncCursor(NativeCursor())
+    cursor._initialize_result_metadata()
+    description = cursor.description
+    generation = cursor._result_generation
+    with pytest.raises(NotSupportedError, match="JSON snapshot bridge"):
+        if batch:
+            await cursor.executemany("SELECT ?", rows())
+        else:
+            await cursor.execute("SELECT ?", Json({}))
+    assert consumed == ([1] if batch else [])
+    assert cursor.description is description
+    assert cursor._result_generation == generation
+    assert cursor._result_ready.is_set()
+    assert (await cursor.fetchone()).value == 42
+
+
+def test_json_adapter_does_not_infer_or_walk_nested_values(monkeypatch):
+    def forbidden():
+        pytest.fail("Ordinary values must not load a snapshot bridge")
+
+    monkeypatch.setattr(async_execute, "json_snapshot_factory", forbidden)
+    for parameters in (
+        (None, "{}", {"nested": Json({})}),
+        {"doc": {"nested": Json([])}},
+        (type("Pretender", (), {"_text": "{}"})(),),
+    ):
+        assert async_execute._adapt_json_parameters(parameters) is parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", (TypeError("bad snapshot"), StopIteration("bad snapshot")))
+async def test_json_batch_conversion_failure_does_not_truncate_to_success(monkeypatch, failure):
+    consumed = []
+
+    def rows():
+        consumed.append(1)
+        yield (Json({}),)
+        consumed.append(2)
+        yield (Json([]),)
+
+    def factory():
+        raise failure
+
+    monkeypatch.setattr(async_execute, "json_snapshot_factory", factory)
+
+    class NativeCursor:
+        async def executemany(self, _operation, parameters, **_kwargs):
+            list(parameters)
+            pytest.fail("Conversion failure must prevent dispatch")
+
+    cursor = _AsyncCursor(NativeCursor())
+    with pytest.raises(RuntimeError if isinstance(failure, StopIteration) else TypeError) as caught:
+        await cursor.executemany("SELECT ?", rows())
+    if isinstance(failure, StopIteration):
+        assert caught.value.__cause__ is failure  # Coroutine StopIteration follows PEP 479.
+    else:
+        assert caught.value is failure
+    assert consumed == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+@pytest.mark.parametrize("mapped", (False, True))
+@pytest.mark.parametrize(
+    "value",
+    (
+        {"items": [None, True, "\u03bb\U0001f600", "\x00"]},
+        [None, 42, {"v": "\u4e2d"}],
+        ' \n{"key":1,"key":2,"escaped":"\\u0000","number":1.00}\t',
+        {"large": "\u4e2d\U0001f600" * 20000},
+    ),
+)
+async def test_json_native_snapshot_roundtrip(async_json_cursor, use_prepare, mapped, value):
+    cursor = async_json_cursor
+    snapshot = Json(value)
+    expected = json.loads(snapshot._text)
+    if isinstance(value, str):
+        # Compare server normalization separately from exact adapter snapshot tests.
+        await cursor.execute("SELECT CAST(? AS JSON)", value)
+        expected = json.loads((await cursor.fetchone())[0])
+    for reset in (True, False):
+        parameters = {"doc": snapshot} if mapped else (snapshot,)
+        await cursor.execute(
+            "SELECT %(doc)s AS doc" if mapped else "SELECT ? AS doc",
+            parameters,
+            use_prepare=use_prepare,
+            reset_cursor=reset,
+        )
+        row = await cursor.fetchone()
+        assert type(row.doc) is str
+        assert json.loads(row.doc) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+@pytest.mark.parametrize("mapped", (False, True))
+async def test_json_native_batches_and_nulls(async_json_cursor, use_prepare, mapped):
+    cursor = async_json_cursor
+    await cursor.execute("CREATE TABLE #async_json (id INT, doc JSON)", use_prepare=False)
+    try:
+        rows = [(1, None), (2, Json({"v": None})), (3, Json([1, None])), (4, Json(' {"v":4} '))]
+        parameters = ({"id": index, "doc": doc} for index, doc in rows) if mapped else iter(rows)
+        operation = (
+            "INSERT INTO #async_json VALUES (%(id)s, %(doc)s)"
+            if mapped
+            else ("INSERT INTO #async_json VALUES (?, ?)")
+        )
+        await cursor.executemany(operation, parameters, use_prepare=use_prepare)
+        cursor.setinputsizes([4, async_query.SQL_JSON])
+        null_rows = (
+            [{"id": 5, "doc": None}, {"id": 6, "doc": None}] if mapped else ((5, None), (6, None))
+        )
+        await cursor.executemany(operation, null_rows, use_prepare=use_prepare)
+        cursor.setinputsizes(None)
+        await cursor.execute("SELECT id, doc FROM #async_json ORDER BY id")
+        fetched = await cursor.fetchall()
+        assert [(row.id, None if row.doc is None else json.loads(row.doc)) for row in fetched] == [
+            (1, None),
+            (2, {"v": None}),
+            (3, [1, None]),
+            (4, {"v": 4}),
+            (5, None),
+            (6, None),
+        ]
+    finally:
+        cursor.setinputsizes(None)
+        await cursor.execute("DROP TABLE IF EXISTS #async_json", use_prepare=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+@pytest.mark.parametrize("batch", (False, True))
+async def test_json_native_hint_conflicts_and_legacy_hint(async_json_cursor, use_prepare, batch):
+    cursor = async_json_cursor
+    snapshot = Json(' {"value":[1,null]} ')
+    await cursor.execute("SELECT 1 AS value UNION ALL SELECT 2 ORDER BY value")
+    assert await cursor.fetchone() == [1]
+    description = cursor.description
+    generation = cursor._result_generation
+    for hint in (12, (244, 1, 0), (244, 0, 1)):
+        cursor.setinputsizes([hint])
+        with pytest.raises(TypeError):
+            if batch:
+                await cursor.executemany("SELECT ?", [(snapshot,)], use_prepare=use_prepare)
+            else:
+                await cursor.execute("SELECT ?", snapshot, use_prepare=use_prepare)
+        assert cursor.description is description
+        assert cursor._result_generation == generation
+    assert await cursor.fetchone() == [2]
+    try:
+        for value in (snapshot, {"value": [1, None]}, [1, None], None):
+            cursor.setinputsizes([244])
+            if batch:
+                await cursor.executemany(
+                    "SELECT %(doc)s", [{"doc": value}], use_prepare=use_prepare
+                )
+            else:
+                await cursor.execute("SELECT %(doc)s", {"doc": value}, use_prepare=use_prepare)
+            row = await cursor.fetchone()
+            expected = {"value": [1, None]} if isinstance(value, Json) else value
+            assert (None if row[0] is None else json.loads(row[0])) == expected
+    finally:
+        cursor.setinputsizes(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+@pytest.mark.parametrize("failure", (RuntimeError("source stopped"), asyncio.CancelledError()))
+async def test_json_native_producer_failure_is_eager_and_recoverable(
+    async_json_cursor, use_prepare, failure
+):
+    cursor = async_json_cursor
+    await cursor.execute("CREATE TABLE #async_json_failure (doc JSON)", use_prepare=False)
+    consumed = []
+
+    def rows():
+        consumed.append(1)
+        yield (Json({"v": 1}),)
+        consumed.append(2)
+        raise failure
+
+    try:
+        await cursor.execute("SELECT 1 AS value UNION ALL SELECT 2 ORDER BY value")
+        assert await cursor.fetchone() == [1]
+        description = cursor.description
+        with pytest.raises(type(failure)) as caught:
+            await cursor.executemany(
+                "INSERT INTO #async_json_failure VALUES (?)", rows(), use_prepare=use_prepare
+            )
+        assert caught.value is failure
+        assert consumed == [1, 2]
+        assert cursor.description is description
+        assert await cursor.fetchone() == [2]
+        await cursor.execute("SELECT COUNT(*) FROM #async_json_failure")
+        assert await cursor.fetchone() == [0]
+        await cursor.execute(
+            "INSERT INTO #async_json_failure VALUES (?)", Json({"recovered": True})
+        )
+    finally:
+        await cursor.execute("DROP TABLE IF EXISTS #async_json_failure", use_prepare=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ("", "{", "null", '"scalar"'))
+@pytest.mark.parametrize("use_prepare", (False, True))
+@pytest.mark.parametrize("batch", (False, True))
+async def test_json_native_invalid_text_and_cursor_recovery(
+    async_json_cursor, text, use_prepare, batch
+):
+    cursor = async_json_cursor
+    operation = "SELECT ? AS doc, ? AS following"
+    with pytest.raises(DatabaseError, match="JSON"):
+        if batch:
+            await cursor.executemany(operation, [(Json(text), 42)], use_prepare=use_prepare)
+        else:
+            await cursor.execute(operation, Json(text), 42, use_prepare=use_prepare)
+        await cursor.fetchall()
+    await cursor.execute(operation, Json({"recovered": True}), 42, use_prepare=use_prepare)
+    row = await cursor.fetchone()
+    assert json.loads(row.doc) == {"recovered": True}
+    assert row.following == 42
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", (False, True))
+async def test_json_native_cancelled_operation_drains_or_retires(
+    async_json_cursor, async_connection_string, batch, record_property
+):
+    cursor = async_json_cursor
+    await cursor.execute("SELECT @@SPID")
+    session_id = (await cursor.fetchone())[0]
+    observer_connection = await _AsyncConnection.connect(async_connection_string, autocommit=True)
+    observer = observer_connection.cursor()
+    operation = "WAITFOR DELAY '00:00:10'; SELECT ? AS doc"
+    value = Json({"large": "\U0001f600" * 20000})
+    task = asyncio.create_task(
+        cursor.executemany(operation, [(value,)], use_prepare=False)
+        if batch
+        else cursor.execute(operation, value, use_prepare=False)
+    )
+    try:
+
+        async def wait_for_request(present):
+            deadline = asyncio.get_running_loop().time() + 15
+            while True:
+                await observer.execute(
+                    "SELECT COUNT(*) FROM sys.dm_exec_requests "
+                    "WHERE session_id = ? AND wait_type = 'WAITFOR'",
+                    session_id,
+                )
+                waiting = (await observer.fetchone())[0] != 0
+                if waiting is present:
+                    return
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0.02)
+
+        await wait_for_request(True)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await wait_for_request(False)
+        if await _wait_for_json_recovery(cursor):
+            assert json.loads((await cursor.fetchone())[0]) == {"recovered": True}
+            record_property("cancellation_outcome", "connection reusable")
+        else:
+            record_property("cancellation_outcome", "connection retired")
+    finally:
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await observer.close()
+        await observer_connection.close()
+
+
+async def _wait_for_json_recovery(cursor, timeout=5):
+    async def probe():
+        while True:
+            try:
+                await cursor.execute("SELECT ?", Json({"recovered": True}))
+            except OperationalError as error:
+                cause = str(error.__cause__)
+                if cause.startswith("Connection is broken"):
+                    return False
+                if not cause.startswith("Connection is busy"):
+                    raise
+                # ATTENTION settlement can outlive the server's visible request.
+                await asyncio.sleep(0.02)
+            else:
+                return True
+
+    return await asyncio.wait_for(probe(), timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired", (False, True))
+async def test_json_recovery_retries_busy_until_reusable_or_retired(retired):
+    busy = OperationalError("Async operation failed", "")
+    busy.__cause__ = RuntimeError("Connection is busy with another cursor operation")
+    broken = OperationalError("Async operation failed", "")
+    broken.__cause__ = RuntimeError("Connection is broken after cancellation")
+    cursor = SimpleNamespace(
+        execute=AsyncMock(side_effect=[busy, busy, broken if retired else None])
+    )
+
+    assert await _wait_for_json_recovery(cursor) is (not retired)
+    assert cursor.execute.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    (OperationalError("Unexpected network error", ""), RuntimeError("Unexpected failure")),
+)
+async def test_json_recovery_does_not_retry_other_errors(failure):
+    cursor = SimpleNamespace(execute=AsyncMock(side_effect=failure))
+
+    with pytest.raises(type(failure)) as caught:
+        await _wait_for_json_recovery(cursor)
+
+    assert caught.value is failure
+    cursor.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_json_recovery_busy_has_a_bounded_deadline():
+    busy = OperationalError("Async operation failed", "")
+    busy.__cause__ = RuntimeError("Connection is busy with another cursor operation")
+    cursor = SimpleNamespace(execute=AsyncMock(side_effect=busy))
+
+    with pytest.raises(asyncio.TimeoutError):
+        await _wait_for_json_recovery(cursor, timeout=0.01)
+
+    assert cursor.execute.await_count >= 1
 
 
 @pytest.mark.asyncio
