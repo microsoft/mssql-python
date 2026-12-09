@@ -22,6 +22,22 @@ from mssql_python.connection_string_parser import _ConnectionStringParser
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query._native import load_py_core
+
+
+def _native_pool_available():
+    try:
+        return hasattr(load_py_core(), "_AsyncPool")
+    except ImportError:
+        return False
+
+
+# PR validation runs the latest native nightly; released runtimes before the
+# native pool skip these until the dependency pin moves forward.
+requires_native_pool = pytest.mark.skipif(
+    not _native_pool_available(),
+    reason="installed mssql-python-rs predates the native async pool",
+)
 
 
 class FakeNativePool:
@@ -346,6 +362,7 @@ async def test_connect_rejects_invalid_acquire_timeout(value):
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_native_pool_reuses_and_resets_sql_session(async_connection_string):
     pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=10, shutdown_timeout=10, max_size=1)
     try:
@@ -379,6 +396,7 @@ async def test_native_pool_reuses_and_resets_sql_session(async_connection_string
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_native_pool_fifo_queue_limit_and_cancellation(async_connection_string):
     pool = _AsyncPool(
         acquire_timeout=5,
@@ -419,6 +437,7 @@ async def test_native_pool_fifo_queue_limit_and_cancellation(async_connection_st
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_native_pool_shutdown_timeout_can_be_awaited_again(async_connection_string):
     pool = _AsyncPool(
         acquire_timeout=5,
@@ -440,6 +459,7 @@ async def test_native_pool_shutdown_timeout_can_be_awaited_again(async_connectio
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_disabled_pool_connects_directly_and_does_not_block_shutdown(
     async_connection_string,
 ):
@@ -454,6 +474,7 @@ async def test_disabled_pool_connects_directly_and_does_not_block_shutdown(
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_zero_idle_timeout_discards_returned_connection(async_connection_string):
     pool = _AsyncPool(
         acquire_timeout=5,
@@ -475,6 +496,7 @@ async def test_zero_idle_timeout_discards_returned_connection(async_connection_s
         await pool.aclose()
 
 
+@requires_native_pool
 def test_native_pool_rejects_another_event_loop():
     owner_loop = asyncio.new_event_loop()
     other_loop = asyncio.new_event_loop()
@@ -499,6 +521,7 @@ async def _create_pool(**config):
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_pool_context_preserves_block_exception():
     class BlockError(Exception):
         pass
@@ -521,6 +544,7 @@ async def test_pool_context_preserves_block_exception():
         ";ConnectRetryCount=1",
     ),
 )
+@requires_native_pool
 async def test_pool_rejects_unsupported_options_before_io(suffix):
     pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
     try:
@@ -534,6 +558,7 @@ async def test_pool_rejects_unsupported_options_before_io(suffix):
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_pooled_context_and_close_preserve_transaction_intent(async_connection_string):
     async with _pool_table(async_connection_string) as (pool, table):
         async with await _AsyncConnection.connect(async_connection_string, pool=pool) as clean:
@@ -558,6 +583,7 @@ async def test_pooled_context_and_close_preserve_transaction_intent(async_connec
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_retained_cursor_cannot_reach_the_next_pool_borrower(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
     first = await _AsyncConnection.connect(async_connection_string, pool=pool)
@@ -579,6 +605,7 @@ async def test_retained_cursor_cannot_reach_the_next_pool_borrower(async_connect
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_closed_cursor_does_not_retain_last_pooled_lease(async_connection_string):
     pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
     first = await _AsyncConnection.connect(async_connection_string, pool=pool)
@@ -599,6 +626,7 @@ async def test_closed_cursor_does_not_retain_last_pooled_lease(async_connection_
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_cancelled_execute_discards_pooled_session(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
     first = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
@@ -626,6 +654,7 @@ async def test_cancelled_execute_discards_pooled_session(async_connection_string
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_concurrent_close_returns_one_reusable_lease(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
     connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
@@ -790,6 +819,7 @@ async def _physical_connection_id(connection):
         ("idle_timeout", float("nan")),
     ),
 )
+@requires_native_pool
 async def test_pool_configuration_rejects_invalid_values(field, value):
     config = {"acquire_timeout": 1, "cleanup_timeout": 1, "shutdown_timeout": 1, field: value}
     with pytest.raises(InterfaceError, match=field):
@@ -797,6 +827,7 @@ async def test_pool_configuration_rejects_invalid_values(field, value):
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_gather_above_max_size_respects_capacity_and_keeps_loop_responsive(
     async_connection_string,
 ):
@@ -839,6 +870,7 @@ async def test_gather_above_max_size_respects_capacity_and_keeps_loop_responsive
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_acquire_timeout_removes_waiter_and_retry_reenters_at_queue_tail(
     async_connection_string,
 ):
@@ -886,6 +918,7 @@ async def test_acquire_timeout_removes_waiter_and_retry_reenters_at_queue_tail(
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_capacity_and_queue_limit_are_scoped_per_key(async_connection_string):
     _skip_on_azure_sql_database(async_connection_string, "cannot connect to tempdb")
     pool = _AsyncPool(
@@ -932,6 +965,7 @@ async def test_capacity_and_queue_limit_are_scoped_per_key(async_connection_stri
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_raw_begin_under_autocommit_is_rolled_back_on_return(async_connection_string):
     async with _pool_table(async_connection_string) as (pool, table):
         async with await _AsyncConnection.connect(
@@ -950,6 +984,7 @@ async def test_raw_begin_under_autocommit_is_rolled_back_on_return(async_connect
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_unread_results_are_drained_before_clean_exit_commit(async_connection_string):
     async with _pool_table(async_connection_string) as (pool, table):
         async with await _AsyncConnection.connect(async_connection_string, pool=pool) as connection:
@@ -962,6 +997,7 @@ async def test_unread_results_are_drained_before_clean_exit_commit(async_connect
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_delayed_error_while_draining_prevents_clean_exit_commit(async_connection_string):
     async with _pool_table(async_connection_string) as (pool, table):
         executed = False
@@ -980,6 +1016,7 @@ async def test_delayed_error_while_draining_prevents_clean_exit_commit(async_con
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_cancelled_close_stays_closed_and_restores_capacity(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
     connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
@@ -1001,6 +1038,7 @@ async def test_cancelled_close_stays_closed_and_restores_capacity(async_connecti
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_retained_cursor_outlives_connection_reference_and_last_owner_discards(
     async_connection_string,
 ):
@@ -1028,6 +1066,7 @@ async def test_retained_cursor_outlives_connection_reference_and_last_owner_disc
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_closing_one_cursor_keeps_sibling_usable(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
     connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
@@ -1044,6 +1083,7 @@ async def test_closing_one_cursor_keeps_sibling_usable(async_connection_string):
         await pool.aclose()
 
 
+@requires_native_pool
 def test_repeated_asyncio_run_uses_independent_pools(async_connection_string):
     async def scenario():
         pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
@@ -1061,6 +1101,7 @@ def test_repeated_asyncio_run_uses_independent_pools(async_connection_string):
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_disable_discards_idle_and_reenable_resumes_reuse(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
 
@@ -1089,6 +1130,7 @@ async def test_disable_discards_idle_and_reenable_resumes_reuse(async_connection
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_pool_rejects_token_provider_before_io():
     class Provider:
         async def get_token(self, scope):
@@ -1107,6 +1149,7 @@ async def test_pool_rejects_token_provider_before_io():
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_disable_keeps_checked_out_connections_usable(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
     borrowed = await _AsyncConnection.connect(async_connection_string, pool=pool)
@@ -1119,6 +1162,7 @@ async def test_disable_keeps_checked_out_connections_usable(async_connection_str
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_isolation_level_applies_per_checkout_and_resets(async_connection_string):
     level_query = (
         "SELECT transaction_isolation_level FROM sys.dm_exec_sessions WHERE session_id = @@SPID"
@@ -1230,6 +1274,7 @@ def _toggled_encryption(params):
         "login-timeout",
     ),
 )
+@requires_native_pool
 async def test_connection_option_changes_partition_physical_reuse(
     async_connection_string, variant, timeout
 ):
@@ -1253,6 +1298,7 @@ async def test_connection_option_changes_partition_physical_reuse(
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_server_endpoint_partitions_physical_reuse(async_connection_string):
     _skip_on_azure_sql_database(async_connection_string, "gateway routing needs the server name")
     params = _ConnectionStringParser()._parse(async_connection_string)
@@ -1275,6 +1321,7 @@ async def test_server_endpoint_partitions_physical_reuse(async_connection_string
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_per_lease_settings_share_one_physical_connection(async_connection_string):
     pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
     try:
@@ -1289,6 +1336,7 @@ async def test_per_lease_settings_share_one_physical_connection(async_connection
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_wrong_password_never_reuses_pooled_session(async_connection_string):
     params = _ConnectionStringParser()._parse(async_connection_string)
     if not params.get("pwd"):
@@ -1305,6 +1353,7 @@ async def test_wrong_password_never_reuses_pooled_session(async_connection_strin
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_different_sql_login_gets_its_own_session(async_connection_string):
     _skip_on_azure_sql_database(async_connection_string, "server logins are managed differently")
     login = f"pool_key_{uuid4().hex[:12]}"
@@ -1354,6 +1403,7 @@ PARITY_QUERY = (
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_pooled_results_match_direct_async_and_sync(async_connection_string):
     sync_connection = connect(async_connection_string)
     try:
@@ -1393,6 +1443,7 @@ async def test_pooled_results_match_direct_async_and_sync(async_connection_strin
         ("RAISERROR('pool parity', 16, 1)", False),
     ),
 )
+@requires_native_pool
 async def test_pooled_sql_errors_match_direct_async_and_sync(
     async_connection_string, operation, sync_matches
 ):
@@ -1431,6 +1482,7 @@ async def test_pooled_sql_errors_match_direct_async_and_sync(
 
 
 @pytest.mark.asyncio
+@requires_native_pool
 async def test_pooled_transaction_outcomes_and_rowcount_match_sync(async_connection_string):
     table = f"pool_parity_{uuid4().hex}"
 
@@ -1495,6 +1547,7 @@ async def test_pooled_transaction_outcomes_and_rowcount_match_sync(async_connect
         await pool.aclose()
 
 
+@requires_native_pool
 def test_sync_and_async_pool_settings_are_independent(async_connection_string):
     body = """
         import asyncio, os, sys, warnings
