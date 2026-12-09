@@ -222,6 +222,8 @@ async def test_late_delivered_connection_is_discarded_before_timeout():
     assert caught.value.pool_reason == "AcquireTimeout"
     NativeConnection.close.assert_not_awaited()
     del native_connection
+    # The loop's wakeup handle holds the finished future until this task yields.
+    await asyncio.sleep(0)
     assert delivered() is None
 
 

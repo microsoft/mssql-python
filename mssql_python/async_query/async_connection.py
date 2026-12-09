@@ -39,19 +39,35 @@ from .exception_translator import (
 _monotonic = time.monotonic
 
 
-async def _release_undelivered(connect: Any) -> None:
+async def _release_undelivered(connect: "asyncio.Future[Any]") -> None:
     # Native delivery can finish just before the caller is cancelled or times
     # out. The done future, still referenced from the exception traceback, would
     # otherwise keep the session checked out, so return it explicitly.
-    if (
-        not asyncio.isfuture(connect)
-        or not connect.done()
-        or connect.cancelled()
-        or connect.exception() is not None
-    ):
+    if not connect.done() or connect.cancelled() or connect.exception() is not None:
         return
     with suppress(Exception):
         await connect.result().close()
+
+
+async def _await_within(future: "asyncio.Future[Any]", timeout: float) -> Any:
+    # asyncio.wait_for before Python 3.12 returns a result that finished just
+    # before the caller was cancelled, losing the cancellation.
+    expired = False
+
+    def expire() -> None:
+        nonlocal expired
+        expired = future.cancel()
+
+    handle = asyncio.get_running_loop().call_later(timeout, expire)
+    try:
+        return await future
+    except asyncio.CancelledError:
+        cancelling = getattr(asyncio.current_task(), "cancelling", None)
+        if expired and not (cancelling and cancelling()):
+            raise asyncio.TimeoutError from None
+        raise
+    finally:
+        handle.cancel()
 
 
 def _acquire_timeout_error(message: str) -> OperationalError:
@@ -180,19 +196,21 @@ class _AsyncConnection:
             if isolation_level is not None:
                 native_options["isolation_level"] = isolation_level
 
-            connect = py_core.PyAsyncConnection.connect(
-                client_context_dict,
-                python_logger=logger_bridge,
-                autocommit=autocommit,
-                **native_options,
+            connect = asyncio.ensure_future(
+                py_core.PyAsyncConnection.connect(
+                    client_context_dict,
+                    python_logger=logger_bridge,
+                    autocommit=autocommit,
+                    **native_options,
+                )
             )
             try:
                 if deadline is None:
                     py_core_async_connection = await connect
                 else:
                     try:
-                        py_core_async_connection = await asyncio.wait_for(
-                            connect, timeout=max(0.0, deadline - _monotonic())
+                        py_core_async_connection = await _await_within(
+                            connect, max(0.0, deadline - _monotonic())
                         )
                     except asyncio.TimeoutError as native_error:
                         raise _acquire_timeout_error(
