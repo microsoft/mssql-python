@@ -109,6 +109,19 @@ def test_json_snapshot_requires_explicit_dispatch_capability(monkeypatch, versio
         native.json_snapshot_factory()
 
 
+def test_json_snapshot_factory_returns_version_one_constructor(monkeypatch):
+    py_core = ModuleType("mssql_py_core.mssql_py_core")
+    py_core._ASYNC_JSON_SNAPSHOT_VERSION = 1
+
+    def snapshot(text):
+        pytest.fail("Resolving the factory must not construct a snapshot")
+
+    py_core._JsonSnapshot = snapshot
+    monkeypatch.setattr(native, "load_py_core", lambda: py_core)
+
+    assert native.json_snapshot_factory() is snapshot
+
+
 def test_json_snapshot_requires_carrier_and_reports_missing_core(monkeypatch):
     py_core = ModuleType("mssql_py_core.mssql_py_core")
     py_core._ASYNC_JSON_SNAPSHOT_VERSION = 1

@@ -2,6 +2,8 @@ import asyncio
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import pytest
 from uuid import UUID, uuid4
 
@@ -386,14 +388,11 @@ async def test_json_native_cancelled_operation_drains_or_retires(
         with pytest.raises(asyncio.CancelledError):
             await task
         await wait_for_request(False)
-        try:
-            await asyncio.wait_for(cursor.execute("SELECT ?", Json({"recovered": True})), 5)
-        except OperationalError as error:
-            assert str(error.__cause__).startswith("Connection is broken")
-            record_property("cancellation_outcome", "connection retired")
-        else:
+        if await _wait_for_json_recovery(cursor):
             assert json.loads((await cursor.fetchone())[0]) == {"recovered": True}
             record_property("cancellation_outcome", "connection reusable")
+        else:
+            record_property("cancellation_outcome", "connection retired")
     finally:
         if not task.done():
             task.cancel()
@@ -401,6 +400,67 @@ async def test_json_native_cancelled_operation_drains_or_retires(
                 await task
         await observer.close()
         await observer_connection.close()
+
+
+async def _wait_for_json_recovery(cursor, timeout=5):
+    async def probe():
+        while True:
+            try:
+                await cursor.execute("SELECT ?", Json({"recovered": True}))
+            except OperationalError as error:
+                cause = str(error.__cause__)
+                if cause.startswith("Connection is broken"):
+                    return False
+                if not cause.startswith("Connection is busy"):
+                    raise
+                # ATTENTION settlement can outlive the server's visible request.
+                await asyncio.sleep(0.02)
+            else:
+                return True
+
+    return await asyncio.wait_for(probe(), timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired", (False, True))
+async def test_json_recovery_retries_busy_until_reusable_or_retired(retired):
+    busy = OperationalError("Async operation failed", "")
+    busy.__cause__ = RuntimeError("Connection is busy with another cursor operation")
+    broken = OperationalError("Async operation failed", "")
+    broken.__cause__ = RuntimeError("Connection is broken after cancellation")
+    cursor = SimpleNamespace(
+        execute=AsyncMock(side_effect=[busy, busy, broken if retired else None])
+    )
+
+    assert await _wait_for_json_recovery(cursor) is (not retired)
+    assert cursor.execute.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    (OperationalError("Unexpected network error", ""), RuntimeError("Unexpected failure")),
+)
+async def test_json_recovery_does_not_retry_other_errors(failure):
+    cursor = SimpleNamespace(execute=AsyncMock(side_effect=failure))
+
+    with pytest.raises(type(failure)) as caught:
+        await _wait_for_json_recovery(cursor)
+
+    assert caught.value is failure
+    cursor.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_json_recovery_busy_has_a_bounded_deadline():
+    busy = OperationalError("Async operation failed", "")
+    busy.__cause__ = RuntimeError("Connection is busy with another cursor operation")
+    cursor = SimpleNamespace(execute=AsyncMock(side_effect=busy))
+
+    with pytest.raises(asyncio.TimeoutError):
+        await _wait_for_json_recovery(cursor, timeout=0.01)
+
+    assert cursor.execute.await_count >= 1
 
 
 @pytest.mark.asyncio
