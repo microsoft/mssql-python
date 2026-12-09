@@ -1,6 +1,7 @@
 """Asynchronous query support backed directly by mssql-py-core.
 
-The internal entry points are ``_AsyncConnection`` and ``_AsyncCursor``.
+The internal entry points are ``_AsyncConnection``, ``_AsyncCursor``, and
+``_AsyncPool``.
 Their methods retain DB-API names, but the classes are not stable public API.
 ``_TableValuedParameter`` lazily exposes the native TVP constructor. The
 ``SQL_*`` tokens are native setinputsizes() hints; server support is required
@@ -18,6 +19,7 @@ from ._native import load_py_core
 from .async_connection import AsyncTokenProvider as AsyncTokenProvider
 from .async_connection import _AsyncConnection as _AsyncConnection
 from .async_cursor import _AsyncCursor as _AsyncCursor
+from .async_pool import _AsyncPool as _AsyncPool
 from .exception_translator import (
     DataError,
     DatabaseError,

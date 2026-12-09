@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from ..exceptions import OperationalError, ProgrammingError
 from ..logging import logger
 from ..row import Row
+from ._cancellation import settle_cancelled_operation
 from .exception_translator import translate_py_core_exceptions
 
 if TYPE_CHECKING:
@@ -66,10 +67,14 @@ async def fetchone(cursor: "_AsyncCursor") -> Row | None:
     logger.debug("AsyncCursor.fetchone: starting")
     await cursor._wait_for_result_publication()  # pyright: ignore[reportPrivateUsage]
     snapshot = _snapshot_result(cursor)
+    with translate_py_core_exceptions():
+        fetch_awaitable = _get_py_core_async_cursor(cursor).fetchone()
     try:
         with translate_py_core_exceptions():
-            row = await _get_py_core_async_cursor(cursor).fetchone()
+            row = await fetch_awaitable
     except (Exception, asyncio.CancelledError) as error:
+        if isinstance(error, asyncio.CancelledError):
+            await settle_cancelled_operation(fetch_awaitable)
         _reconcile_failed_fetch(cursor, snapshot[0], "fetchone", error)
         raise
     cursor._record_fetch(  # pyright: ignore[reportPrivateUsage]
@@ -104,6 +109,8 @@ async def fetchmany(cursor: "_AsyncCursor", size: int | None = None) -> list[Row
         with translate_py_core_exceptions():
             rows = await fetch_awaitable
     except (Exception, asyncio.CancelledError) as error:
+        if isinstance(error, asyncio.CancelledError):
+            await settle_cancelled_operation(fetch_awaitable)
         _reconcile_failed_fetch(cursor, snapshot[0], "fetchmany", error)
         raise
     cursor._record_fetch(snapshot[0], len(rows), not rows)  # pyright: ignore[reportPrivateUsage]
@@ -120,10 +127,14 @@ async def fetchall(cursor: "_AsyncCursor") -> list[Row]:
     logger.debug("AsyncCursor.fetchall: starting")
     await cursor._wait_for_result_publication()  # pyright: ignore[reportPrivateUsage]
     snapshot = _snapshot_result(cursor)
+    with translate_py_core_exceptions():
+        fetch_awaitable = _get_py_core_async_cursor(cursor).fetchall()
     try:
         with translate_py_core_exceptions():
-            rows = await _get_py_core_async_cursor(cursor).fetchall()
+            rows = await fetch_awaitable
     except (Exception, asyncio.CancelledError) as error:
+        if isinstance(error, asyncio.CancelledError):
+            await settle_cancelled_operation(fetch_awaitable)
         _reconcile_failed_fetch(cursor, snapshot[0], "fetchall", error)
         raise
     cursor._record_fetch(snapshot[0], len(rows), not rows)  # pyright: ignore[reportPrivateUsage]

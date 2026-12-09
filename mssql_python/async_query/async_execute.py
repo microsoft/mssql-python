@@ -8,6 +8,7 @@ from ..exceptions import OperationalError, ProgrammingError
 from ..logging import logger
 from ..row import Row
 from ..json import _reject_json_parameters
+from ._cancellation import settle_cancelled_operation
 from .exception_translator import translate_py_core_exceptions
 
 if TYPE_CHECKING:
@@ -73,6 +74,8 @@ async def execute(
         with translate_py_core_exceptions():
             await execute_awaitable
     except (Exception, asyncio.CancelledError) as error:
+        if isinstance(error, asyncio.CancelledError):
+            await settle_cancelled_operation(execute_awaitable)
         _reconcile_failed_execution(cursor, error)
         raise
     cursor._reset_fetch_tracking()  # pyright: ignore[reportPrivateUsage]
@@ -138,6 +141,8 @@ async def executemany(
                 await executemany_awaitable
         except (Exception, asyncio.CancelledError) as error:
             if iteration_error is None:
+                if isinstance(error, asyncio.CancelledError):
+                    await settle_cancelled_operation(executemany_awaitable)
                 _reconcile_failed_execution(cursor, error)
             raise
     except BaseException:

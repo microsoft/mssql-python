@@ -100,7 +100,7 @@ def translate_py_core_exception(error: Exception) -> Exception:
             public_type.__name__,
         )
         translated = public_type(_ASYNC_DRIVER_ERROR, str(error))
-        for attribute in ("sql_errors", "info_messages"):
+        for attribute in ("sql_errors", "info_messages", "pool_reason"):
             if hasattr(error, attribute):
                 setattr(translated, attribute, getattr(error, attribute))
         return translated

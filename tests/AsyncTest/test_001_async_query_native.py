@@ -15,10 +15,12 @@ from mssql_python.constants import ConstantsDDBC
 def test_async_entry_points_are_internal():
     from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
     from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
+    from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
 
     assert _AsyncConnection.__name__ == "_AsyncConnection"
     assert _AsyncCursor.__name__ == "_AsyncCursor"
-    for name in ("AsyncConnection", "AsyncCursor"):
+    assert _AsyncPool.__name__ == "_AsyncPool"
+    for name in ("AsyncConnection", "AsyncCursor", "AsyncPool"):
         assert not hasattr(async_query, name)
         assert name not in async_query.__all__
         assert f"_{name}" not in async_query.__all__

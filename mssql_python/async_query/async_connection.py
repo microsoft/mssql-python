@@ -6,12 +6,17 @@ Warning:
     may change without notice.
 """
 
+import asyncio
+import math
+import time
 from collections.abc import Awaitable
+from contextlib import suppress
 from types import TracebackType
 from typing import Any, Optional, Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .._pycore_types import AsyncCoreConnection
+    from .async_pool import _AsyncPool
 
 from ..logging import logger
 from ._native import load_py_core
@@ -30,6 +35,39 @@ from .exception_translator import (
     Warning,
     translate_py_core_exceptions,
 )
+
+_monotonic = time.monotonic
+
+
+async def _release_undelivered(connect: "asyncio.Future[Any]") -> None:
+    # Native delivery can finish just before the caller is cancelled or times
+    # out. The done future, still referenced from the exception traceback, would
+    # otherwise keep the session checked out, so return it explicitly.
+    if not connect.done() or connect.cancelled() or connect.exception() is not None:
+        return
+    with suppress(Exception):
+        await connect.result().close()
+
+
+async def _await_within(future: "asyncio.Future[Any]", timeout: float) -> Any:
+    # asyncio.wait never cancels on timeout, so expiry and caller cancellation
+    # stay distinct on every Python version. asyncio.wait_for before 3.12 could
+    # instead return a result that finished just before the caller was cancelled.
+    try:
+        done, _ = await asyncio.wait((future,), timeout=timeout)
+    except asyncio.CancelledError:
+        future.cancel()
+        raise
+    if not done:
+        future.cancel()
+        raise asyncio.TimeoutError
+    return future.result()
+
+
+def _acquire_timeout_error(message: str) -> OperationalError:
+    error = OperationalError("Async operation failed", message)
+    setattr(error, "pool_reason", "AcquireTimeout")
+    return error
 
 
 class _AccessToken(Protocol):
@@ -80,14 +118,48 @@ class _AsyncConnection:
         python_logger: Optional[Any] = None,
         *,
         token_provider: Optional[AsyncTokenProvider] = None,
+        pool: Optional["_AsyncPool"] = None,
+        acquire_timeout: int | float | None = None,
+        isolation_level: str | None = None,
     ) -> "_AsyncConnection":
-        """Establish a direct, unpooled async connection.
+        """Establish a direct or pooled async connection.
 
         ``token_provider`` supplies a caller-owned async credential. It cannot
         be combined with Authentication, UID, PWD, or Trusted_Connection=Yes.
         Py-core acquires tokens and manages built-in azure.identity.aio
         credentials; it never closes a caller-supplied provider.
+
+        ``pool`` borrows a reset session from an internal ``_AsyncPool``
+        (SQL-password authentication only). ``acquire_timeout`` is one absolute
+        deadline in seconds for the whole connect; with a pool it defaults to
+        the pool's value, and without one it adds a total budget on top of the
+        login timeout. ``isolation_level`` (READ UNCOMMITTED, READ COMMITTED,
+        REPEATABLE READ, SERIALIZABLE or SNAPSHOT) is applied to the new or
+        borrowed session; pooled checkouts default to READ COMMITTED. See
+        ``async_pool`` for pool semantics.
         """
+        started = _monotonic()
+        if pool is not None:
+            from .async_pool import _AsyncPool
+
+            if not isinstance(pool, _AsyncPool):
+                raise InterfaceError("Async operation failed", "pool must be an _AsyncPool or None")
+        budget = acquire_timeout
+        if budget is None and pool is not None:
+            budget = pool._acquire_timeout
+        if budget is not None:
+            if (
+                isinstance(budget, bool)
+                or not isinstance(budget, (int, float))
+                or not math.isfinite(budget)
+                or budget <= 0
+            ):
+                raise InterfaceError(
+                    "Async operation failed",
+                    "acquire_timeout must be a finite positive number of seconds",
+                )
+            budget = float(budget)
+
         logger_bridge = python_logger
         if logger_bridge is None and logger.is_debug_enabled:
             logger_bridge = logger
@@ -103,12 +175,49 @@ class _AsyncConnection:
         with translate_py_core_exceptions():
             client_context_dict = build_async_connection_context(connection_str, timeout)
             py_core = load_py_core()
-            py_core_async_connection = await py_core.PyAsyncConnection.connect(
-                client_context_dict,
-                python_logger=logger_bridge,
-                autocommit=autocommit,
-                token_provider=token_provider,
+            native_options: dict[str, Any] = {"token_provider": token_provider}
+            deadline: float | None = None
+            if budget is not None:
+                deadline = started + budget
+                remaining = deadline - _monotonic()
+                if remaining <= 0:
+                    raise _acquire_timeout_error(
+                        "Async connection acquisition timed out during Python preparation"
+                    )
+                native_options["acquire_timeout"] = remaining
+            if pool is not None:
+                native_options["pool"] = pool._native_pool
+            if isolation_level is not None:
+                native_options["isolation_level"] = isolation_level
+
+            connect = asyncio.ensure_future(
+                py_core.PyAsyncConnection.connect(
+                    client_context_dict,
+                    python_logger=logger_bridge,
+                    autocommit=autocommit,
+                    **native_options,
+                )
             )
+            try:
+                if deadline is None:
+                    py_core_async_connection = await connect
+                else:
+                    try:
+                        py_core_async_connection = await _await_within(
+                            connect, max(0.0, deadline - _monotonic())
+                        )
+                    except asyncio.TimeoutError as native_error:
+                        raise _acquire_timeout_error(
+                            "Async connection acquisition timed out"
+                        ) from native_error
+            except BaseException:
+                await _release_undelivered(connect)
+                raise
+            if deadline is not None and _monotonic() > deadline:
+                # Dropping the only references discards the session without
+                # spending cleanup time after the caller's deadline.
+                del connect, py_core_async_connection
+                raise _acquire_timeout_error("Async connection acquisition timed out")
         logger.debug("AsyncConnection.connect: connected")
         return cls(py_core_async_connection)
 

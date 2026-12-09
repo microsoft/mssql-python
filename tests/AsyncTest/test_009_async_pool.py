@@ -1,0 +1,1671 @@
+import asyncio
+from contextlib import asynccontextmanager, suppress
+import gc
+import itertools
+import os
+import re
+import socket
+import subprocess
+import sys
+import textwrap
+import weakref
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
+
+import pytest
+
+from mssql_python import DatabaseError, Error, InterfaceError, OperationalError, connect
+from mssql_python.helpers import _PYCORE_CONNECTION_KEY_MAP
+from mssql_python.connection_string_builder import _ConnectionStringBuilder
+from mssql_python.connection_string_parser import _ConnectionStringParser
+from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
+
+
+class FakeNativePool:
+    def __init__(self, **config):
+        self.config = config
+        self.enable = Mock()
+        self.disable = Mock()
+        self.aclose = AsyncMock()
+        self.__aenter__ = AsyncMock(return_value=self)
+        self.__aexit__ = AsyncMock(return_value=None)
+
+
+@pytest.mark.asyncio
+async def test_async_pool_wraps_native_configuration_and_lifecycle():
+    backend = SimpleNamespace(_AsyncPool=FakeNativePool)
+    with patch("mssql_python.async_query.async_pool.load_py_core", return_value=backend):
+        pool = _AsyncPool(
+            acquire_timeout=30,
+            cleanup_timeout=5,
+            shutdown_timeout=10,
+            max_size=8,
+            max_waiting=16,
+            idle_timeout=60,
+        )
+        assert pool._native_pool.config == {
+            "acquire_timeout": 30,
+            "cleanup_timeout": 5,
+            "shutdown_timeout": 10,
+            "max_size": 8,
+            "max_waiting": 16,
+            "idle_timeout": 60,
+        }
+
+        pool.disable()
+        pool.enable()
+        async with pool as entered:
+            assert entered is pool
+        await pool.aclose()
+
+        pool._native_pool.disable.assert_called_once_with()
+        pool._native_pool.enable.assert_called_once_with()
+        pool._native_pool.__aenter__.assert_awaited_once_with()
+        pool._native_pool.__aexit__.assert_awaited_once()
+        pool._native_pool.aclose.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_async_pool_reports_native_feature_missing():
+    with patch(
+        "mssql_python.async_query.async_pool.load_py_core",
+        return_value=SimpleNamespace(),
+    ):
+        with pytest.raises(ImportError, match="does not provide _AsyncPool"):
+            _AsyncPool(acquire_timeout=30, cleanup_timeout=5, shutdown_timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_pooled_connect_forwards_native_pool_and_remaining_deadline():
+    native_connection = Mock()
+    native_connect = AsyncMock(return_value=native_connection)
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+    native_pool = FakeNativePool()
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = native_pool
+    pool._acquire_timeout = 10.0
+
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 103.0, 104.0, 105.0),
+        ),
+    ):
+        connection = await _AsyncConnection.connect(
+            "Server=test-server.example.invalid;Database=example",
+            pool=pool,
+            isolation_level="SNAPSHOT",
+        )
+
+    assert connection._py_core_async_connection is native_connection
+    native_connect.assert_awaited_once_with(
+        {
+            "server": "test-server.example.invalid",
+            "database": "example",
+            "application_name": "MSSQL-Python",
+        },
+        python_logger=None,
+        autocommit=False,
+        token_provider=None,
+        pool=native_pool,
+        acquire_timeout=7.0,
+        isolation_level="SNAPSHOT",
+    )
+
+
+@pytest.mark.asyncio
+async def test_python_preparation_consumes_the_acquisition_deadline():
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=AsyncMock()))
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = FakeNativePool()
+    pool._acquire_timeout = 10.0
+
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 111.0),
+        ),
+    ):
+        with pytest.raises(OperationalError) as caught:
+            await _AsyncConnection.connect("Server=test-server.example.invalid", pool=pool)
+
+    assert caught.value.pool_reason == "AcquireTimeout"
+    backend.PyAsyncConnection.connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_outer_deadline_covers_native_connect_delivery():
+    async def slow_connect(*args, **kwargs):
+        await asyncio.sleep(60)
+
+    backend = SimpleNamespace(
+        PyAsyncConnection=SimpleNamespace(connect=Mock(side_effect=slow_connect))
+    )
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        with pytest.raises(OperationalError) as caught:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                acquire_timeout=0.01,
+            )
+
+    assert caught.value.pool_reason == "AcquireTimeout"
+
+
+@pytest.mark.asyncio
+async def test_synchronous_native_setup_consumes_the_acquisition_deadline():
+    pending = asyncio.get_running_loop().create_future()
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=Mock(return_value=pending)))
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 101.0, 111.0),
+        ),
+    ):
+        with pytest.raises(OperationalError) as caught:
+            await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    "Server=test-server.example.invalid",
+                    acquire_timeout=10,
+                ),
+                timeout=1,
+            )
+
+    assert caught.value.pool_reason == "AcquireTimeout"
+    assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_late_delivered_connection_is_discarded_before_timeout():
+    class NativeConnection:
+        close = AsyncMock()
+
+    native_connection = NativeConnection()
+    delivered = weakref.ref(native_connection)
+
+    async def connect(*_args, **_kwargs):
+        return native_connection
+
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=connect))
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 101.0, 102.0, 111.0),
+        ),
+    ):
+        with pytest.raises(OperationalError) as caught:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                acquire_timeout=10,
+            )
+
+    assert caught.value.pool_reason == "AcquireTimeout"
+    NativeConnection.close.assert_not_awaited()
+    del native_connection
+    # The loop's wakeup handle holds the finished future until this task yields.
+    await asyncio.sleep(0)
+    assert delivered() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acquire_timeout", (None, 10))
+async def test_cancellation_racing_delivery_returns_the_connection(acquire_timeout):
+    native_connection = Mock(close=AsyncMock())
+    delivered = asyncio.get_running_loop().create_future()
+    backend = SimpleNamespace(
+        PyAsyncConnection=SimpleNamespace(connect=Mock(return_value=delivered))
+    )
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        task = asyncio.create_task(
+            _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                acquire_timeout=acquire_timeout,
+            )
+        )
+        await asyncio.sleep(0)
+        delivered.set_result(native_connection)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    native_connection.close.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_handled_earlier_cancellation_keeps_deadline_a_timeout():
+    pending = asyncio.get_running_loop().create_future()
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=Mock(return_value=pending)))
+
+    async def cancelled_once_then_connect():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            pass
+        return await _AsyncConnection.connect(
+            "Server=test-server.example.invalid", acquire_timeout=10
+        )
+
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 101.0, 111.0),
+        ),
+    ):
+        task = asyncio.create_task(cancelled_once_then_connect())
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(OperationalError) as caught:
+            await task
+
+    assert caught.value.pool_reason == "AcquireTimeout"
+    assert pending.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_accepted_caller_cancellation_is_never_reported_as_timeout():
+    loop = asyncio.get_running_loop()
+    outcomes = set()
+    with patch(
+        "mssql_python.async_query.async_connection._monotonic",
+        side_effect=itertools.cycle((100.0, 101.0, 111.0)),
+    ):
+        # Cancel the caller at each loop step around an already-expired budget.
+        for steps in range(8):
+            pending = loop.create_future()
+            backend = SimpleNamespace(
+                PyAsyncConnection=SimpleNamespace(connect=Mock(return_value=pending))
+            )
+            with patch(
+                "mssql_python.async_query.async_connection.load_py_core",
+                return_value=backend,
+            ):
+                task = asyncio.create_task(
+                    _AsyncConnection.connect(
+                        "Server=test-server.example.invalid", acquire_timeout=10
+                    )
+                )
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                accepted = task.cancel()
+                try:
+                    await task
+                    outcome = "connected"
+                except asyncio.CancelledError:
+                    outcome = "cancelled"
+                except OperationalError as error:
+                    outcome = error.pool_reason
+            assert outcome == ("cancelled" if accepted else "AcquireTimeout"), steps
+            assert pending.cancelled() or not backend.PyAsyncConnection.connect.called
+            outcomes.add(outcome)
+
+    assert outcomes == {"cancelled", "AcquireTimeout"}
+
+
+@pytest.mark.asyncio
+async def test_connect_rejects_non_pool_object():
+    with pytest.raises(InterfaceError, match="pool must be an _AsyncPool or None"):
+        await _AsyncConnection.connect("Server=test-server.example.invalid", pool=object())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", (True, 0, -1, float("inf"), float("nan")))
+async def test_connect_rejects_invalid_acquire_timeout(value):
+    with pytest.raises(InterfaceError, match="finite positive"):
+        await _AsyncConnection.connect(
+            "Server=test-server.example.invalid",
+            acquire_timeout=value,
+        )
+
+
+@pytest.mark.asyncio
+async def test_native_pool_reuses_and_resets_sql_session(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=10, shutdown_timeout=10, max_size=1)
+    try:
+        first = await _AsyncConnection.connect(
+            async_connection_string,
+            autocommit=True,
+            pool=pool,
+        )
+        first_connection_id = await _physical_connection_id(first)
+        cursor = first.cursor()
+        await cursor.execute(
+            "CREATE TABLE #pool_probe (id int); INSERT INTO #pool_probe VALUES (1)",
+            use_prepare=False,
+        )
+        await cursor.close()
+        await first.close()
+
+        second = await _AsyncConnection.connect(
+            async_connection_string,
+            autocommit=True,
+            pool=pool,
+        )
+        second_connection_id = await _physical_connection_id(second)
+        probe = await _scalar(second, "SELECT OBJECT_ID('tempdb..#pool_probe')")
+        await second.close()
+
+        assert second_connection_id == first_connection_id
+        assert probe is None
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_pool_fifo_queue_limit_and_cancellation(async_connection_string):
+    pool = _AsyncPool(
+        acquire_timeout=5,
+        cleanup_timeout=5,
+        shutdown_timeout=5,
+        max_size=1,
+        max_waiting=2,
+    )
+    held = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    completion_order = []
+
+    async def borrow(name):
+        connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+        completion_order.append(name)
+        await asyncio.sleep(0.01)
+        await connection.close()
+
+    first_waiter = asyncio.create_task(borrow("first"))
+    await asyncio.sleep(0.02)
+    second_waiter = asyncio.create_task(borrow("second"))
+    await asyncio.sleep(0.02)
+
+    with pytest.raises(OperationalError) as caught:
+        await _AsyncConnection.connect(async_connection_string, pool=pool)
+    assert caught.value.pool_reason == "WaitQueueFull"
+
+    second_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second_waiter
+
+    replacement_waiter = asyncio.create_task(borrow("replacement"))
+    await asyncio.sleep(0.02)
+    await held.close()
+    await asyncio.gather(first_waiter, replacement_waiter)
+    await pool.aclose()
+
+    assert completion_order == ["first", "replacement"]
+
+
+@pytest.mark.asyncio
+async def test_native_pool_shutdown_timeout_can_be_awaited_again(async_connection_string):
+    pool = _AsyncPool(
+        acquire_timeout=5,
+        cleanup_timeout=5,
+        shutdown_timeout=0.05,
+        max_size=1,
+    )
+    connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+
+    with pytest.raises(OperationalError) as caught:
+        await pool.aclose()
+    assert caught.value.pool_reason == "ShutdownTimeout"
+
+    await connection.close()
+    await pool.aclose()
+    with pytest.raises(InterfaceError) as closed:
+        await _AsyncConnection.connect(async_connection_string, pool=pool)
+    assert closed.value.pool_reason == "Closed"
+
+
+@pytest.mark.asyncio
+async def test_disabled_pool_connects_directly_and_does_not_block_shutdown(
+    async_connection_string,
+):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
+    pool.disable()
+    connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    await pool.aclose()
+    try:
+        assert await _scalar(connection, "SELECT 1") == 1
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_zero_idle_timeout_discards_returned_connection(async_connection_string):
+    pool = _AsyncPool(
+        acquire_timeout=5,
+        cleanup_timeout=5,
+        shutdown_timeout=5,
+        max_size=1,
+        idle_timeout=0,
+    )
+    first = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
+    first_connection_id = await _physical_connection_id(first)
+    await first.close()
+
+    second = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
+    try:
+        second_connection_id = await _physical_connection_id(second)
+        assert second_connection_id != first_connection_id
+    finally:
+        await second.close()
+        await pool.aclose()
+
+
+def test_native_pool_rejects_another_event_loop():
+    owner_loop = asyncio.new_event_loop()
+    other_loop = asyncio.new_event_loop()
+    try:
+        pool = owner_loop.run_until_complete(
+            _create_pool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
+        )
+
+        async def disable():
+            pool.disable()
+
+        with pytest.raises(InterfaceError, match="owning event loop"):
+            other_loop.run_until_complete(disable())
+        owner_loop.run_until_complete(pool.aclose())
+    finally:
+        other_loop.close()
+        owner_loop.close()
+
+
+async def _create_pool(**config):
+    return _AsyncPool(**config)
+
+
+@pytest.mark.asyncio
+async def test_pool_context_preserves_block_exception():
+    class BlockError(Exception):
+        pass
+
+    with pytest.raises(BlockError):
+        async with _AsyncPool(
+            acquire_timeout=5,
+            cleanup_timeout=5,
+            shutdown_timeout=5,
+        ):
+            raise BlockError("application failure")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "suffix",
+    (
+        ";Trusted_Connection=Yes",
+        ";Authentication=ActiveDirectoryDefault",
+        ";ConnectRetryCount=1",
+    ),
+)
+async def test_pool_rejects_unsupported_options_before_io(suffix):
+    pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
+    try:
+        with pytest.raises(InterfaceError):
+            await _AsyncConnection.connect(
+                "Server=pool-validation.invalid" + suffix,
+                pool=pool,
+            )
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pooled_context_and_close_preserve_transaction_intent(async_connection_string):
+    async with _pool_table(async_connection_string) as (pool, table):
+        async with await _AsyncConnection.connect(async_connection_string, pool=pool) as clean:
+            await _execute(clean, f"INSERT INTO {table} VALUES (1)")
+
+        class BlockError(Exception):
+            pass
+
+        with pytest.raises(BlockError):
+            async with await _AsyncConnection.connect(
+                async_connection_string,
+                pool=pool,
+            ) as failed:
+                await _execute(failed, f"INSERT INTO {table} VALUES (2)")
+                raise BlockError("rollback this block")
+
+        explicit = await _AsyncConnection.connect(async_connection_string, pool=pool)
+        await _execute(explicit, f"INSERT INTO {table} VALUES (3)")
+        await explicit.close()
+
+        assert await _table_values(async_connection_string, pool, table) == [1]
+
+
+@pytest.mark.asyncio
+async def test_retained_cursor_cannot_reach_the_next_pool_borrower(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    first = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    stale_cursor = first.cursor()
+    await first.close()
+
+    second = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    try:
+        with pytest.raises(InterfaceError, match="Connection is closed"):
+            await stale_cursor.execute("SELECT 1", use_prepare=False)
+        cursor = second.cursor()
+        await cursor.execute("SELECT 1", use_prepare=False)
+        assert (await cursor.fetchone())[0] == 1
+        await cursor.close()
+    finally:
+        await stale_cursor.close()
+        await second.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_closed_cursor_does_not_retain_last_pooled_lease(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    first = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    retained_cursor = first.cursor()
+    await retained_cursor.close()
+    del first
+    gc.collect()
+
+    second = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    try:
+        cursor = second.cursor()
+        await cursor.execute("SELECT 1", use_prepare=False)
+        assert (await cursor.fetchone())[0] == 1
+        await cursor.close()
+    finally:
+        await second.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_execute_discards_pooled_session(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    first = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
+    first_connection_id = await _physical_connection_id(first)
+    cursor = first.cursor()
+    execute = asyncio.create_task(
+        cursor.execute("WAITFOR DELAY '00:00:02'; SELECT 1", use_prepare=False)
+    )
+    await asyncio.sleep(0.05)
+    execute.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await execute
+    with suppress(Exception):
+        await cursor.close()
+    with suppress(Exception):
+        await first.close()
+
+    second = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
+    try:
+        second_connection_id = await _physical_connection_id(second)
+        assert second_connection_id != first_connection_id
+    finally:
+        await second.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_close_returns_one_reusable_lease(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    await asyncio.gather(connection.close(), connection.close())
+
+    replacement = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    try:
+        assert await _scalar(replacement, "SELECT 1") == 1
+    finally:
+        await replacement.close()
+        await pool.aclose()
+
+
+class GatedNativeOperation:
+    """Native awaitable whose cancellation settlement blocks until released."""
+
+    def __init__(self, cursor):
+        self.cursor = cursor
+        self.started = asyncio.Event()
+        self.settling = asyncio.Event()
+        self.release = asyncio.Event()
+        self.settled = False
+
+    def __await__(self):
+        return self._run().__await__()
+
+    async def _run(self):
+        self.cursor.description = [("new_value", int, None, None, None, None, True)]
+        self.started.set()
+        await asyncio.Event().wait()
+
+    async def _cancel_and_settle(self):
+        self.settling.set()
+        await self.release.wait()
+        self.settled = True
+
+
+class SettlingNativeCursor:
+    description = [("old_value", int, None, None, None, None, True)]
+    rowcount = -1
+
+    def __init__(self):
+        self.operation = GatedNativeOperation(self)
+
+    def execute(self, *_args, **_kwargs):
+        return self.operation
+
+    def executemany(self, *_args, **_kwargs):
+        return self.operation
+
+    def fetchone(self):
+        return self.operation
+
+    def fetchmany(self, *_args):
+        return self.operation
+
+    def fetchall(self):
+        return self.operation
+
+    def nextset(self):
+        return self.operation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "expected_description"),
+    (
+        ("execute", "new_value"),
+        ("executemany", "new_value"),
+        ("fetchone", None),
+        ("fetchmany", None),
+        ("fetchall", None),
+        ("nextset", "new_value"),
+    ),
+)
+async def test_repeated_cancellation_waits_for_native_settlement(operation, expected_description):
+    native = SettlingNativeCursor()
+    cursor = _AsyncCursor(native)
+    cursor._initialize_result_metadata()
+    cursor._record_fetch(cursor._result_generation, 3, False)
+    calls = {
+        "execute": lambda: cursor.execute("SELECT 1"),
+        "executemany": lambda: cursor.executemany("SELECT ?", [(1,)]),
+        "fetchone": cursor.fetchone,
+        "fetchmany": lambda: cursor.fetchmany(2),
+        "fetchall": cursor.fetchall,
+        "nextset": cursor.nextset,
+    }
+    task = asyncio.create_task(calls[operation]())
+    await asyncio.wait_for(native.operation.started.wait(), 1)
+
+    task.cancel()
+    await asyncio.wait_for(native.operation.settling.wait(), 1)
+    task.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done()
+
+    native.operation.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert native.operation.settled
+    assert cursor.rowcount == -1
+    description = cursor.description
+    assert (description[0][0] if description else None) == expected_description
+    assert cursor._result_ready.is_set()
+
+
+async def _scalar(connection, operation):
+    cursor = connection.cursor()
+    try:
+        await cursor.execute(operation, use_prepare=False)
+        row = await cursor.fetchone()
+        return row[0]
+    finally:
+        await cursor.close()
+
+
+async def _physical_connection_id(connection):
+    try:
+        return await _scalar(
+            connection,
+            "SELECT CONVERT(nvarchar(36), connection_id) "
+            "FROM sys.dm_exec_connections "
+            "WHERE session_id = @@SPID AND parent_connection_id IS NULL",
+        )
+    except Exception as error:
+        if "permission" in str(error).lower():
+            # Return the lease so the caller's pool shutdown does not mask the skip.
+            with suppress(Exception):
+                await connection.close()
+            pytest.skip("requires VIEW SERVER STATE to read sys.dm_exec_connections")
+        raise
+
+
+# Doc 2 section 8.2 scenario matrix (SQL-password scope).
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("max_size", 0),
+        ("max_size", -1),
+        ("max_size", True),
+        ("max_size", 1.5),
+        ("max_waiting", 0),
+        ("max_waiting", -1),
+        ("max_waiting", True),
+        ("max_waiting", 1.5),
+        ("acquire_timeout", 0),
+        ("acquire_timeout", -1),
+        ("acquire_timeout", True),
+        ("acquire_timeout", float("inf")),
+        ("cleanup_timeout", 0),
+        ("cleanup_timeout", float("nan")),
+        ("shutdown_timeout", 0),
+        ("shutdown_timeout", "5"),
+        ("idle_timeout", -1),
+        ("idle_timeout", True),
+        ("idle_timeout", float("nan")),
+    ),
+)
+async def test_pool_configuration_rejects_invalid_values(field, value):
+    config = {"acquire_timeout": 1, "cleanup_timeout": 1, "shutdown_timeout": 1, field: value}
+    with pytest.raises(InterfaceError, match=field):
+        _AsyncPool(**config)
+
+
+@pytest.mark.asyncio
+async def test_gather_above_max_size_respects_capacity_and_keeps_loop_responsive(
+    async_connection_string,
+):
+    pool = _AsyncPool(acquire_timeout=30, cleanup_timeout=10, shutdown_timeout=10, max_size=2)
+    loop = asyncio.get_running_loop()
+    active = peak = 0
+    sessions = set()
+    ticks = []
+    stop = asyncio.Event()
+
+    async def ticker():
+        while not stop.is_set():
+            ticks.append(loop.time())
+            await asyncio.sleep(0.01)
+
+    async def borrow():
+        nonlocal active, peak
+        connection = await _AsyncConnection.connect(
+            async_connection_string, autocommit=True, pool=pool
+        )
+        active += 1
+        peak = max(peak, active)
+        try:
+            sessions.add(await _scalar(connection, "WAITFOR DELAY '00:00:00.050'; SELECT @@SPID"))
+        finally:
+            active -= 1
+            await connection.close()
+
+    ticking = asyncio.create_task(ticker())
+    try:
+        await asyncio.gather(*(borrow() for _ in range(12)))
+    finally:
+        stop.set()
+        await ticking
+        await pool.aclose()
+
+    assert peak <= 2
+    assert len(sessions) <= 2
+    assert max(later - earlier for earlier, later in zip(ticks, ticks[1:])) < 0.25
+
+
+@pytest.mark.asyncio
+async def test_acquire_timeout_removes_waiter_and_retry_reenters_at_queue_tail(
+    async_connection_string,
+):
+    pool = _AsyncPool(
+        acquire_timeout=5,
+        cleanup_timeout=5,
+        shutdown_timeout=5,
+        max_size=1,
+        max_waiting=1,
+    )
+    held = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    second = None
+    try:
+        first = asyncio.create_task(
+            _AsyncConnection.connect(async_connection_string, pool=pool, acquire_timeout=0.3)
+        )
+        await asyncio.sleep(0.05)
+        with pytest.raises(OperationalError) as full:
+            await _AsyncConnection.connect(async_connection_string, pool=pool)
+        assert full.value.pool_reason == "WaitQueueFull"
+
+        with pytest.raises(OperationalError) as timed_out:
+            await first
+        assert timed_out.value.pool_reason == "AcquireTimeout"
+
+        second = asyncio.create_task(_AsyncConnection.connect(async_connection_string, pool=pool))
+        await asyncio.sleep(0.05)
+        assert not second.done()
+        with pytest.raises(OperationalError) as retry:
+            await _AsyncConnection.connect(async_connection_string, pool=pool, acquire_timeout=0.3)
+        assert retry.value.pool_reason == "WaitQueueFull"
+
+        await held.close()
+        held = None
+        replacement = await asyncio.wait_for(second, 5)
+        await replacement.close()
+    finally:
+        if held is not None:
+            await held.close()
+        if second is not None and not second.done():
+            second.cancel()
+            with suppress(BaseException):
+                await second
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_capacity_and_queue_limit_are_scoped_per_key(async_connection_string):
+    _skip_on_azure_sql_database(async_connection_string, "cannot connect to tempdb")
+    pool = _AsyncPool(
+        acquire_timeout=5,
+        cleanup_timeout=5,
+        shutdown_timeout=5,
+        max_size=1,
+        max_waiting=1,
+    )
+    master = _with_options(async_connection_string, database="master")
+    tempdb = _with_options(async_connection_string, database="tempdb")
+    held_master = await _AsyncConnection.connect(master, pool=pool)
+    held_tempdb = None
+    waiters = []
+    try:
+        waiters.append(asyncio.create_task(_AsyncConnection.connect(master, pool=pool)))
+        await asyncio.sleep(0.05)
+        with pytest.raises(OperationalError) as full:
+            await _AsyncConnection.connect(master, pool=pool)
+        assert full.value.pool_reason == "WaitQueueFull"
+
+        held_tempdb = await asyncio.wait_for(_AsyncConnection.connect(tempdb, pool=pool), 2)
+        waiters.append(asyncio.create_task(_AsyncConnection.connect(tempdb, pool=pool)))
+        await asyncio.sleep(0.05)
+        assert not waiters[1].done()
+
+        await held_master.close()
+        held_master = None
+        await held_tempdb.close()
+        held_tempdb = None
+        for connection in await asyncio.wait_for(asyncio.gather(*waiters), 5):
+            await connection.close()
+    finally:
+        for connection in (held_master, held_tempdb):
+            if connection is not None:
+                await connection.close()
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.cancel()
+            with suppress(BaseException):
+                connection = await waiter
+                await connection.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_raw_begin_under_autocommit_is_rolled_back_on_return(async_connection_string):
+    async with _pool_table(async_connection_string) as (pool, table):
+        async with await _AsyncConnection.connect(
+            async_connection_string, autocommit=True, pool=pool
+        ) as connection:
+            await _execute(connection, f"BEGIN TRANSACTION; INSERT INTO {table} VALUES (1)")
+
+        next_borrower = await _AsyncConnection.connect(
+            async_connection_string, autocommit=True, pool=pool
+        )
+        try:
+            assert await _scalar(next_borrower, "SELECT @@TRANCOUNT") == 0
+            assert await _scalar(next_borrower, f"SELECT COUNT(*) FROM {table}") == 0
+        finally:
+            await next_borrower.close()
+
+
+@pytest.mark.asyncio
+async def test_unread_results_are_drained_before_clean_exit_commit(async_connection_string):
+    async with _pool_table(async_connection_string) as (pool, table):
+        async with await _AsyncConnection.connect(async_connection_string, pool=pool) as connection:
+            cursor = connection.cursor()
+            await cursor.execute(
+                f"INSERT INTO {table} VALUES (1); SELECT 1; SELECT 2", use_prepare=False
+            )
+
+        assert await _table_values(async_connection_string, pool, table) == [1]
+
+
+@pytest.mark.asyncio
+async def test_delayed_error_while_draining_prevents_clean_exit_commit(async_connection_string):
+    async with _pool_table(async_connection_string) as (pool, table):
+        executed = False
+        with pytest.raises(DatabaseError):
+            async with await _AsyncConnection.connect(
+                async_connection_string, pool=pool
+            ) as connection:
+                cursor = connection.cursor()
+                await cursor.execute(
+                    f"INSERT INTO {table} VALUES (1); SELECT 1; SELECT 1/0", use_prepare=False
+                )
+                executed = True
+
+        assert executed
+        assert await _table_values(async_connection_string, pool, table) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_stays_closed_and_restores_capacity(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    closing = asyncio.create_task(connection.close())
+    await asyncio.sleep(0)
+    closing.cancel()
+    with suppress(asyncio.CancelledError):
+        await closing
+
+    assert connection.closed
+    replacement = await asyncio.wait_for(
+        _AsyncConnection.connect(async_connection_string, pool=pool), 5
+    )
+    try:
+        assert await _scalar(replacement, "SELECT 1") == 1
+    finally:
+        await replacement.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_retained_cursor_outlives_connection_reference_and_last_owner_discards(
+    async_connection_string,
+):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    connection = await _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool)
+    first_connection_id = await _physical_connection_id(connection)
+    cursor = connection.cursor()
+    del connection
+    gc.collect()
+
+    await cursor.execute("SELECT 1", use_prepare=False)
+    assert (await cursor.fetchone())[0] == 1
+    await cursor.close()
+    del cursor
+    gc.collect()
+
+    replacement = await asyncio.wait_for(
+        _AsyncConnection.connect(async_connection_string, autocommit=True, pool=pool), 5
+    )
+    try:
+        assert await _physical_connection_id(replacement) != first_connection_id
+    finally:
+        await replacement.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_closing_one_cursor_keeps_sibling_usable(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
+    connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    try:
+        closed = connection.cursor()
+        sibling = connection.cursor()
+        await closed.execute("SELECT 1", use_prepare=False)
+        await closed.close()
+        await sibling.execute("SELECT 2", use_prepare=False)
+        assert (await sibling.fetchone())[0] == 2
+        await sibling.close()
+    finally:
+        await connection.close()
+        await pool.aclose()
+
+
+def test_repeated_asyncio_run_uses_independent_pools(async_connection_string):
+    async def scenario():
+        pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
+        try:
+            connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+            try:
+                return await _scalar(connection, "SELECT 1")
+            finally:
+                await connection.close()
+        finally:
+            await pool.aclose()
+
+    assert asyncio.run(scenario()) == 1
+    assert asyncio.run(scenario()) == 1
+
+
+@pytest.mark.asyncio
+async def test_disable_discards_idle_and_reenable_resumes_reuse(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+
+    async def borrow():
+        connection = await _AsyncConnection.connect(
+            async_connection_string, autocommit=True, pool=pool
+        )
+        try:
+            return await _physical_connection_id(connection)
+        finally:
+            await connection.close()
+
+    try:
+        idle = await borrow()
+        pool.disable()
+        direct = await borrow()
+        pool.enable()
+        pooled = await borrow()
+        reused = await borrow()
+    finally:
+        await pool.aclose()
+
+    assert direct != idle
+    assert pooled not in (idle, direct)
+    assert reused == pooled
+
+
+@pytest.mark.asyncio
+async def test_pool_rejects_token_provider_before_io():
+    class Provider:
+        async def get_token(self, scope):
+            raise AssertionError("pooled connect must not request a token")
+
+    pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
+    try:
+        with pytest.raises(InterfaceError, match="SQL password"):
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                pool=pool,
+                token_provider=Provider(),
+            )
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_disable_keeps_checked_out_connections_usable(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5)
+    borrowed = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    try:
+        pool.disable()
+        assert await _scalar(borrowed, "SELECT 1") == 1
+    finally:
+        await borrowed.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_isolation_level_applies_per_checkout_and_resets(async_connection_string):
+    level_query = (
+        "SELECT transaction_isolation_level FROM sys.dm_exec_sessions WHERE session_id = @@SPID"
+    )
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    try:
+        serializable = await _AsyncConnection.connect(
+            async_connection_string,
+            autocommit=True,
+            pool=pool,
+            isolation_level="SERIALIZABLE",
+        )
+        first_connection_id = await _physical_connection_id(serializable)
+        assert await _scalar(serializable, level_query) == 4
+        await serializable.close()
+
+        default = await _AsyncConnection.connect(
+            async_connection_string, autocommit=True, pool=pool
+        )
+        try:
+            assert await _physical_connection_id(default) == first_connection_id
+            assert await _scalar(default, level_query) == 2
+        finally:
+            await default.close()
+
+        with pytest.raises(InterfaceError, match="isolation_level"):
+            await _AsyncConnection.connect(
+                async_connection_string, pool=pool, isolation_level="CHAOS"
+            )
+    finally:
+        await pool.aclose()
+
+    direct = await _AsyncConnection.connect(
+        async_connection_string, autocommit=True, isolation_level="REPEATABLE READ"
+    )
+    try:
+        assert await _scalar(direct, level_query) == 3
+    finally:
+        await direct.close()
+
+
+# Pool-key partitioning. Rust owns the canonical key; these tests prove the
+# Python adaptation forwards every field that key covers and that live
+# connections partition and reuse accordingly.
+
+# Mirrors STRING_OPTIONS and INTEGER_OPTIONS in mssql-py-core's connection_key,
+# whose every_accepted_option_has_a_partition_or_equivalence_case test covers each.
+NATIVE_POOL_KEY_FIELDS = {
+    "application_intent",
+    "application_name",
+    "authentication",
+    "connect_retry_count",
+    "connect_retry_interval",
+    "connect_timeout",
+    "database",
+    "encryption",
+    "host_name_in_certificate",
+    "ip_address_preference",
+    "keep_alive",
+    "keep_alive_interval",
+    "multi_subnet_failover",
+    "packet_size",
+    "password",
+    "server",
+    "server_certificate",
+    "server_spn",
+    "trust_server_certificate",
+    "trusted_connection",
+    "user_name",
+}
+
+
+def test_async_adaptation_forwards_exactly_the_native_pool_key_fields():
+    forwarded = set(_PYCORE_CONNECTION_KEY_MAP.values()) | {"connect_timeout"}
+    assert forwarded == NATIVE_POOL_KEY_FIELDS
+
+
+def _toggled_encryption(params):
+    current = params.get("encrypt", "").lower()
+    return {
+        "encrypt": "yes" if current in ("no", "false", "optional") else "no",
+        "trustservercertificate": "yes",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variant", "timeout"),
+    (
+        ({"database": "tempdb"}, 0),
+        ({"app": "mssql-python-pool-key"}, 0),
+        ({"applicationintent": "ReadOnly"}, 0),
+        (_toggled_encryption, 0),
+        ({"packetsize": "8192"}, 0),
+        ({"keepalive": "45"}, 0),
+        ({"keepaliveinterval": "2"}, 0),
+        ({"connectretryinterval": "11"}, 0),
+        ({}, 17),
+    ),
+    ids=(
+        "database",
+        "app",
+        "intent",
+        "encrypt",
+        "packet",
+        "keepalive",
+        "keepinterval",
+        "retryinterval",
+        "login-timeout",
+    ),
+)
+async def test_connection_option_changes_partition_physical_reuse(
+    async_connection_string, variant, timeout
+):
+    params = _ConnectionStringParser()._parse(async_connection_string)
+    options = variant(params) if callable(variant) else variant
+    if "database" in options:
+        _skip_on_azure_sql_database(async_connection_string, "cannot connect to tempdb")
+    current = {_canonical_key(key): value for key, value in params.items()}
+    if options and all(current.get(_canonical_key(key)) == value for key, value in options.items()):
+        pytest.skip("connection string already uses the variant value")
+    variant_string = _with_options(async_connection_string, **options)
+    pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5)
+    try:
+        base_id = await _borrow_physical_id(async_connection_string, pool)
+        variant_id = await _borrow_physical_id(variant_string, pool, timeout=timeout)
+        assert variant_id != base_id
+        assert await _borrow_physical_id(async_connection_string, pool) == base_id
+        assert await _borrow_physical_id(variant_string, pool, timeout=timeout) == variant_id
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_server_endpoint_partitions_physical_reuse(async_connection_string):
+    _skip_on_azure_sql_database(async_connection_string, "gateway routing needs the server name")
+    params = _ConnectionStringParser()._parse(async_connection_string)
+    server = params.get("server") or params.get("addr") or params.get("address")
+    host = server.removeprefix("tcp:").split(",")[0].split("\\")[0]
+    try:
+        address = socket.gethostbyname(host)
+    except OSError:
+        pytest.skip("server host does not resolve locally")
+    if address == host:
+        pytest.skip("server is already addressed by IP")
+    variant = _with_options(async_connection_string, server=server.replace(host, address, 1))
+    pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5)
+    try:
+        base_id = await _borrow_physical_id(async_connection_string, pool)
+        assert await _borrow_physical_id(variant, pool) != base_id
+        assert await _borrow_physical_id(async_connection_string, pool) == base_id
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_per_lease_settings_share_one_physical_connection(async_connection_string):
+    pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    try:
+        base_id = await _borrow_physical_id(async_connection_string, pool)
+        assert await _borrow_physical_id(async_connection_string, pool, autocommit=False) == base_id
+        assert (
+            await _borrow_physical_id(async_connection_string, pool, isolation_level="SERIALIZABLE")
+            == base_id
+        )
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wrong_password_never_reuses_pooled_session(async_connection_string):
+    params = _ConnectionStringParser()._parse(async_connection_string)
+    if not params.get("pwd"):
+        pytest.skip("requires SQL password authentication")
+    wrong = _with_options(async_connection_string, pwd=params["pwd"] + "-wrong")
+    pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5)
+    try:
+        base_id = await _borrow_physical_id(async_connection_string, pool)
+        with pytest.raises(Error):
+            await _AsyncConnection.connect(wrong, pool=pool)
+        assert await _borrow_physical_id(async_connection_string, pool) == base_id
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_different_sql_login_gets_its_own_session(async_connection_string):
+    _skip_on_azure_sql_database(async_connection_string, "server logins are managed differently")
+    login = f"pool_key_{uuid4().hex[:12]}"
+    password = f"Pk1!{uuid4().hex}"
+    master = _with_options(async_connection_string, database="master")
+    admin = await _AsyncConnection.connect(master, autocommit=True)
+    try:
+        try:
+            await _execute(
+                admin,
+                f"CREATE LOGIN [{login}] WITH PASSWORD = N'{password}', CHECK_POLICY = OFF",
+            )
+        except Error as error:
+            if "permission" in str(error).lower():
+                pytest.skip("requires permission to create a SQL login")
+            raise
+        other = _with_options(master, uid=login, pwd=password)
+        pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5)
+        try:
+            base_id = await _borrow_physical_id(master, pool)
+            base_login = await _borrow_scalar(master, pool, "SELECT SUSER_SNAME()")
+            assert await _borrow_scalar(other, pool, "SELECT SUSER_SNAME()") == login
+            assert await _borrow_scalar(master, pool, "SELECT SUSER_SNAME()") == base_login
+            assert await _borrow_physical_id(master, pool) == base_id
+        finally:
+            await pool.aclose()
+    finally:
+        for _ in range(10):
+            try:
+                await _execute(admin, f"IF SUSER_ID(N'{login}') IS NOT NULL DROP LOGIN [{login}]")
+                break
+            except Error:
+                await asyncio.sleep(0.2)
+        await admin.close()
+
+
+# Sync/async parity through pooled connections.
+
+PARITY_QUERY = (
+    "SELECT CAST(42 AS int) AS i, CAST(9007199254740993 AS bigint) AS b, "
+    "CAST(12.345 AS decimal(10,3)) AS d, N'h\u00e9llo' AS s, CAST(NULL AS int) AS n, "
+    "CAST(1 AS bit) AS f, CAST('2024-01-02T03:04:05.1234567' AS datetime2) AS dt, "
+    "CAST(0x0102 AS varbinary(4)) AS vb, "
+    "CAST('6F9619FF-8B86-D011-B42D-00C04FC964FF' AS uniqueidentifier) AS u, "
+    "CAST(1.5 AS float) AS fl"
+)
+
+
+@pytest.mark.asyncio
+async def test_pooled_results_match_direct_async_and_sync(async_connection_string):
+    sync_connection = connect(async_connection_string)
+    try:
+        sync_cursor = sync_connection.cursor()
+        sync_cursor.execute(PARITY_QUERY)
+        expected = (tuple(sync_cursor.fetchone()), [col[:2] for col in sync_cursor.description])
+    finally:
+        sync_connection.close()
+
+    async def observe(**options):
+        connection = await _AsyncConnection.connect(async_connection_string, **options)
+        cursor = connection.cursor()
+        try:
+            await cursor.execute(PARITY_QUERY, use_prepare=False)
+            return (tuple(await cursor.fetchone()), [col[:2] for col in cursor.description])
+        finally:
+            await cursor.close()
+            await connection.close()
+
+    pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    try:
+        assert await observe() == expected
+        assert await observe(pool=pool) == expected
+        assert await observe(pool=pool) == expected
+    finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "sync_matches"),
+    (
+        ("SELECT 1/0", True),
+        ("SELECT * FROM pool_parity_missing_table", True),
+        # Direct async already maps severity-16 RAISERROR to DatabaseError while
+        # sync maps it to ProgrammingError; pooling must match direct async.
+        ("RAISERROR('pool parity', 16, 1)", False),
+    ),
+)
+async def test_pooled_sql_errors_match_direct_async_and_sync(
+    async_connection_string, operation, sync_matches
+):
+    def sync_error():
+        connection = connect(async_connection_string)
+        try:
+            with pytest.raises(Error) as caught:
+                cursor = connection.cursor()
+                cursor.execute(operation)
+                cursor.fetchall()
+            return type(caught.value)
+        finally:
+            connection.close()
+
+    async def async_error(**options):
+        connection = await _AsyncConnection.connect(async_connection_string, **options)
+        cursor = connection.cursor()
+        try:
+            with pytest.raises(Error) as caught:
+                await cursor.execute(operation, use_prepare=False)
+                await cursor.fetchall()
+            return type(caught.value)
+        finally:
+            await cursor.close()
+            await connection.close()
+
+    pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    try:
+        direct = await async_error()
+        assert await async_error(pool=pool) is direct
+        assert await _borrow_scalar(async_connection_string, pool, "SELECT 1") == 1
+    finally:
+        await pool.aclose()
+    if sync_matches:
+        assert sync_error() is direct
+
+
+@pytest.mark.asyncio
+async def test_pooled_transaction_outcomes_and_rowcount_match_sync(async_connection_string):
+    table = f"pool_parity_{uuid4().hex}"
+
+    def sync_sequence():
+        setup = connect(async_connection_string, autocommit=True)
+        setup.cursor().execute(f"CREATE TABLE {table} (id int NOT NULL)")
+        setup.close()
+        connection = connect(async_connection_string)
+        cursor = connection.cursor()
+        cursor.execute(f"INSERT INTO {table} VALUES (1), (2), (3)")
+        rowcount = cursor.rowcount
+        connection.commit()
+        cursor.execute(f"INSERT INTO {table} VALUES (4)")
+        connection.rollback()
+        cursor.execute(f"INSERT INTO {table} VALUES (5)")
+        connection.close()
+        with connect(async_connection_string) as connection:
+            connection.cursor().execute(f"INSERT INTO {table} VALUES (6)")
+        with suppress(RuntimeError):
+            with connect(async_connection_string) as connection:
+                connection.cursor().execute(f"INSERT INTO {table} VALUES (7)")
+                raise RuntimeError("rollback")
+        check = connect(async_connection_string, autocommit=True)
+        try:
+            cursor = check.cursor()
+            cursor.execute(f"SELECT id FROM {table} ORDER BY id")
+            values = [row[0] for row in cursor.fetchall()]
+            cursor.execute(f"DROP TABLE {table}")
+        finally:
+            check.close()
+        return rowcount, values
+
+    async def async_sequence(pool):
+        async with _pool_table(async_connection_string) as (_, async_table):
+            connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+            cursor = connection.cursor()
+            await cursor.execute(
+                f"INSERT INTO {async_table} VALUES (1), (2), (3)", use_prepare=False
+            )
+            rowcount = cursor.rowcount
+            await connection.commit()
+            await cursor.execute(f"INSERT INTO {async_table} VALUES (4)", use_prepare=False)
+            await connection.rollback()
+            await cursor.execute(f"INSERT INTO {async_table} VALUES (5)", use_prepare=False)
+            await connection.close()
+            async with await _AsyncConnection.connect(
+                async_connection_string, pool=pool
+            ) as connection:
+                await _execute(connection, f"INSERT INTO {async_table} VALUES (6)")
+            with suppress(RuntimeError):
+                async with await _AsyncConnection.connect(
+                    async_connection_string, pool=pool
+                ) as connection:
+                    await _execute(connection, f"INSERT INTO {async_table} VALUES (7)")
+                    raise RuntimeError("rollback")
+            return rowcount, await _table_values(async_connection_string, pool, async_table)
+
+    pool = _AsyncPool(acquire_timeout=10, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    try:
+        assert await async_sequence(pool) == sync_sequence() == (3, [1, 2, 3, 6])
+    finally:
+        await pool.aclose()
+
+
+def test_sync_and_async_pool_settings_are_independent(async_connection_string):
+    body = """
+        import asyncio, os, sys, warnings
+        warnings.simplefilter("ignore")
+        import mssql_python
+        from mssql_python.async_query import _AsyncConnection, _AsyncPool
+
+        conn_str = os.environ["DB_CONNECTION_STRING"]
+        id_query = (
+            "SELECT CONVERT(nvarchar(36), connection_id) FROM sys.dm_exec_connections "
+            "WHERE session_id = @@SPID AND parent_connection_id IS NULL"
+        )
+
+        def sync_id():
+            connection = mssql_python.connect(conn_str)
+            try:
+                cursor = connection.cursor()
+                try:
+                    cursor.execute(id_query)
+                except Exception as error:
+                    if "permission" in str(error).lower():
+                        sys.stderr.write("requires VIEW SERVER STATE")
+                        sys.exit(77)
+                    raise
+                return cursor.fetchone()[0]
+            finally:
+                connection.close()
+
+        async def async_id(connection):
+            cursor = connection.cursor()
+            try:
+                await cursor.execute(id_query, use_prepare=False)
+                return (await cursor.fetchone())[0]
+            finally:
+                await cursor.close()
+
+        async def main():
+            pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=2)
+            try:
+                # Sync max_size=1 does not cap the async pool.
+                first = await _AsyncConnection.connect(conn_str, autocommit=True, pool=pool)
+                second = await asyncio.wait_for(
+                    _AsyncConnection.connect(conn_str, autocommit=True, pool=pool), 5
+                )
+                ids = {await async_id(first), await async_id(second)}
+                await first.close()
+                await second.close()
+                assert len(ids) == 2
+
+                # Disabling the async pool leaves sync reuse intact.
+                pool.disable()
+                assert sync_id() == sync_id()
+            finally:
+                await pool.aclose()
+
+            # Disabling sync pooling leaves async reuse intact.
+            mssql_python.pooling(enabled=False)
+            single = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+            try:
+                reused = []
+                for _ in range(2):
+                    connection = await _AsyncConnection.connect(
+                        conn_str, autocommit=True, pool=single
+                    )
+                    reused.append(await async_id(connection))
+                    await connection.close()
+                assert reused[0] == reused[1]
+            finally:
+                await single.aclose()
+
+        mssql_python.pooling(max_size=1, idle_timeout=600)
+        asyncio.run(main())
+    """
+    env = os.environ.copy()
+    env["DB_CONNECTION_STRING"] = async_connection_string
+    process = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(body)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if process.returncode == 77:
+        pytest.skip(process.stderr.strip())
+    assert process.returncode == 0, process.stdout + process.stderr
+
+
+async def _borrow_physical_id(connection_string, pool, *, timeout=0, autocommit=True, **options):
+    connection = await _AsyncConnection.connect(
+        connection_string, autocommit=autocommit, timeout=timeout, pool=pool, **options
+    )
+    try:
+        return await _physical_connection_id(connection)
+    finally:
+        await connection.close()
+
+
+async def _borrow_scalar(connection_string, pool, operation):
+    connection = await _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
+    try:
+        return await _scalar(connection, operation)
+    finally:
+        await connection.close()
+
+
+async def _execute(connection, operation):
+    cursor = connection.cursor()
+    try:
+        await cursor.execute(operation, use_prepare=False)
+    finally:
+        await cursor.close()
+
+
+async def _table_values(connection_string, pool, table):
+    connection = await _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
+    cursor = connection.cursor()
+    try:
+        await cursor.execute(f"SELECT id FROM {table} ORDER BY id", use_prepare=False)
+        return [row[0] for row in await cursor.fetchall()]
+    finally:
+        await cursor.close()
+        await connection.close()
+
+
+@asynccontextmanager
+async def _pool_table(connection_string):
+    table = f"pool_scenario_{uuid4().hex}"
+    pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
+    setup = await _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
+    await _execute(setup, f"CREATE TABLE {table} (id int NOT NULL)")
+    await setup.close()
+    try:
+        yield pool, table
+    finally:
+        cleanup = await _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
+        with suppress(Exception):
+            await _execute(cleanup, f"DROP TABLE {table}")
+        await cleanup.close()
+        await pool.aclose()
+
+
+def _with_options(connection_string, **options):
+    params = _ConnectionStringParser()._parse(connection_string)
+    for key, value in options.items():
+        canonical = _canonical_key(key)
+        params = {name: kept for name, kept in params.items() if _canonical_key(name) != canonical}
+        params[key.lower()] = str(value)
+    return _ConnectionStringBuilder(params).build()
+
+
+def _canonical_key(key):
+    return _ConnectionStringParser.normalize_key(key) or key.lower()
+
+
+def test_with_options_replaces_existing_synonyms():
+    rebuilt = _with_options(
+        "Addr=old-host;Packet Size=4096;APP=old;UID=user",
+        server="new-host",
+        packetsize="8192",
+        app="new",
+    )
+    params = _ConnectionStringParser()._parse(rebuilt)
+    assert {_canonical_key(key): value for key, value in params.items()} == {
+        "Server": "new-host",
+        "PacketSize": "8192",
+        "APP": "new",
+        "UID": "user",
+    }
+
+
+def _skip_on_azure_sql_database(connection_string, reason):
+    # Same detection as tests/conftest.py::is_azure_sql_connection.
+    if re.search(r"server\s*=\s*[^;]*database\.windows\.net", connection_string.lower()):
+        pytest.skip(f"Azure SQL Database: {reason}")
