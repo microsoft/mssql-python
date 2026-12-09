@@ -1,7 +1,10 @@
 """Native mssql-py-core dependency boundary for asynchronous queries."""
 
 from importlib import import_module
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
+
+from ..exceptions import NotSupportedError
 
 if TYPE_CHECKING:
     from .._pycore_types import PyCoreModule
@@ -25,3 +28,23 @@ def load_py_core() -> "PyCoreModule":
         raise ImportError(f"mssql_py_core does not provide the required async types: {missing}")
 
     return cast("PyCoreModule", py_core)
+
+
+def json_snapshot_factory() -> Callable[[str], object]:
+    """Require the owned scalar/batch snapshot contract, not just a carrier."""
+    message = (
+        "Json parameters require an async mssql-python-rs runtime supporting "
+        "JSON snapshot bridge version 1"
+    )
+    try:
+        py_core = load_py_core()
+    except ImportError as error:
+        raise NotSupportedError(message, "") from error
+    version = getattr(py_core, "_ASYNC_JSON_SNAPSHOT_VERSION", None)
+    if (
+        type(version) is not int
+        or version != 1
+        or not callable(getattr(py_core, "_JsonSnapshot", None))
+    ):
+        raise NotSupportedError(message, "")
+    return py_core._JsonSnapshot
