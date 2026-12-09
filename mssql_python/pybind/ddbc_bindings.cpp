@@ -9232,6 +9232,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     arrowTestPointers["SQLDescribeParam_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDescribeParam_ptr);
     arrowTestPointers["SQLBindParameter_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLBindParameter_ptr);
     arrowTestPointers["SQLExecute_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLExecute_ptr);
+    arrowTestPointers["SQLMoreResults_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLMoreResults_ptr);
     arrowTestPointers["SQLParamData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLParamData_ptr);
     arrowTestPointers["SQLPutData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLPutData_ptr);
     arrowTestPointers["SQLGetData_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLGetData_ptr);

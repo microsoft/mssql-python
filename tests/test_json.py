@@ -1,6 +1,6 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
-"""Native JSON success cases need a preview; rejection cases use the shipped driver."""
+"""Preview JSON qualification and shipped-provider binding/control-flow regressions."""
 
 import json
 import os
@@ -11,6 +11,7 @@ import uuid
 from dataclasses import FrozenInstanceError
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -327,6 +328,196 @@ def test_json_callproc_output_unsupported_bind(db_connection, inout):
             assert cursor.execute("SELECT 1").fetchval() == 1
         finally:
             cursor.execute("DROP PROCEDURE #json_unsupported_output")
+
+
+@pytest.mark.parametrize("mode", ["text", "objects"])
+def test_json_callproc_interposed_outputs_with_shipped_driver(conn_str, mode):
+    """Exercise JSON buffers, not provider JSON support, in an isolated process."""
+    from mssql_python import ddbc_bindings
+
+    addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
+    if not all(name in addresses for name in ("SQLBindParameter_ptr", "SQLMoreResults_ptr")):
+        # Non-Windows builds export the pointers even without the test-only accessor.
+        if sys.platform == "win32":
+            if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+                pytest.fail("Requested JSON output binding interposition is unavailable")
+            pytest.skip("Requires a test-interposition build on Windows")
+    env = os.environ.copy()
+    env["DB_CONNECTION_STRING"] = str(conn_str)
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    command = [sys.executable]
+    coverage_module = sys.modules.get("coverage")
+    coverage = coverage_module.Coverage.current() if coverage_module is not None else None
+    if coverage is not None:
+        # pytest-cov combines parallel data, including this isolated native probe.
+        env["COVERAGE_FILE"] = coverage.get_option("run:data_file")
+        command.extend(["-m", "coverage", "run", "--parallel-mode", "--source=mssql_python"])
+    command.extend([str(Path(__file__).resolve()), mode])
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _run_json_output_interposition(mode):
+    import ctypes as ct
+
+    from mssql_python import SQL_WVARCHAR, ddbc_bindings
+
+    callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+    bind_type = callback(
+        ct.c_short,
+        ct.c_void_p,
+        ct.c_ushort,
+        ct.c_short,
+        ct.c_short,
+        ct.c_short,
+        ct.c_size_t,
+        ct.c_short,
+        ct.c_void_p,
+        ct.c_ssize_t,
+        ct.POINTER(ct.c_ssize_t),
+    )
+    more_type = callback(ct.c_short, ct.c_void_p)
+    with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+        addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
+        library = ct.CDLL(ddbc_bindings.module.__file__)
+        pointers = {
+            name: (
+                ct.c_void_p.from_address(addresses[name])
+                if name in addresses
+                else ct.c_void_p.in_dll(library, name)
+            )
+            for name in ("SQLBindParameter_ptr", "SQLMoreResults_ptr")
+        }
+        originals = {name: pointer.value for name, pointer in pointers.items()}
+        real_bind = bind_type(originals["SQLBindParameter_ptr"])
+        real_more = more_type(originals["SQLMoreResults_ptr"])
+        bindings = []
+        invalid_length = None
+        active_cursor = None
+        pending_output = False
+
+        @bind_type
+        def bind(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator):
+            nonlocal pending_output
+            if sqltype == SQL_JSON:
+                pending_output = True
+                bindings.append((ordinal, direction, ctype, size, scale, length, indicator))
+                # Only this driver call is text-backed; native JSON detection,
+                # buffer ownership and output extraction stay on the real path.
+                sqltype = SQL_WVARCHAR
+            return real_bind(
+                stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator
+            )
+
+        @more_type
+        def more(stmt):
+            nonlocal pending_output
+            rc = real_more(stmt)
+            if rc == 100 and pending_output:  # SQL_NO_DATA: outputs are ready.
+                pending_output = False
+                active_cursor.json_output = "objects" if mode == "text" else "text"
+                if invalid_length is not None:
+                    bindings[-1][-1][0] = invalid_length
+            return rc
+
+        try:
+            pointers["SQLBindParameter_ptr"].value = ct.cast(bind, ct.c_void_p).value
+            pointers["SQLMoreResults_ptr"].value = ct.cast(more, ct.c_void_p).value
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    CREATE PROCEDURE #json_echo @out NVARCHAR(MAX) OUTPUT,
+                        @io NVARCHAR(MAX) OUTPUT AS
+                    BEGIN
+                        SET NOCOUNT ON;
+                        SELECT @io AS initial_value;
+                        SELECT CAST(NULL AS NVARCHAR(MAX)) AS empty_value WHERE 1=0;
+                        SET @out=@io;
+                    END
+                """)
+                active_cursor = cursor
+                for initial in (None, {"v": "\U0001f600\u4e2d" * 5000}, []):
+                    out = OutputParameter(SQL_JSON, 20000)
+                    io = InputOutputParameter(
+                        None if initial is None else Json(initial), size=20000
+                    )
+                    expected_text = None if initial is None else Json(initial)._text
+                    expected = initial if mode == "objects" else expected_text
+                    for _ in range(2):
+                        cursor.json_output = mode
+                        before = len(bindings)
+                        assert cursor.callproc("#json_echo", [out, io]) == [expected, expected]
+                        assert [out.value, io.value] == [expected, expected]
+                        if mode == "objects" and initial is not None:
+                            assert out.value is not io.value
+                        assert [entry[:-1] for entry in bindings[before:]] == [
+                            (1, 4, -8, 0, 0, 40002),
+                            (2, 2, -8, 0, 0, 40002),
+                        ]
+                        # The surrogate SQL type is text, never a native JSON result column.
+                        assert cursor.fetchval() == expected_text
+                        assert cursor.nextset()
+                        assert cursor.fetchall() == []
+                        assert not cursor.nextset()
+
+                cursor.execute("CREATE TABLE #json_output_calls (n INT)")
+                text = '{"v":"' + "\U0001f600" * 20 + '"}'
+                units = len(text.encode("utf-16-le")) // 2
+                cursor.execute(f"""
+                    CREATE PROCEDURE #json_overflow @a NVARCHAR(MAX) OUTPUT,
+                        @b NVARCHAR(MAX) OUTPUT AS
+                    BEGIN
+                        SET NOCOUNT ON;
+                        INSERT INTO #json_output_calls VALUES (1);
+                        SELECT 7 AS result;
+                        SET @a=N'{{"ok":1}}';
+                        SET @b=N'{text}';
+                    END
+                """)
+                first, second = OutputParameter(SQL_JSON, 100), OutputParameter(SQL_JSON, units - 1)
+                first.value, second.value = "previous first", "previous second"
+                cursor.json_output = mode
+                with pytest.raises(DataError) as caught:
+                    cursor.callproc("#json_overflow", [first, second])
+                assert caught.value.sqlstate == "22001"
+                assert [first.value, second.value] == ["previous first", "previous second"]
+                assert cursor.execute("SELECT COUNT(*) FROM #json_output_calls").fetchval() == 1
+                second.size = units
+                cursor.json_output = mode
+                returned = cursor.callproc("#json_overflow", [first, second])
+                assert returned[1] == (json.loads(text) if mode == "objects" else text)
+                assert cursor.fetchval() == 7
+                assert not cursor.nextset()
+                assert cursor.execute("SELECT COUNT(*) FROM #json_output_calls").fetchval() == 2
+
+                # Corrupt only the final length, after real ODBC has drained the results.
+                for invalid_length in (-4, 1, 202):
+                    first, second = OutputParameter(SQL_JSON, 100), OutputParameter(SQL_JSON, 100)
+                    first.value, second.value = "previous first", "previous second"
+                    cursor.json_output = mode
+                    with pytest.raises(DataError, match="invalid length"):
+                        cursor.callproc("#json_overflow", [first, second])
+                    assert [first.value, second.value] == ["previous first", "previous second"]
+                    assert cursor.execute("SELECT 1").fetchval() == 1
+                invalid_length = None
+
+                cursor.execute("""
+                    CREATE PROCEDURE #json_decode @a NVARCHAR(MAX) OUTPUT,
+                        @b NVARCHAR(MAX) OUTPUT AS
+                    BEGIN SET NOCOUNT ON; SET @a=N'[]'; SET @b=N'{'; END
+                """)
+                first, second = OutputParameter(SQL_JSON, 10), OutputParameter(SQL_JSON, 10)
+                first.value, second.value = "previous first", "previous second"
+                cursor.json_output = mode
+                if mode == "objects":
+                    with pytest.raises(DataError, match="output parameter 2"):
+                        cursor.callproc("#json_decode", [first, second])
+                    assert [first.value, second.value] == ["previous first", "previous second"]
+                else:
+                    assert cursor.callproc("#json_decode", [first, second]) == ["[]", "{"]
+                assert cursor.execute("SELECT 1").fetchval() == 1
+        finally:
+            for name, address in originals.items():
+                pointers[name].value = address
 
 
 @pytest.mark.skipif(
@@ -1044,11 +1235,11 @@ def test_json_callproc_decode_failure_does_not_publish_outputs(json_connection, 
         assert cursor.execute("SELECT 1").fetchval() == 1
 
 
-def test_json_callproc_rejects_unqualified_provider(json_connection, monkeypatch):
+def test_json_callproc_rejects_unqualified_provider(db_connection, monkeypatch):
     from mssql_python import ddbc_bindings
     from mssql_python.odbc_provider import ProviderManager
 
-    with json_connection.cursor() as cursor:
+    with db_connection.cursor() as cursor:
         native = Mock(side_effect=AssertionError("Unqualified callproc must not execute"))
         monkeypatch.setattr(ddbc_bindings, "DDBCCallProc", native)
         monkeypatch.setattr(ProviderManager, "effective", lambda: "mssql-odbc")
@@ -1083,19 +1274,23 @@ def test_json_callproc_mixed_vector_outputs(json_connection, conn_str):
     ],
 )
 def test_json_callproc_validates_mutated_inout_before_execution(
-    json_connection, attribute, value, error
+    db_connection, attribute, value, error
 ):
-    with json_connection.cursor() as cursor:
+    with db_connection.cursor() as cursor:
         cursor.execute("CREATE TABLE #json_rejected_calls (n INT)")
-        cursor.execute("""
-            CREATE PROCEDURE #json_rejected @io JSON OUTPUT AS
-            BEGIN SET NOCOUNT ON; INSERT INTO #json_rejected_calls VALUES (1); END
-        """)
-        io = InputOutputParameter(Json({}), size=10)
-        setattr(io, attribute, value)
-        with pytest.raises(error):
-            cursor.callproc("#json_rejected", [io])
-        assert cursor.execute("SELECT COUNT(*) FROM #json_rejected_calls").fetchval() == 0
+        try:
+            cursor.execute("""
+                CREATE PROCEDURE #json_rejected @io NVARCHAR(MAX) OUTPUT AS
+                BEGIN SET NOCOUNT ON; INSERT INTO #json_rejected_calls VALUES (1); END
+            """)
+            io = InputOutputParameter(Json({}), size=10)
+            setattr(io, attribute, value)
+            with pytest.raises(error):
+                cursor.callproc("#json_rejected", [io])
+            assert cursor.execute("SELECT COUNT(*) FROM #json_rejected_calls").fetchval() == 0
+        finally:
+            cursor.execute("DROP PROCEDURE IF EXISTS #json_rejected")
+            cursor.execute("DROP TABLE #json_rejected_calls")
 
 
 @pytest.mark.parametrize("execution", ["execute", "callproc"])
@@ -1887,3 +2082,7 @@ def test_json_arrow_returns_text_not_decoded_objects(json_connection, method, ou
         values = result.column("doc").to_pylist()
         assert json.loads(values[0]) == json.loads(text)
         assert values[1:] == [None, "[]"]
+
+
+if __name__ == "__main__":
+    _run_json_output_interposition(sys.argv[1])
