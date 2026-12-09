@@ -60,14 +60,88 @@ def _run_in_subprocess(body: str, conn_str: str) -> None:
         )
 
 
-@pytest.mark.skipif(
-    os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1",
-    reason="Set MSSQL_TEST_USER_AGENT_V2=1 with a qualified User Agent V2 ODBC runtime",
-)
-def test_registered_application_physical_pool_isolation(conn_str):
+def _run_registered_application_interposition(body, conn_str):
+    """Simulate identity acceptance only; all login and pool operations remain real."""
+    from mssql_python import ddbc_bindings
+
+    addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
+    if not {"SQLSetConnectAttr_ptr", "SQLDriverConnect_ptr"} <= addresses.keys():
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested registered application interposition is unavailable")
+        pytest.skip("Requires a test-interposition build")
+    if not conn_str:
+        pytest.skip("DB_CONNECTION_STRING is required for native identity tests")
+    if mssql_python.get_native_provider_info()["id"] != "msodbcsql18":
+        pytest.skip("Identity interposition tests the Microsoft ODBC provider")
+    setup = textwrap.dedent("""
+        import ctypes as ct
+        import os
+        import pytest
+        import mssql_python as ms
+        from mssql_python import connection as connection_module
+        from mssql_python import ddbc_bindings as ddbc
+        from mssql_python.constants import ConstantsDDBC
+
+        bootstrap = ddbc.Connection(os.environ["DB_CONNECTION_STRING"], False)
+        bootstrap.close()
+        addresses = ddbc.module._arrow_test_pointer_addresses
+        attribute_pointer = ct.c_void_p.from_address(addresses["SQLSetConnectAttr_ptr"])
+        login_pointer = ct.c_void_p.from_address(addresses["SQLDriverConnect_ptr"])
+        original_attribute, original_login = attribute_pointer.value, login_pointer.value
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        attribute_type = callback(
+            ct.c_short, ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int
+        )
+        login_type = callback(
+            ct.c_short, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_short,
+            ct.c_void_p, ct.c_short, ct.c_void_p, ct.c_ushort,
+        )
+        set_attribute = attribute_type(original_attribute)
+        driver_connect = login_type(original_login)
+        identities, logins, resets, events = [], [], [], []
+        fail_identity = False
+
+        @attribute_type
+        def intercept_attribute(handle, attribute, value, length):
+            if attribute == ms.SQL_COPT_SS_REGISTERED_APPLICATION:
+                identities.append((value or 0, length))
+                events.append("identity")
+                return -1 if fail_identity else 0
+            if attribute == ConstantsDDBC.SQL_ATTR_RESET_CONNECTION.value:
+                resets.append(handle)
+            return set_attribute(handle, attribute, value, length)
+
+        @login_type
+        def intercept_login(handle, window, text, count, output, capacity, actual, completion):
+            logins.append(handle)
+            events.append("login")
+            return driver_connect(
+                handle, window, text, count, output, capacity, actual, completion
+            )
+
+        original_gate = connection_module._REGISTERED_APPLICATION_RUNTIME_QUALIFIED
+        try:
+            attribute_pointer.value = ct.cast(intercept_attribute, ct.c_void_p).value
+            login_pointer.value = ct.cast(intercept_login, ct.c_void_p).value
+            connection_module._REGISTERED_APPLICATION_RUNTIME_QUALIFIED = True
+        """)
+    cleanup = textwrap.dedent("""
+        finally:
+            connection_module._REGISTERED_APPLICATION_RUNTIME_QUALIFIED = original_gate
+            attribute_pointer.value, login_pointer.value = original_attribute, original_login
+            ms.pooling(enabled=False)
+        """)
+    _run_in_subprocess(setup + textwrap.indent(textwrap.dedent(body), "    ") + cleanup, conn_str)
+
+
+@pytest.mark.parametrize("interpose", [True, False], ids=["shipped-interposed", "preview"])
+def test_registered_application_physical_pool_isolation(conn_str, interpose):
+    if not interpose and os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1":
+        pytest.skip("Set MSSQL_TEST_USER_AGENT_V2=1 with a qualified User Agent V2 ODBC runtime")
     if not conn_str:
         pytest.skip("Requires SQL Server and a User Agent V2 ODBC runtime")
-    _run_in_subprocess(
+    run = _run_registered_application_interposition if interpose else _run_in_subprocess
+    run(
         """
         import os
         import sys
@@ -116,6 +190,79 @@ def test_registered_application_physical_pool_isolation(conn_str):
         """,
         str(conn_str),
     )
+
+
+@pytest.mark.parametrize("application_id", [None, 0, 1, 3, 6, 65535])
+@pytest.mark.parametrize("packet_size", [False, True])
+def test_registered_application_interposed_pool_reuse(conn_str, application_id, packet_size):
+    _run_registered_application_interposition(
+        f"application_id = {application_id!r}\npacket_size = {packet_size!r}\n"
+        + textwrap.dedent(
+            """
+            ms.pooling(max_size=2)
+            attrs = {ms.SQL_ATTR_PACKET_SIZE: 4096} if packet_size else {}
+            if application_id is not None:
+                attrs[ms.SQL_COPT_SS_REGISTERED_APPLICATION] = application_id
+            close_resets = []
+            for _ in range(4):
+                conn = ms.connect(
+                    os.environ["DB_CONNECTION_STRING"], attrs_before=attrs, autocommit=True
+                )
+                before_close = len(resets)
+                conn.close()
+                close_resets.append(len(resets) - before_close)
+            expected = 1 if application_id is None else application_id
+            assert identities == [(expected, ConstantsDDBC.SQL_IS_INTEGER.value)], identities
+            assert len(logins) == 1, logins
+            assert events == ["identity", "login"], events
+            assert close_resets == ([1, 1, 1, 1] if packet_size else [1, 0, 0, 0]), close_resets
+            """
+        ),
+        str(conn_str),
+    )
+
+
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_registered_application_interposed_failure_before_login(conn_str, use_pool):
+    _run_registered_application_interposition(
+        f"use_pool = {use_pool!r}\n" + textwrap.dedent("""
+            ms.pooling(enabled=use_pool, max_size=2)
+            attrs = {ms.SQL_COPT_SS_REGISTERED_APPLICATION: 6}
+            fail_identity = True
+            with pytest.raises(ms.DatabaseError, match="Failed to set attribute 1406 before connect"):
+                ms.connect(os.environ["DB_CONNECTION_STRING"], attrs_before=attrs)
+            assert identities == [(6, ConstantsDDBC.SQL_IS_INTEGER.value)], identities
+            assert logins == [], logins
+            assert events == ["identity"], events
+            fail_identity = False
+            with ms.connect(os.environ["DB_CONNECTION_STRING"], attrs_before=attrs) as conn:
+                with conn.cursor() as cursor:
+                    assert cursor.execute("SELECT 1").fetchval() == 1
+            assert len(identities) == 2, identities
+            assert len(logins) == 1, logins
+            assert events == ["identity", "identity", "login"], events
+            """),
+        str(conn_str),
+    )
+
+
+@pytest.mark.parametrize("requested", [None, "1"])
+def test_registered_application_interposition_requires_compiled_controls(monkeypatch, requested):
+    from mssql_python import ddbc_bindings
+
+    monkeypatch.delattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", raising=False)
+    if requested is None:
+        monkeypatch.delenv("MSSQL_ARROW_TEST_INTERPOSITION", raising=False)
+    else:
+        monkeypatch.setenv("MSSQL_ARROW_TEST_INTERPOSITION", requested)
+
+    def unexpected_subprocess(*args):
+        pytest.fail("Native identity interposition requires compiled test controls")
+
+    monkeypatch.setitem(globals(), "_run_in_subprocess", unexpected_subprocess)
+    expected = pytest.skip.Exception if requested is None else pytest.fail.Exception
+    with pytest.raises(expected, match="test-interposition build|interposition is unavailable"):
+        _run_registered_application_interposition("", "")
 
 
 @pytest.mark.skipif(

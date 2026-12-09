@@ -125,11 +125,19 @@ Framework-specific identification requires an updated backend/dialect. Rust-back
 async, bulk copy, and the alternate `mssql-odbc` provider are not covered; explicit
 registered identity on that provider raises `NotSupportedError`.
 
-For isolated qualification, set `MSSQL_TEST_USER_AGENT_V2=1` only with a provisioned
-supporting ODBC runtime and run `python -m pytest tests/test_009_pooling.py -k
-registered_application -v`. The integration tests enable the private gate only in
-their subprocesses; this environment variable does not enable production reporting.
-Clean-pool call-count checks additionally require a profiling-enabled native build.
+Shipped-driver native tests run with `MSSQL_ARROW_TEST_INTERPOSITION=1` at build time.
+They simulate acceptance or rejection of attribute 1406 in isolated subprocesses,
+while login, pooling and queries use the real driver. They assert native attribute
+values/call ordering, physical pool isolation, clean-pool reset counts and failure
+recovery without a preview runtime or profiler. This is native-logic coverage, not
+qualification of actual User Agent reporting.
+
+For separate real-runtime qualification, set `MSSQL_TEST_USER_AGENT_V2=1` only with a
+provisioned supporting ODBC runtime and run
+`python -m pytest tests/test_009_pooling.py -k registered_application -v`.
+These tests enable the private gate only in their subprocesses; this environment
+variable does not enable production reporting. Real-runtime clean-pool call-count
+checks additionally require a profiling-enabled native build.
 Mocked identity unit tests exercise the enabled path independently of driver support;
 normal connection/authentication tests continue to exercise the disabled default.
 
