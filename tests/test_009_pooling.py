@@ -60,6 +60,10 @@ def _run_in_subprocess(body: str, conn_str: str) -> None:
         )
 
 
+@pytest.mark.skipif(
+    os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1",
+    reason="Set MSSQL_TEST_USER_AGENT_V2=1 with a qualified User Agent V2 ODBC runtime",
+)
 def test_registered_application_physical_pool_isolation(conn_str):
     if not conn_str:
         pytest.skip("Requires SQL Server and a User Agent V2 ODBC runtime")
@@ -68,7 +72,9 @@ def test_registered_application_physical_pool_isolation(conn_str):
         import os
         import sys
         import mssql_python as ms
+        from mssql_python import connection as connection_module
 
+        connection_module._REGISTERED_APPLICATION_RUNTIME_QUALIFIED = True
         ms.pooling(max_size=5)
         attribute = ms.SQL_COPT_SS_REGISTERED_APPLICATION
 
@@ -112,6 +118,10 @@ def test_registered_application_physical_pool_isolation(conn_str):
     )
 
 
+@pytest.mark.skipif(
+    os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1",
+    reason="Set MSSQL_TEST_USER_AGENT_V2=1 with a qualified User Agent V2 ODBC runtime",
+)
 def test_registered_application_preserves_clean_pool_fast_path(conn_str):
     from mssql_python import ddbc_bindings
 
@@ -121,8 +131,10 @@ def test_registered_application_preserves_clean_pool_fast_path(conn_str):
         """
         import os
         import mssql_python as ms
+        from mssql_python import connection as connection_module
         from mssql_python import ddbc_bindings
 
+        connection_module._REGISTERED_APPLICATION_RUNTIME_QUALIFIED = True
         ms.pooling(max_size=2)
         profiling = ddbc_bindings.profiling
         for application_id, extra_attrs, sanitizations in (
@@ -229,7 +241,6 @@ def test_pooled_positive_login_timeout_reaches_native_attrs():
             assert create.call_args.args[2] == {
                 ConstantsDDBC.SQL_ATTR_LOGIN_TIMEOUT.value: 30,
                 ConstantsDDBC.SQL_ATTR_AUTOCOMMIT.value: ConstantsDDBC.SQL_AUTOCOMMIT_ON.value,
-                ConstantsDDBC.SQL_COPT_SS_REGISTERED_APPLICATION.value: ConstantsDDBC.SQL_REGISTERED_APPLICATION_PYTHON.value,
             }
             assert connection.timeout == 0  # Query timeout is independent.
             connection.close()

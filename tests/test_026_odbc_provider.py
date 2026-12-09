@@ -44,7 +44,7 @@ def test_default_is_msodbcsql18():
 
 
 @pytest.mark.parametrize("application_id", [None, 0, 1, 3, 6, 65535])
-def test_registered_application_forwarding(application_id):
+def test_registered_application_forwarding(application_id, registered_application_enabled):
     attribute = mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION
     caller_attrs = {mssql_python.SQL_ATTR_LOGIN_TIMEOUT: 12}
     if application_id is not None:
@@ -102,7 +102,9 @@ def test_registered_application_alternate_provider():
             assert native.call_args.args[3] == ""
 
 
-def test_registered_application_failure_is_not_retried_without_identity():
+def test_registered_application_failure_is_not_retried_without_identity(
+    registered_application_enabled,
+):
     with (
         patch(
             "mssql_python.connection.ProviderManager.ensure_available", return_value="msodbcsql18"
@@ -118,7 +120,9 @@ def test_registered_application_failure_is_not_retried_without_identity():
         assert native.call_args.args[2][mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION] == 1
 
 
-def test_registered_application_rechecks_provider_after_authentication():
+def test_registered_application_rechecks_provider_after_authentication(
+    registered_application_enabled,
+):
     from mssql_python.auth import TokenInfo
 
     with (
@@ -139,6 +143,30 @@ def test_registered_application_rechecks_provider_after_authentication():
             )
         auth.assert_called_once()
         native.assert_not_called()
+
+
+def test_registered_application_release_gate_preserves_default_connection():
+    with patch("mssql_python.connection.ddbc_bindings.Connection") as native:
+        with connect("Server=test;Database=testdb") as connection:
+            assert mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION not in native.call_args.args[2]
+            assert native.call_args.args[3] == ""
+            assert connection._pool_key == ""
+
+
+@pytest.mark.parametrize("application_id", [0, 1, 3, 6, 65535])
+def test_registered_application_release_gate_rejects_explicit_before_auth(application_id):
+    attrs = {mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION: application_id}
+    with (
+        patch("mssql_python.connection.get_auth_token_info") as auth,
+        patch("mssql_python.connection.ddbc_bindings.Connection") as native,
+        patch("mssql_python.connection.ProviderManager.ensure_available") as provider,
+    ):
+        with pytest.raises(NotSupportedError, match="release-gated"):
+            connect("Server=test;Authentication=ActiveDirectoryMSI", attrs_before=attrs)
+        auth.assert_not_called()
+        native.assert_not_called()
+        provider.assert_not_called()
+        assert attrs == {mssql_python.SQL_COPT_SS_REGISTERED_APPLICATION: application_id}
 
 
 def test_env_var_selects_provider(monkeypatch):

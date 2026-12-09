@@ -99,6 +99,9 @@ class TokenProvider(Protocol):
 SQL_WMETADATA: int = -99  # Special flag for column name decoding
 INFO_TYPE_STRING_THRESHOLD: int = 10000  # Legacy fallback for unlisted information types
 
+# Enable only with an exact published ODBC runtime pin qualified for attribute 1406.
+_REGISTERED_APPLICATION_RUNTIME_QUALIFIED = False
+
 # ODBC integers have fixed widths and native byte order; handles are pointer-sized.
 _SQLUSMALLINT = struct.Struct("=H")
 _SQLUINTEGER = struct.Struct("=I")
@@ -597,6 +600,11 @@ class Connection:
                     driver_error="Registered application identity is not supported",
                     ddbc_error="The selected native provider does not support this setting.",
                 )
+            if not _REGISTERED_APPLICATION_RUNTIME_QUALIFIED:
+                raise NotSupportedError(
+                    driver_error="Registered application identity is release-gated",
+                    ddbc_error="A qualified mssql-python-odbc runtime must be published and pinned.",
+                )
 
         # Validate and apply the LOGIN/connection-attempt timeout up front —
         # before any Entra/token acquisition below — so invalid input (negative,
@@ -958,7 +966,7 @@ class Connection:
         # connection can then still choose a different provider without a process
         # restart.
         _provider = ProviderManager.ensure_available()
-        if _provider == PROVIDER_MSODBCSQL18:
+        if _provider == PROVIDER_MSODBCSQL18 and _REGISTERED_APPLICATION_RUNTIME_QUALIFIED:
             # Deferred token factories retain this same dictionary as base_attrs.
             self._attrs_before.setdefault(registered_attribute, registered_application_id)
         elif registered_attribute in self._attrs_before:

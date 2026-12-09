@@ -103,14 +103,18 @@ authorize production publication.
 
 ### Registered application identity
 
-The Microsoft ODBC path automatically identifies connections as Python using
-`SQL_COPT_SS_REGISTERED_APPLICATION`. This requires a native Microsoft ODBC build
-supporting User Agent V2. The currently pinned 18.6 runtime rejects this attribute;
-local testing requires an isolated supporting build. Upgrade the ODBC package pin
-to a supporting release before publishing this change.
+**User Agent V2 is release-gated.** The currently pinned 18.6 ODBC runtime rejects
+`SQL_COPT_SS_REGISTERED_APPLICATION`, so automatic reporting is disabled by a private
+release gate. Ordinary connections retain their existing attributes and pool keys.
+Explicit registered application IDs raise `NotSupportedError` before authentication
+or native connection work. Enable the gate only together with an exact published
+ODBC package pin qualified for this attribute; installing a preview alone does not
+enable it.
 
-Django and SQLAlchemy integrations can pass `SQL_REGISTERED_APPLICATION_PYTHON_DJANGO`
-or `SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY` in `attrs_before`, respectively.
+Once release-enabled, the Microsoft ODBC path automatically identifies connections
+as Python without customer code changes. Django and SQLAlchemy integrations can pass
+`SQL_REGISTERED_APPLICATION_PYTHON_DJANGO` or
+`SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY` in `attrs_before`, respectively.
 Explicit unsigned 16-bit integer IDs, including `SQL_REGISTERED_APPLICATION_UNKNOWN`
 (`0`), override the Python default. Different IDs use separate pools while preserving
 authentication isolation. IDs cannot be changed after login. A rejected setting
@@ -120,6 +124,14 @@ Customer connection code and `APP` / `Application Name` behavior are unchanged.
 Framework-specific identification requires an updated backend/dialect. Rust-backed
 async, bulk copy, and the alternate `mssql-odbc` provider are not covered; explicit
 registered identity on that provider raises `NotSupportedError`.
+
+For isolated qualification, set `MSSQL_TEST_USER_AGENT_V2=1` only with a provisioned
+supporting ODBC runtime and run `python -m pytest tests/test_009_pooling.py -k
+registered_application -v`. The integration tests enable the private gate only in
+their subprocesses; this environment variable does not enable production reporting.
+Clean-pool call-count checks additionally require a profiling-enabled native build.
+Mocked identity unit tests exercise the enabled path independently of driver support;
+normal connection/authentication tests continue to exercise the disabled default.
 
 ### Supported Platforms
  

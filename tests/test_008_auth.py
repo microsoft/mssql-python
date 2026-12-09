@@ -1691,7 +1691,9 @@ class TestCustomTokenProviderConnect:
 
     @pytest.mark.parametrize("application_id", [None, 0, 3, 6])
     @patch("mssql_python.connection.ddbc_bindings.Connection")
-    def test_registered_application_reaches_deferred_token_factory(self, native, application_id):
+    def test_registered_application_reaches_deferred_token_factory(
+        self, native, application_id, registered_application_enabled
+    ):
         from mssql_python import connect, SQL_COPT_SS_REGISTERED_APPLICATION
         from mssql_python.auth import TokenInfo
 
@@ -1727,7 +1729,9 @@ class TestCustomTokenProviderConnect:
 
     @pytest.mark.parametrize("application_id", [0, 3, 6])
     @patch("mssql_python.connection.ddbc_bindings.Connection")
-    def test_registered_application_preserves_token_pool_identity(self, native, application_id):
+    def test_registered_application_preserves_token_pool_identity(
+        self, native, application_id, registered_application_enabled
+    ):
         from mssql_python import connect, SQL_COPT_SS_REGISTERED_APPLICATION
 
         with (
@@ -3269,16 +3273,16 @@ class TestComputeIdentityKey:
 class TestConnectionPoolKey:
     """Part B: Connection.__init__ must build an identity-aware pool key and
     forward it to the native Connection so distinct Entra identities never
-    share a pooled connection. Registered application identity partitions
-    both token and non-token connections."""
+    share a pooled connection, while non-token auth keeps the legacy
+    bare-connection-string key until application identity is release-enabled."""
 
     @patch("mssql_python.connection.ddbc_bindings.Connection")
-    def test_application_pool_key_for_non_token_auth(self, mock_ddbc_conn):
+    def test_no_pool_key_for_non_token_auth(self, mock_ddbc_conn):
         mock_ddbc_conn.return_value = MagicMock()
         from mssql_python import connect
 
         conn = connect("Server=localhost;Database=testdb;UID=sa;PWD=secret")
-        assert conn._pool_key == conn.connection_str + "\x00ua_app:1"
+        assert conn._pool_key == ""
         args, _ = mock_ddbc_conn.call_args
         assert args[3] == conn._pool_key
         conn.close()
@@ -3289,7 +3293,7 @@ class TestConnectionPoolKey:
         from mssql_python import connect
 
         conn = connect("Server=test;Database=testdb;Authentication=ActiveDirectoryMSI")
-        assert conn._pool_key == conn.connection_str + "\x00msi:system\x00ua_app:1"
+        assert conn._pool_key == conn.connection_str + "\x00msi:system"
         args, _ = mock_ddbc_conn.call_args
         assert args[3] == conn._pool_key
         conn.close()
@@ -3303,7 +3307,7 @@ class TestConnectionPoolKey:
         conn = connect(
             f"Server=test;Database=testdb;Authentication=ActiveDirectoryMSI;UID={client_id}"
         )
-        assert conn._pool_key == conn.connection_str + f"\x00msi:client:{client_id}\x00ua_app:1"
+        assert conn._pool_key == conn.connection_str + f"\x00msi:client:{client_id}"
         conn.close()
 
     @patch("mssql_python.connection.get_auth_token_info")
@@ -3464,7 +3468,7 @@ class TestTokenFactoryLazyAcquisition:
 
         conn = connect("Server=test;Database=testdb;Authentication=ActiveDirectoryDeviceCode")
         try:
-            assert conn._pool_key.endswith("\x00acct:dc-acct-1\x00ua_app:1")
+            assert conn._pool_key.endswith("\x00acct:dc-acct-1")
             assert conn._token_factory is not None
             assert self._TOKEN_ATTR not in conn._attrs_before
             args, _ = mock_ddbc_conn.call_args
@@ -3513,7 +3517,7 @@ class TestTokenFactoryLazyAcquisition:
 
         conn = connect("Server=test;Database=testdb;Authentication=ActiveDirectoryDeviceCode")
         try:
-            assert conn._pool_key.endswith("\x00acct:dc-acct-1\x00ua_app:1")
+            assert conn._pool_key.endswith("\x00acct:dc-acct-1")
             # The signed-in account changed under the same pool bucket.
             mock_get_token_info.return_value = TokenInfo(
                 token_struct=b"other-token-bytes",
@@ -3580,7 +3584,7 @@ class TestRawAccessTokenPoolKey:
         )
         try:
             expected = "tok:" + hashlib.sha256(token).hexdigest()
-            assert conn._pool_key.endswith("\x00" + expected + "\x00ua_app:1")
+            assert conn._pool_key.endswith("\x00" + expected)
             assert conn._pool_key != ""
         finally:
             conn.close()
@@ -3637,7 +3641,7 @@ class TestRawAccessTokenPoolKey:
         )
         try:
             expected = "tok:" + hashlib.sha256(bytes(token)).hexdigest()
-            assert conn._pool_key.endswith("\x00" + expected + "\x00ua_app:1")
+            assert conn._pool_key.endswith("\x00" + expected)
             # TOCTOU fix: the mutable bytearray is frozen to immutable bytes once
             # and stored back, so the value the pool hash saw and the value the
             # native connect reads are the same object and can't be mutated
@@ -3659,7 +3663,7 @@ class TestRawAccessTokenPoolKey:
             attrs_before={1256000: 30},  # some unrelated non-token attribute
         )
         try:
-            assert conn._pool_key == conn.connection_str + "\x00ua_app:1"
+            assert conn._pool_key == ""
         finally:
             conn.close()
 
