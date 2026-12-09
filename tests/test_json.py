@@ -337,7 +337,10 @@ def test_json_callproc_output_unsupported_bind(db_connection, inout):
 @pytest.mark.parametrize("mode", ["text", "objects"])
 def test_json_callproc_interposed_outputs_with_shipped_driver(conn_str, mode):
     """Exercise JSON buffers, not provider JSON support, in an isolated process."""
-    from mssql_python import ddbc_bindings
+    from mssql_python import ddbc_bindings, get_native_provider_info
+
+    if get_native_provider_info()["id"] != "msodbcsql18":
+        pytest.skip("JSON output binding interposition requires msodbcsql18")
 
     addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
     if not all(name in addresses for name in ("SQLBindParameter_ptr", "SQLMoreResults_ptr")):
@@ -1280,6 +1283,10 @@ def test_json_callproc_mixed_vector_outputs(json_connection, conn_str):
 def test_json_callproc_validates_mutated_inout_before_execution(
     db_connection, attribute, value, error
 ):
+    from mssql_python import get_native_provider_info
+
+    if get_native_provider_info()["id"] != "msodbcsql18":
+        pytest.skip("Native JSON parameter validation requires msodbcsql18")
     with db_connection.cursor() as cursor:
         cursor.execute("CREATE TABLE #json_rejected_calls (n INT)")
         try:
@@ -1295,6 +1302,24 @@ def test_json_callproc_validates_mutated_inout_before_execution(
         finally:
             cursor.execute("DROP PROCEDURE IF EXISTS #json_rejected")
             cursor.execute("DROP TABLE #json_rejected_calls")
+
+
+@pytest.mark.parametrize("operation", ["interposed-output", "mutated-input"])
+def test_json_output_probes_skip_other_providers(monkeypatch, operation):
+    monkeypatch.setattr("mssql_python.get_native_provider_info", lambda: {"id": "mssql-odbc"})
+    subprocess_run = Mock(side_effect=AssertionError("Must not start a provider probe"))
+    database = Mock()
+    database.cursor.side_effect = AssertionError("Must not execute provider-specific SQL")
+    monkeypatch.setattr(subprocess, "run", subprocess_run)
+    with pytest.raises(pytest.skip.Exception, match="msodbcsql18"):
+        if operation == "interposed-output":
+            test_json_callproc_interposed_outputs_with_shipped_driver("unused", "objects")
+        else:
+            test_json_callproc_validates_mutated_inout_before_execution(
+                database, "size", 0, ValueError
+            )
+    subprocess_run.assert_not_called()
+    database.cursor.assert_not_called()
 
 
 @pytest.mark.parametrize("execution", ["execute", "callproc"])
