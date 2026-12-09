@@ -141,6 +141,7 @@ def test_json_snapshot_requires_carrier_and_reports_missing_core(monkeypatch):
 
 
 def test_native_json_snapshot_constructor_is_strict_and_private():
+    pytest.importorskip("mssql_py_core.mssql_py_core", exc_type=ImportError)
     py_core = native.load_py_core()
     if not hasattr(py_core, "_ASYNC_JSON_SNAPSHOT_VERSION"):
         pytest.skip("Installed core predates the async snapshot bridge")
