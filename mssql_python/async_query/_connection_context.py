@@ -4,7 +4,7 @@ from typing import Any
 
 from ..connection_string_parser import _ConnectionStringParser
 from ..exceptions import InterfaceError, NotSupportedError
-from ..helpers import connstr_to_pycore_params
+from ..helpers import _resolve_app_name, connstr_to_pycore_params
 
 
 def build_async_connection_context(connection_str: str, timeout: int) -> dict[str, Any]:
@@ -27,13 +27,26 @@ def build_async_connection_context(connection_str: str, timeout: int) -> dict[st
         raise ValueError("SERVER parameter is required in connection string")
 
     authentication = params.get("authentication", "").strip()
-    if authentication and authentication.lower() != "sqlpassword":
+    if authentication and authentication.lower() not in {
+        "sqlpassword",
+        "activedirectorydefault",
+        "activedirectorymsi",
+        "activedirectorymanagedidentity",
+        "activedirectoryserviceprincipal",
+    }:
         raise NotSupportedError(
             f"Authentication mode '{authentication}' is not supported for async queries",
-            "Use Authentication=SqlPassword or Trusted_Connection for async queries",
+            "Use SqlPassword, Trusted_Connection, or a supported async Entra authentication mode",
         )
 
     context = connstr_to_pycore_params(params, strict=True)
+    if "authentication" in context:
+        context["authentication"] = (
+            "ActiveDirectoryMSI"
+            if authentication.lower() == "activedirectorymanagedidentity"
+            else authentication
+        )
+    context["application_name"] = _resolve_app_name(context.get("application_name"))
     if timeout > 0:
         context["connect_timeout"] = timeout
     return context

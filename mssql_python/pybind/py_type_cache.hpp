@@ -1,11 +1,12 @@
 // py_type_cache.hpp — One-time cache of Python type objects.
 //
-// Initialized when the bindings module loads. Uses raw CPython API (not pybind11) because
+// Core types are initialized when the bindings load; optional value types register on import.
+// Uses raw CPython API (not pybind11) because
 // these cached PyObject* are compared via PyObject_IsInstance in the
 // hot DetectParamTypes loop — wrapping them in py::object would add
 // unnecessary ref-count traffic on every parameter.
 //
-// All cached pointers are module-lifetime singletons (never DECREFed).
+// Cache entries own references; the optional entries can be replaced on module reload.
 
 #pragma once
 #include <Python.h>
@@ -18,12 +19,15 @@ namespace py = pybind11;
 
 namespace PyTypeCache {
 
-// Module-lifetime singletons — never DECREFed, alive for the process.
+// Owned references survive process shutdown without running Python destructors.
 inline PyObject* datetime_class = nullptr;
 inline PyObject* date_class = nullptr;
 inline PyObject* time_class = nullptr;
 inline PyObject* decimal_class = nullptr;
 inline PyObject* uuid_class = nullptr;
+inline PyObject* json_class = nullptr;
+inline PyObject* vector_class = nullptr;
+inline PyObject* vector_from_trusted = nullptr;
 inline bool cache_initialized = false;
 
 // Import a module and extract an attribute. Returns a new reference.
@@ -68,6 +72,19 @@ inline PyObject* get_date_class()     { return date_class; }
 inline PyObject* get_time_class()     { return time_class; }
 inline PyObject* get_decimal_class()  { return decimal_class; }
 inline PyObject* get_uuid_class()     { return uuid_class; }
+// The defining modules register the real classes. Scalar binding never does
+// an import or a sys.modules lookup to discover a type that cannot be present.
+inline void register_json(const py::type& cls) {
+    Py_XSETREF(json_class, Py_NewRef(cls.ptr()));
+}
+
+inline void register_vector(const py::type& cls) {
+    py::object trusted = cls.attr("_from_trusted");
+    if (!PyCallable_Check(trusted.ptr()))
+        throw py::type_error("Vector._from_trusted must be callable");
+    Py_XSETREF(vector_class, Py_NewRef(cls.ptr()));
+    Py_XSETREF(vector_from_trusted, trusted.release().ptr());
+}
 
 inline py::object get_datetime_class_obj() { return borrow(datetime_class); }
 inline py::object get_date_class_obj()     { return borrow(date_class); }

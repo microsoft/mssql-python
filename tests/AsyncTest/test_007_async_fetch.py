@@ -1,4 +1,5 @@
 import asyncio
+import json
 import pytest
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -7,8 +8,31 @@ from uuid import UUID
 pytest.importorskip("mssql_py_core", exc_type=ImportError)
 
 import mssql_python
-from mssql_python import DataError, OperationalError, ProgrammingError, Row
+from mssql_python import DataError, Json, OperationalError, ProgrammingError, Row
 from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+async def test_json_native_results_remain_text_across_nextset(async_json_cursor, use_prepare):
+    cursor = async_json_cursor
+    expected = {"items": [None, "\U0001f600"]}
+    await cursor.execute(
+        "DECLARE @doc JSON = ?; SELECT @doc AS doc; "
+        "SELECT @doc AS doc, CAST(NULL AS JSON) AS absent, N'{not json}' AS ordinary",
+        Json(expected),
+        use_prepare=use_prepare,
+    )
+    first = await cursor.fetchone()
+    assert type(first.doc) is str
+    assert json.loads(first.doc) == expected
+    assert await cursor.nextset() is True
+    second = (await cursor.fetchall())[0]
+    assert type(second.doc) is str
+    assert json.loads(second.doc) == expected
+    assert second.absent is None
+    assert second.ordinary == "{not json}"
+    assert await cursor.nextset() is False
 
 
 @pytest.mark.asyncio
@@ -915,6 +939,89 @@ async def test_fetchmany_handles_mixed_large_lob_sizes(async_cursor):
     assert [row[1] for row in first_batch] == ["", None, medium]
     assert [row[1] for row in second_batch] == [large]
     assert await async_cursor.fetchmany(3) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fetch_method", ("fetchone", "fetchmany", "fetchall"))
+@pytest.mark.parametrize("use_prepare", (False, True))
+async def test_string_lob_fetch_and_nextset(async_cursor, fetch_method, use_prepare):
+    large = "\u6771\u4eac\U0001f600" * 12500 + "  "
+    await async_cursor.execute(
+        "SELECT CAST('x' AS CHAR(4)) AS fixed_ascii, CAST(N'\u6771' AS NCHAR(3)) AS fixed_unicode, "
+        "CAST(? AS NVARCHAR(MAX)) AS large_value; "
+        "SELECT empty_value FROM "
+        "(VALUES (0, CAST(NULL AS NVARCHAR(MAX))), (1, N'')) AS values_(ordinal, empty_value) "
+        "ORDER BY ordinal",
+        large,
+        use_prepare=use_prepare,
+    )
+    result = await getattr(async_cursor, fetch_method)()
+    row = result if fetch_method == "fetchone" else result[0]
+    assert tuple(row) == ("x   ", "\u6771  ", large)
+    assert row.large_value == large
+    assert async_cursor.rowcount == 1
+    assert await async_cursor.nextset() is True
+    assert async_cursor.description is not None
+    assert async_cursor.description[0][0] == "empty_value"
+    assert [tuple(row) for row in await async_cursor.fetchall()] == [(None,), ("",)]
+    assert await async_cursor.nextset() is False
+    assert row.large_value == large
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fetch_method", ("fetchone", "fetchmany", "fetchall"))
+@pytest.mark.parametrize(
+    ("collation", "capacity", "value", "encoding"),
+    (
+        ("SQL_Latin1_General_CP1_CI_AS", 10, "caf\u00e9 Ren\u00e9!", "cp1252"),
+        ("Latin1_General_100_CI_AS_SC_UTF8", 12, "\u4e2d\u6587\U0001f600  ", "utf-8"),
+    ),
+)
+async def test_string_varchar_collation_exact_capacity(
+    async_cursor, fetch_method, collation, capacity, value, encoding
+):
+    assert len(value.encode(encoding)) == capacity
+    if encoding == "utf-8":
+        await async_cursor.execute(
+            "SELECT 1 FROM sys.fn_helpcollations() WHERE name = ?", collation
+        )
+        if await async_cursor.fetchone() is None:
+            pytest.skip(f"SQL Server does not support the {collation} collation")
+    await async_cursor.execute(
+        f"CREATE TABLE #async_collation (value VARCHAR({capacity}) COLLATE {collation})",
+        use_prepare=False,
+    )
+    try:
+        await async_cursor.execute("INSERT INTO #async_collation VALUES (?)", value)
+        await async_cursor.execute("SELECT value, DATALENGTH(value) FROM #async_collation")
+        result = await getattr(async_cursor, fetch_method)()
+        row = result if fetch_method == "fetchone" else result[0]
+        assert tuple(row) == (value, capacity)
+        assert isinstance(row[0], str)
+    finally:
+        await async_cursor.execute("DROP TABLE IF EXISTS #async_collation", use_prepare=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+async def test_string_nextset_discards_unread_lob_rows(async_cursor, use_prepare):
+    large = "\u4e2d\U0001f600" * 20000
+    await async_cursor.execute(
+        "SELECT CAST(? AS NVARCHAR(MAX)) AS large_value FROM (VALUES (1), (2), (3)) AS ids(id); "
+        "SELECT N'after' AS small_value",
+        large,
+        use_prepare=use_prepare,
+    )
+    first = await async_cursor.fetchone()
+    assert first.large_value == large
+    assert async_cursor.rowcount == 1
+    assert await async_cursor.nextset() is True
+    assert async_cursor.rowcount == -1
+    assert async_cursor.description[0][0] == "small_value"
+    assert [tuple(row) for row in await async_cursor.fetchall()] == [("after",)]
+    assert async_cursor.rowcount == 1
+    assert await async_cursor.nextset() is False
+    assert first.large_value == large
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+- `fetchall()` starts bounded-column fetching with at most 100 rows, growing
+  once after a full batch to at most 1,000 rows. Batch sizing targets 8 MiB
+  of native column data and length/null indicators, accounting for character
+  conversion and terminators; a single wider row is still allowed. This is
+  not a limit on retained Python results or total process memory. Smaller
+  rowsets can increase driver fetch calls, which need not be network round trips.
+- Wide bounded string columns in `fetchall()` use demand-zero memory for large
+  buffers. Short strings can use fewer resident pages without changing the rowset
+  size, issuing extra fetches, or truncating later full-width values (#455).
+  Full declared-width address space is still required, as is the corresponding
+  Windows commit charge. LOB streaming is unchanged.
+- Ordinary connections no longer import file logging, token hashing, or retry
+  jitter dependencies until those features are used. On Windows the driver
+  also selects its binary from the interpreter's architecture without probing
+  the host OS for its name. Synchronous scalar queries also avoid loading the
+  JSON and vector value classes until those features are requested.
+- Batch fetch cleanup failures retire the statement and retain native column,
+  indicator, and rows-fetched storage until successful statement release or
+  connection disconnect, including partially rebound batches.
+
 ### Added
+- Preview JSON OUTPUT and INPUT/OUTPUT parameters for synchronous `callproc()`,
+  using explicit UTF-16 output capacities and the execution's `json_output`
+  setting. SQL NULL and wrapper reuse are supported; oversized initial values
+  fail before execution, and output overflow raises `DataError` without retrying
+  or publishing partial JSON values. Requires a qualified JSON-capable
+  `msodbcsql18` preview; vector behavior is unchanged.
+- Preview synchronous native JSON support with immutable `Json(dict | list | str)`
+  inputs, `SQL_JSON` / `SQL_SS_JSON` binding, typed NULLs and large-value streaming.
+  Text results remain the default; execution-scoped `cursor.json_output="objects"`
+  decodes native JSON result metadata, including buffered procedure results.
+  Custom converters retain precedence. Requires a qualified JSON-capable classic
+  ODBC provider; shipped binaries are unchanged. Synchronous table-valued parameters
+  now accept `Json` or `None` in `SQL_JSON` columns. This preview requires a
+  JSON-TVP-capable `msodbcsql18` provider and a server with native JSON support;
+  the bundled provider does not support this binding. Async execution does not accept `Json`.
+- **AB#50711:** DB-API exceptions now expose optional `native_error` metadata
+  alongside `sqlstate` for synchronous ODBC errors. Native numbers come from the
+  same diagnostic record as SQLSTATE; zero is retained and unavailable metadata
+  is `None`. Async Rust/TDS errors still use `None`.
+- Opt-in synchronous native vector support with immutable `Vector` values,
+  FLOAT32/FLOAT16 subtype metadata, scalar/array parameter binding, and row
+  fetches. `base_type` selects SQL storage; values are normalized to float32 at
+  construction, with early finite/float32 and conservative FLOAT16 range checks.
+  Explicit vector hints accept numeric lists with the same
+  validation; unhinted lists keep their existing meanings. Added buffered
+  `callproc()` (1-3 part names, optionally bracket-quoted) with
+  `OutputParameter(sql_type, size, scale)` / `InputOutputParameter` wrappers;
+  output parameters support `SQL_SS_VECTOR` and `SQL_JSON`. Buffered `fetchmany()` and
+  `fetchall()` calls use one output-converter snapshot per batch. Procedure calls invalidate
+  the previous prepared-query cache even when the procedure fails; overwritten
+  non-vector INPUT_OUTPUT values are rejected before binding. FLOAT16 requires
+  Microsoft ODBC Driver 18.7.1.1+ (not supplied by the current bundled driver); ODBC
+  encodes/decodes FLOAT16 elements and SQL Server converts between base types.
+
+- FLOAT32/FLOAT16 Arrow fetch using fixed-size float32 lists with SQL base-type
+  metadata. Vector row and Arrow bulk copy require a vector-capable pycore
+  runtime; SQL Server performs any supported conversion to the destination type.
+
+- **AB#48177:** Added explicit `TableValuedParameter(type_name, columns, rows,
+  schema=...)` input values. Sync `execute()` streams lists, tuples and iterators
+  through native ODBC data-at-execution using one row of additional storage and
+  one procedure invocation, without discovering table metadata.
 - New feature: Support for macOS and Linux.
 - Documentation: Added API documentation in the Wiki.
 - New `token_provider=` parameter on `connect()` / `Connection` for Microsoft
@@ -55,14 +118,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   for diagnostics (selected id, package, version, driver path, source, and
   whether it's frozen). This PR
   does not change the default provider or ship any Rust driver binaries.
+- **GH-682:** New optional `RetryPolicy` class and `retry_policy=` parameter on
+  `connect()` / `Connection(...)` that retries a connection attempt failing with
+  a transient SQLSTATE (login and connection timeouts, a lost link, `40001`,
+  `40003`) using exponential or fixed backoff with a delay cap and full jitter
+  (on by default; `jitter=False` gives exact delays). `max_attempts` counts
+  total tries including the first; without a policy
+  `connect()` behaves exactly as before.
 
 ### Changed
+- Bound DECIMAL/NUMERIC row and Arrow fetches reject zero, unknown, and oversized
+  data lengths before reading numeric buffers; SQL NULL values remain unchanged.
+- Empty streamed text/binary parameters, including TVP cells, remain distinct
+  from SQL NULL.
+- Failed DAE-row cleanup resets parameter bindings even when the provider omits
+  optional `SQLCancel` support.
+- Idempotent autocommit assignments preserve unread Arrow rows across native
+  quota boundaries in both the dedicated and generic connection setters.
+  Actual autocommit mode changes still invalidate pending rows.
+  Driver-mode reads are limited to setters with pending Arrow rows, preserving
+  the native pool-checkout and empty-setter call sequences.
+- Binary subclass length overrides no longer bypass `executemany()` payload
+  sizing or streaming selection for automatic or explicit input types.
+- Automatically detected time parameters measure their normalized UTF-16
+  payload and select streaming consistently with explicit text input sizing.
+- Variable-length empty text probes retry with payload space before enforcing
+  no-progress checks. Exactly filled converted text chunks also leave room to
+  confirm completion, avoiding false truncation failures with narrow UTF-8 TEXT
+  fetches. Fetch continuation checks reuse diagnostics captured for the same
+  ODBC call instead of enumerating mixed warning records twice.
+- DAE parameter-column lengths are validated once before the row-execution
+  loop instead of repeatedly for every row.
+- Cursor fetch/Arrow batch sizes and bulk-copy batch/commit sizes are now capped
+  at 1,000,000 rows; `arraysize` must be positive. Negative row counts raise
+  `ValueError` and boolean row counts raise `TypeError`. Zero-size fetches remain
+  empty, zero-size Arrow requests are schema-only, and bulk-copy zero retains
+  native default batching. Native array-bound `executemany()` calls are also
+  capped at 1,000,000 parameter sets.
+- Native fetch buffers and parameter-array buffers each have a cumulative
+  256 MiB allocation budget, including probed UTF-16 LOB conversion buffers.
+  Array limits depend on batch size and column widths,
+  including slots for NULLs; reduce batch sizes or oversized `setinputsizes()`
+  hints when a budget is exceeded. Non-numeric hints are capped at 268,435,456
+  size units, while numeric precision/scale normalization is preserved.
+  Negative/boolean size hints are rejected. These are native buffer limits, not
+  process-memory or total-result limits; see the README's cursor-size guidance.
+- Oversized formatted DECIMAL/NUMERIC text is rejected with `ValueError` before
+  native binding on both scalar and array-bound execution paths.
+- Arrow buffer growth is budget-aware. When a batch reaches the native budget,
+  completed rows are returned and overflow/unread fetched rows are retained for
+  subsequent Arrow or row-wise fetches. Short batches no longer imply exhaustion;
+  continue until empty. `arrow()` and `arrow_reader()` handle this automatically.
+  A single over-budget row raises without being skipped and may be recovered
+  row-wise if its source buffers fit. Pending rows are discarded on re-execution,
+  result-set changes, cancellation, close, connection reset, or transaction/
+  autocommit changes, but not metadata-only connection-attribute changes.
+  Total retained-result memory is still not limited by the per-fetch budget.
+- Pooled check-in skips transaction sanitation only after a prior successful
+  native rollback/autocommit restore and no subsequent statement allocation or
+  uncertain operation. Used connections still roll back explicit transactions
+  before parking; sanitation uses one native attribute probe and one GIL release.
+  Raw-handle exposure and arbitrary connection attributes disable the fast path;
+  successfully applied scalar login timeouts (including `connect(timeout=30)`)
+  do not permanently disable it.
 - Fetches reuse owned native metadata for stable columns within a result set;
   `fetchmany()` avoids the Python metadata-dictionary roundtrip. Re-execution,
   result transitions and statement/connection cleanup invalidate this metadata.
   Public descriptions stay fresh, name-validation timing is preserved, and
   `sql_variant` columns retain per-row descriptions and per-value probes.
-  Fetch buffers, decoding settings and converted values are not cached.
+  Apart from pending rows retained by budget-limited Arrow fetches, fetch buffers,
+  decoding settings and converted values are not cached.
 - DATE, TIME, and TIMESTAMP fetch conversion uses checked CPython constructors
   for the standard datetime types, while preserving cached substitute constructors,
   their positional arguments and exceptions, and fractional-second truncation.
@@ -104,6 +229,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   before; users should call `cursor.setinputsizes()` to work around this.
 
 ### Fixed
+- JSON decoding errors identify the failing column without its payload.
+- Async busy-connection errors retain the public `OperationalError` classification
+  with both stable and nightly Rust-core exception representations.
+- **GH-863:** `Cursor.nextset()` now refreshes `Cursor.rowcount` for
+  the result it moves to, as `execute()` does: the affected-row count for an
+  INSERT/UPDATE/DELETE/MERGE result and -1 for a result set. Previously
+  `rowcount` kept the value of the first statement of a multi-statement batch,
+  so the rows affected by later statements (for example each INSERT of a
+  T-SQL `WHILE` loop) could not be read. This matches pyodbc.
+- **GH-855:** Bulk copy and internal async queries load the Rust extension directly
+  when upgrading from 1.15.0 removes `mssql_py_core/__init__.py`. Existing affected
+  installations can restore the initializer with
+  `python -m pip install --force-reinstall --no-deps mssql-python-rs==0.3.0`,
+  followed by restarting Python.
 - **GH-754:** Pooled connections are now rolled back and restored to autocommit
   mode before being parked. This prevents an empty transaction from remaining
   visible on an idle SQL Server session after `Connection.close()`. Abandoned
@@ -117,6 +256,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   decoding on Linux/macOS. Existing platform-specific decode-error fallbacks
   remain unchanged. Actual MAX/LOB text decoding
   is unchanged; its existing BOM and trailing-NUL loss is not fixed here.
+- **GH-745:** `executemany` auto-detect binds money-range `Decimal`
+  values as `SQL_NUMERIC` with a batch-wide precision/scale (still via
+  `SQL_C_CHAR` string values), so a comparison against a smaller numeric
+  column no longer overflows. SQL precision/scale stay on `columnSize` /
+  `decimalDigits`; the CHAR array stride uses a separate `arrayBufferSize`
+  sized from the longest fixed-point encoding (e.g. `Decimal("1E-38")`),
+  so near-max precision values are not rejected by the array buffer.
+  Zero contributes no integer digits to the batch precision, so
+  `Decimal("0")` plus `Decimal("1E-38")` stays `NUMERIC(38,38)`.
+  The `setinputsizes` DECIMAL/NUMERIC string path uses the same buffer-width
+  split; buffer width is derived from text produced by the protected
+  conversion path so failed conversions still raise a sanitized `ValueError`
+  with row/column details (no raw MemoryError/RuntimeError leakage).
 - **GH-769:** Corrected 11 `GetInfoConstants` IDs for scalar functions, outer
   joins, driver handles, cursor attributes, catalog support, and parameter
   descriptions. Added the ODBC name `SQL_TIMEDATE_FUNCTIONS` as an alias of
@@ -154,8 +306,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   `sql_variant` stores them as `numeric`, and because `numeric` outranks
   `money`/`varchar` in data-type precedence, `WHERE money_or_varchar_col = ?` can
   add a `CONVERT_IMPLICIT` on the column side that turns an index seek into a scan.
-  `executemany` intentionally keeps its batch `VARCHAR` string binding (GH-503);
-  the remaining money-range case there is tracked in #745.
+  The `executemany` auto-detect path is covered separately by GH-745.
 - **GH-725:** The `timeout` parameter of `connect()` / `Connection(...)` now
   correctly sets the **login (connection-attempt) timeout**
   (`SQL_ATTR_LOGIN_TIMEOUT`), matching pyodbc and its own docstring. Previously

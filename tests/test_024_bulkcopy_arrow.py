@@ -17,6 +17,7 @@ Layout:
 
 import os
 import secrets
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,7 +26,7 @@ import pytest
 # containers without the extension, or pyarrow absent). exc_type=ImportError
 # so a module that imports but fails its native extension is skipped, not
 # collected as an error (pytest >= 9.1 default only skips ModuleNotFoundError).
-mssql_py_core = pytest.importorskip("mssql_py_core", exc_type=ImportError)
+mssql_py_core = pytest.importorskip("mssql_py_core.mssql_py_core", exc_type=ImportError)
 pa = pytest.importorskip("pyarrow")
 
 LIVE_DB = pytest.mark.skipif(
@@ -36,22 +37,179 @@ LIVE_DB = pytest.mark.skipif(
 SAMPLE_TOKEN = secrets.token_hex(44)
 
 
+@pytest.mark.parametrize("kind", ["rows", "reader", "c_stream"])
+@pytest.mark.parametrize("batch_size", [0, 2])
+@pytest.mark.parametrize("good_rows", [0, 1, 2, 3, 4])
+@LIVE_DB
+def test_bulk_source_failure_preserves_committed_batches(
+    json_bulk_runtime, conn_str, kind, batch_size, good_rows
+):
+    from mssql_python import connect
+
+    table = "bulk_source_failure_" + uuid.uuid4().hex
+    failure = ValueError("intentional producer failure")
+    pulls = []
+
+    def source():
+        for index in range(good_rows):
+            pulls.append(index)
+            if kind == "rows":
+                yield (index,)
+            else:
+                yield pa.record_batch({"id": pa.array([index], type=pa.int32())})
+        pulls.append(good_rows)
+        raise failure
+
+    with connect(conn_str) as connection, connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (id INT NOT NULL)")
+        connection.commit()
+        try:
+            data = source()
+            if kind != "rows":
+                data = pa.RecordBatchReader.from_batches(pa.schema([("id", pa.int32())]), data)
+                if kind == "c_stream":
+                    data = _CStreamOnly(data)
+            method = cursor.bulkcopy if kind == "rows" else cursor.bulkcopy_arrow
+            with pytest.raises(
+                (ValueError, pa.ArrowInvalid), match="intentional producer failure"
+            ) as caught:
+                method(
+                    table,
+                    data,
+                    batch_size=batch_size,
+                    column_mappings=[(0, "id")],
+                    use_internal_transaction=True,
+                )
+            if kind in ("rows", "reader"):
+                assert caught.value is failure
+            assert pulls == list(range(good_rows + 1))
+            connection.rollback()
+            committed = good_rows // batch_size * batch_size if batch_size else 0
+            cursor.execute(f"SELECT id FROM {table} ORDER BY id")
+            assert [row[0] for row in cursor.fetchall()] == list(range(committed))
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+            connection.commit()
+
+
+def _json_arrow_types():
+    if int(pa.__version__.split(".")[0]) < 21:
+        return []
+    return [
+        pa.string(),
+        pa.large_string(),
+        pa.string_view(),
+        pa.json_(pa.string()),
+        pa.json_(pa.large_string()),
+        pa.json_(pa.string_view()),
+    ]
+
+
+@pytest.fixture
+def json_arrow_connection(json_bulk_connection):
+    pytest.importorskip("pyarrow", minversion="21.0.0")
+    return json_bulk_connection
+
+
+@pytest.mark.parametrize("arrow_type", _json_arrow_types())
+@pytest.mark.parametrize(
+    "producer", ["table", "batch", "reader", "iterable", "c_array", "c_stream"]
+)
+def test_bulk_arrow_json_producers_slices_nulls(json_arrow_connection, arrow_type, producer):
+    table = "bulk_arrow_json_" + uuid.uuid4().hex
+    values = ['{"text":"\\u03bb\\ud83d\\ude00"}', None]
+    batch = pa.record_batch(
+        [pa.array(["unused", *values], type=arrow_type).slice(1)], names=["doc"]
+    )
+    source = {
+        "table": lambda: pa.Table.from_batches([batch]),
+        "batch": lambda: batch,
+        "reader": lambda: pa.RecordBatchReader.from_batches(batch.schema, [batch]),
+        "iterable": lambda: iter([batch]),
+        "c_array": lambda: _CArrayOnly(batch),
+        "c_stream": lambda: _CStreamOnly(pa.Table.from_batches([batch])),
+    }[producer]()
+    with json_arrow_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc JSON)")
+        try:
+            assert cursor.bulkcopy_arrow(table, source, keep_nulls=True)["rows_copied"] == 2
+            cursor.execute(f"SELECT JSON_VALUE(doc, '$.text') FROM {table}")
+            assert {row[0] for row in cursor.fetchall()} == {"\u03bb\U0001f600", None}
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("arrow_type", _json_arrow_types())
+@pytest.mark.parametrize("values", [[], [None, None]])
+def test_bulk_arrow_json_empty_and_null(json_arrow_connection, arrow_type, values):
+    table = "bulk_arrow_empty_" + uuid.uuid4().hex
+    with json_arrow_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc JSON)")
+        try:
+            result = cursor.bulkcopy_arrow(
+                table, pa.table({"doc": pa.array(values, type=arrow_type)}), keep_nulls=True
+            )
+            assert result["rows_copied"] == len(values)
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("drift", ["name", "storage", "extension"])
+def test_bulk_arrow_json_checks_later_reader_schema(json_arrow_connection, empty, drift):
+    table = "bulk_arrow_schema_" + uuid.uuid4().hex
+    first = pa.record_batch({"doc": ["{}"]})
+    field = pa.field(
+        "renamed" if drift == "name" else "doc",
+        pa.large_string() if drift == "storage" else pa.string(),
+        metadata={"ARROW:extension:name": "unknown"} if drift == "extension" else None,
+    )
+    later = pa.record_batch(
+        [pa.array([] if empty else ["{}"], type=field.type)], schema=pa.schema([field])
+    )
+    source = pa.RecordBatchReader.from_batches(first.schema, [first, later])
+    with json_arrow_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc JSON)")
+        try:
+            with pytest.raises(
+                ValueError, match="Mapped Arrow source column|unsupported extension"
+            ):
+                cursor.bulkcopy_arrow(table, source, batch_size=10, use_internal_transaction=True)
+            assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchval() == 0
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("bad_text", ["123", "true", "null", "{"])
+def test_bulk_arrow_json_server_rejects_non_documents(json_arrow_connection, bad_text):
+    table = "bulk_arrow_invalid_" + uuid.uuid4().hex
+    with json_arrow_connection.cursor() as cursor:
+        cursor.execute(f"CREATE TABLE {table} (doc JSON)")
+        try:
+            with pytest.raises(RuntimeError):
+                cursor.bulkcopy_arrow(
+                    table,
+                    pa.table({"doc": pa.array([bad_text], type=pa.json_())}),
+                    use_internal_transaction=True,
+                )
+            assert cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchval() == 0
+        finally:
+            cursor.execute(f"DROP TABLE {table}")
+
+
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 
 def _bare_cursor():
-    """A Cursor instance with no wiring — enough for pure validation/detection."""
-    from mssql_python.cursor import Cursor
-
-    cursor = Cursor.__new__(Cursor)
-    cursor.closed = True  # keep __del__ a no-op during GC teardown
-    return cursor
+    """An idle Cursor with enough wiring for public validation/detection."""
+    return _cursor_with_conn("")
 
 
 def _cursor_with_conn(connection_str, auth_type=None, credential_kwargs=None):
     """A Cursor whose .connection is a mock carrying just the auth wiring that
     _build_pycore_context reads."""
     from mssql_python.cursor import Cursor
+    from mssql_python._query_operation import QueryConnectionState, QuerySlot
 
     mock_conn = MagicMock()
     mock_conn.connection_str = connection_str
@@ -62,10 +220,13 @@ def _cursor_with_conn(connection_str, auth_type=None, credential_kwargs=None):
     # _build_pycore_context down the custom-credential (token_provider) branch.
     mock_conn._token_provider = None
     mock_conn._is_connected = True
+    mock_conn.closed = False
+    mock_conn._query_state = QueryConnectionState()
 
     cursor = Cursor.__new__(Cursor)
+    cursor._query_slot = QuerySlot()
     cursor._connection = mock_conn
-    cursor.closed = True  # keep __del__ a no-op during GC teardown
+    cursor.closed = False
     cursor.hstmt = None
     cursor._timeout = 0  # timeout snapshot _build_pycore_context reads (0 = no override)
     return cursor
@@ -202,6 +363,15 @@ class TestBulkcopyArrowValidation:
         with pytest.raises(ValueError, match="batch_size"):
             _bare_cursor().bulkcopy_arrow("t", pa.table({"a": [1]}), batch_size=-1)
 
+    def test_batch_size_exceeds_native_row_limit(self):
+        with pytest.raises(ValueError, match="batch_size"):
+            _bare_cursor().bulkcopy_arrow("t", pa.table({"a": [1]}), batch_size=1_000_001)
+
+    def test_batch_size_bool_rejected(self):
+        for flag in (False, True):
+            with pytest.raises(TypeError, match="batch_size"):
+                _bare_cursor().bulkcopy_arrow("t", pa.table({"a": [1]}), batch_size=flag)
+
     def test_timeout_wrong_type(self):
         with pytest.raises(TypeError, match="timeout"):
             _bare_cursor().bulkcopy_arrow("t", pa.table({"a": [1]}), timeout="30")
@@ -219,7 +389,7 @@ class TestBulkcopyArrowValidation:
 
     def test_missing_pycore_raises_importerror(self):
         cur = _bare_cursor()
-        with patch.dict("sys.modules", {"mssql_py_core": None}):
+        with patch.dict("sys.modules", {"mssql_py_core.mssql_py_core": None}):
             with pytest.raises(ImportError, match="mssql_py_core"):
                 cur.bulkcopy_arrow("t", pa.table({"a": [1]}))
 
@@ -372,7 +542,7 @@ class TestBulkcopyArrowDispatch:
         module, pyc_cursor, _, _ = _mock_pycore()
         src = pa.table({"a": [1, 2]})
 
-        with patch.dict("sys.modules", {"mssql_py_core": module}):
+        with patch.dict("sys.modules", {"mssql_py_core.mssql_py_core": module}):
             result = cur.bulkcopy_arrow(
                 "dbo.t", src, batch_size=7, timeout=15, column_mappings=["a"]
             )
@@ -394,7 +564,7 @@ class TestBulkcopyArrowDispatch:
         module, pyc_cursor, _, _ = _mock_pycore()
         src = pa.table({"a": [1, 2]})
 
-        with patch.dict("sys.modules", {"mssql_py_core": module}):
+        with patch.dict("sys.modules", {"mssql_py_core.mssql_py_core": module}):
             cur.bulkcopy_arrow("dbo.t", src, 7, 15)
 
         _, kwargs = pyc_cursor.bulkcopy_arrow.call_args
@@ -407,7 +577,7 @@ class TestBulkcopyArrowDispatch:
         cur = _cursor_with_conn("Server=localhost;Database=d;UID=sa;PWD=secret")
         module, _, _, captured = _mock_pycore()
 
-        with patch.dict("sys.modules", {"mssql_py_core": module}):
+        with patch.dict("sys.modules", {"mssql_py_core.mssql_py_core": module}):
             cur.bulkcopy_arrow("t", pa.table({"a": [1]}))
 
         ctx = captured["ctx"]
@@ -420,7 +590,7 @@ class TestBulkcopyArrowDispatch:
         cur = _cursor_with_conn("Server=localhost;Database=d;UID=sa;PWD=p")
         module, pyc_cursor, pyc_conn, _ = _mock_pycore()
 
-        with patch.dict("sys.modules", {"mssql_py_core": module}):
+        with patch.dict("sys.modules", {"mssql_py_core.mssql_py_core": module}):
             cur.bulkcopy_arrow("t", pa.table({"a": [1]}))
 
         pyc_cursor.close.assert_called_once()
@@ -432,7 +602,7 @@ class TestBulkcopyArrowDispatch:
         cur = _cursor_with_conn("Server=localhost;Database=d;UID=sa;PWD=p")
         module, pyc_cursor, pyc_conn, captured = _mock_pycore(raise_exc=ValueError("boom"))
 
-        with patch.dict("sys.modules", {"mssql_py_core": module}):
+        with patch.dict("sys.modules", {"mssql_py_core.mssql_py_core": module}):
             with pytest.raises(ValueError, match="boom"):
                 cur.bulkcopy_arrow("t", pa.table({"a": [1]}))
 
@@ -449,7 +619,7 @@ class TestBulkcopyArrowDispatch:
         module, pyc_cursor, pyc_conn, _ = _mock_pycore()
         pyc_cursor.close.side_effect = RuntimeError("close failed")
 
-        with patch.dict("sys.modules", {"mssql_py_core": module}):
+        with patch.dict("sys.modules", {"mssql_py_core.mssql_py_core": module}):
             result = cur.bulkcopy_arrow("t", pa.table({"a": [1]}))
 
         # result is still returned; the close error was swallowed and logged

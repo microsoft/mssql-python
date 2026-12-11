@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import time
 
-from .report import LEGS
+from .report import LEGS, validate_phases
 from . import workloads
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -148,7 +148,7 @@ def load_suite():
 
 def measure_scenario(profiler, name):
     repetitions = workloads.MEASUREMENT_REPEATS.get(name, 1)
-    warmups = 0 if name == "connect" else 1
+    warmups = int(name in workloads.MEASUREMENT_REPEATS)
     results = []
     identity = None
     for index in range(warmups + repetitions):
@@ -156,8 +156,10 @@ def measure_scenario(profiler, name):
             result = profiler.run(name)[0]
         if result["cpp"] is None or result["py"] is None:
             raise RuntimeError(f"Scenario {name} was skipped")
-        if not result["cpp"]:
+        if not result["cpp"] and name != "row_to_dict":
             raise RuntimeError(f"Scenario {name} has no native samples")
+        for layer in ("cpp", "py"):
+            validate_phases(name, layer, result[layer])
         work = result.get("detail", "Connection: 1").split(" (")[0]
         if identity is not None and work != identity:
             raise RuntimeError(f"Workload changed within scenario {name}")
