@@ -62,6 +62,8 @@ class AsyncCoreCursor(Protocol):
     def rowcount(self) -> int: ...
     @property
     def description(self) -> list[tuple[Any, ...]] | None: ...
+    @property
+    def native_column_type_ids(self) -> tuple[int, ...] | None: ...
     async def execute(
         self, operation: str, *parameters: Any, use_prepare: bool = True, reset_cursor: bool = True
     ) -> object: ...
@@ -112,6 +114,11 @@ class PyCoreModule(Protocol):
     BulkCopyJson: Callable[[str], object]
     _ASYNC_JSON_SNAPSHOT_VERSION: int
     _JsonSnapshot: Callable[[str], object]
+    _ASYNC_JSON_RESULT_VERSION: int
+    _ASYNC_STREAMING_TVP_VERSION: int
+    _StreamingTableValuedParameter: Callable[
+        [str, Sequence[tuple[int, int, int]], Iterable[tuple[object, ...]]], object
+    ]
     PyCoreConnection: type[CoreConnection]
     PyCoreCursor: type[CoreCursor]
     PyAsyncConnection: type[AsyncCoreConnection]
