@@ -132,11 +132,17 @@ values/call ordering, physical pool isolation, clean-pool reset counts and failu
 recovery without a preview runtime or profiler. This is native-logic coverage, not
 qualification of actual User Agent reporting.
 
-For separate real-runtime qualification, set `MSSQL_TEST_USER_AGENT_V2=1` only with a
-provisioned supporting ODBC runtime and run
+Separate real-runtime qualification runs automatically whenever the active
+`mssql_python_odbc.__version__` differs from the known-unsupported `18.6.2.2` baseline,
+including packaging-only version changes. A different version is a candidate, not
+proof of support: rejected attributes fail the tests rather than causing a skip.
+The baseline stays fixed when the dependency pin changes. To test a supporting
+runtime overlay that retains the baseline package version, set
+`MSSQL_TEST_USER_AGENT_V2=1`. Run
 `python -m pytest tests/test_009_pooling.py -k registered_application -v`.
 These tests enable the private gate only in their subprocesses; this environment
-variable does not enable production reporting. Real-runtime clean-pool call-count
+variable and package version changes do not enable production reporting.
+Real-runtime clean-pool call-count
 checks additionally require a profiling-enabled native build.
 Mocked identity unit tests exercise the enabled path independently of driver support;
 normal connection/authentication tests continue to exercise the disabled default.

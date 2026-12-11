@@ -134,10 +134,50 @@ def _run_registered_application_interposition(body, conn_str):
     _run_in_subprocess(setup + textwrap.indent(textwrap.dedent(body), "    ") + cleanup, conn_str)
 
 
-@pytest.mark.parametrize("interpose", [True, False], ids=["shipped-interposed", "preview"])
+def _require_registered_application_candidate():
+    import mssql_python_odbc
+
+    if mssql_python_odbc.__version__ == "18.6.2.2" and os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1":
+        pytest.skip(
+            "ODBC 18.6.2.2 rejects attribute 1406; any other package version runs "
+            "qualification automatically. Set MSSQL_TEST_USER_AGENT_V2=1 for a runtime overlay."
+        )
+
+
+@pytest.mark.parametrize(
+    "odbc_version,preview,should_skip",
+    [
+        ("18.6.2.2", None, True),
+        ("18.6.2.2", "0", True),
+        ("18.6.2.2", "1", False),
+        ("18.6.2.3", None, False),
+        ("18.7.2.1", None, False),
+        ("18.6.2.1", None, False),
+    ],
+)
+def test_registered_application_candidate_selection(
+    monkeypatch, odbc_version, preview, should_skip
+):
+    import mssql_python_odbc
+
+    monkeypatch.setattr(mssql_python_odbc, "__version__", odbc_version)
+    if preview is None:
+        monkeypatch.delenv("MSSQL_TEST_USER_AGENT_V2", raising=False)
+    else:
+        monkeypatch.setenv("MSSQL_TEST_USER_AGENT_V2", preview)
+    if should_skip:
+        with pytest.raises(pytest.skip.Exception, match="ODBC 18.6.2.2 rejects attribute 1406"):
+            _require_registered_application_candidate()
+    else:
+        _require_registered_application_candidate()
+
+
+@pytest.mark.parametrize(
+    "interpose", [True, False], ids=["shipped-interposed", "candidate-runtime"]
+)
 def test_registered_application_physical_pool_isolation(conn_str, interpose):
-    if not interpose and os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1":
-        pytest.skip("Set MSSQL_TEST_USER_AGENT_V2=1 with a qualified User Agent V2 ODBC runtime")
+    if not interpose:
+        _require_registered_application_candidate()
     if not conn_str:
         pytest.skip("Requires SQL Server and a User Agent V2 ODBC runtime")
     run = _run_registered_application_interposition if interpose else _run_in_subprocess
@@ -265,13 +305,10 @@ def test_registered_application_interposition_requires_compiled_controls(monkeyp
         _run_registered_application_interposition("", "")
 
 
-@pytest.mark.skipif(
-    os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1",
-    reason="Set MSSQL_TEST_USER_AGENT_V2=1 with a qualified User Agent V2 ODBC runtime",
-)
 def test_registered_application_preserves_clean_pool_fast_path(conn_str):
     from mssql_python import ddbc_bindings
 
+    _require_registered_application_candidate()
     if not hasattr(ddbc_bindings, "profiling"):
         pytest.skip("Requires a profiling-enabled native build")
     _run_in_subprocess(
