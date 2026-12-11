@@ -2673,6 +2673,42 @@ class TestParseTenantId:
         assert _parse_tenant_id("https://login.microsoftonline.com/Common/") is None
         assert _parse_tenant_id("https://login.microsoftonline.com/COMMON/") is None
 
+    @pytest.mark.parametrize(
+        "url, tenant",
+        [
+            (
+                "https://login.windows.net/contoso.onmicrosoft.com/oauth2/token",
+                "contoso.onmicrosoft.com",
+            ),
+            (
+                "https://sts.windows.net/11111111-2222-3333-4444-555555555555/",
+                "11111111-2222-3333-4444-555555555555",
+            ),
+            ("https://LOGIN.MICROSOFTONLINE.COM:443/tenant/", "tenant"),
+        ],
+    )
+    def test_accepts_public_authority_hosts(self, url, tenant):
+        assert _parse_tenant_id(url) == tenant
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://login.microsoftonline.us/tenant/",
+            "https://attacker.example/tenant/",
+            "https://login.microsoftonline.com.attacker.example/tenant/",
+            "https://login.microsoftonline.com@attacker.example/tenant/",
+            "https://user@login.microsoftonline.com/tenant/",
+            "https://login.microsoftonline.com:8443/tenant/",
+            "https://login.microsoftonline.com:invalid/tenant/",
+            "https://login.microsoftonline.com/ten ant/",
+            "https://login.microsoftonline.com/tenant/\n",
+            "https://login.microsoftonline.com/ten%2fant/",
+            "https://login.microsoftonline.com/tenant_name/",
+        ],
+    )
+    def test_rejects_untrusted_or_ambiguous_authority(self, url):
+        assert _parse_tenant_id(url) is None
+
 
 class TestServicePrincipalAuth:
     """Tests for the ActiveDirectoryServicePrincipal token factory."""
@@ -2753,29 +2789,73 @@ class TestServicePrincipalAuth:
         cred_kwargs = az.ClientSecretCredential.last_init_kwargs
         assert "transport" in cred_kwargs
 
-    def test_factory_builds_scope_from_spn(self):
-        az = sys.modules["azure.identity"]
-        az.ClientSecretCredential.last_scope = None
-
-        factory = ServicePrincipalAuth.make_token_factory("cid", "secret")
-        factory(
+    @pytest.mark.parametrize(
+        "spn",
+        [
+            "https://database.windows.net",
             "https://database.windows.net/",
-            "https://login.microsoftonline.com/tenant/",
-            "activedirectoryserviceprincipal",
-        )
-        assert az.ClientSecretCredential.last_scope == "https://database.windows.net/.default"
-
-    def test_factory_keeps_existing_default_suffix(self):
+            "https://database.windows.net//",
+            "https://database.windows.net/.default",
+        ],
+    )
+    def test_factory_requests_sql_scope(self, spn):
         az = sys.modules["azure.identity"]
         az.ClientSecretCredential.last_scope = None
 
         factory = ServicePrincipalAuth.make_token_factory("cid", "secret")
-        factory(
-            "https://database.windows.net/.default",
-            "https://login.microsoftonline.com/tenant/",
-            "activedirectoryserviceprincipal",
-        )
-        assert az.ClientSecretCredential.last_scope == "https://database.windows.net/.default"
+        factory(spn, "https://login.microsoftonline.com/tenant/", "activedirectoryserviceprincipal")
+        assert az.ClientSecretCredential.last_scope == _SQL_SCOPE
+
+    @pytest.mark.parametrize("cached", [False, True])
+    @pytest.mark.parametrize(
+        "spn",
+        [
+            "https://graph.microsoft.com/",
+            "https://management.azure.com/.default",
+            "https://vault.azure.net/",
+            "https://database.windows.net.attacker.example/",
+            "https://database.windows.net@attacker.example/",
+            "https://attacker.example/database.windows.net/",
+            "https://database.windows.net:443/",
+            "https://database.windows.net/?resource=https://graph.microsoft.com/",
+            "https://database.windows.net/#fragment",
+            "https://database.windows.net/.default/.default",
+            "http://database.windows.net/",
+            "https://database.usgovcloudapi.net/",
+            " https://database.windows.net/",
+            "https://database.windows.net/\n",
+            "not-a-url",
+        ],
+    )
+    def test_factory_rejects_non_sql_spn_before_credential_use(self, spn, cached):
+        az = sys.modules["azure.identity"]
+        credential = MagicMock()
+        credential.get_token.return_value.token = SAMPLE_TOKEN
+        factory = ServicePrincipalAuth.make_token_factory("cid", "secret")
+        sts = "https://login.microsoftonline.com/tenant/"
+        with patch.object(az, "ClientSecretCredential", return_value=credential) as constructor:
+            if cached:
+                factory("https://database.windows.net/", sts, "activedirectoryserviceprincipal")
+            constructor.reset_mock()
+            credential.reset_mock()
+
+            with pytest.raises(RuntimeError, match="unsupported SPN"):
+                factory(spn, sts, "activedirectoryserviceprincipal")
+
+            constructor.assert_not_called()
+            credential.get_token.assert_not_called()
+
+    def test_factory_rejects_non_public_authority_before_credential_use(self):
+        az = sys.modules["azure.identity"]
+        factory = ServicePrincipalAuth.make_token_factory("cid", "secret")
+        with patch.object(az, "ClientSecretCredential") as constructor:
+            with pytest.raises(RuntimeError, match="Could not extract tenant_id"):
+                factory(
+                    "https://database.windows.net/",
+                    "https://attacker.example/tenant/",
+                    "activedirectoryserviceprincipal",
+                )
+            constructor.assert_not_called()
 
     def test_factory_errors_on_unparseable_sts_url(self):
         factory = ServicePrincipalAuth.make_token_factory("cid", "secret")
