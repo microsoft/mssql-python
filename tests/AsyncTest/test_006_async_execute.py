@@ -485,6 +485,7 @@ async def test_public_tvp_native_cancellation_stops_producer_and_settles(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("nulls", (False, True))
+@pytest.mark.usefixtures("async_streaming_tvp_runtime")
 async def test_public_tvp_native_variable_numeric_temporal_metadata(
     async_cursor, async_connection, nulls
 ):
@@ -526,6 +527,7 @@ async def test_public_tvp_native_variable_numeric_temporal_metadata(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("async_streaming_tvp_runtime")
 async def test_public_tvp_native_busy_connection_does_not_pull_rejected_source(
     async_cursor, async_connection
 ):
@@ -571,6 +573,7 @@ async def test_public_tvp_native_busy_connection_does_not_pull_rejected_source(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("async_streaming_tvp_runtime")
 async def test_public_tvp_native_conflicting_hint_preserves_source_and_result(async_cursor):
     cursor = async_cursor
     await cursor.execute("SELECT 7 AS previous", use_prepare=False)
