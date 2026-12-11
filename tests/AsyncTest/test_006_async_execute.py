@@ -224,7 +224,18 @@ async def test_public_tvp_cancellation_waits_for_settlement_despite_repeated_can
 
     cursor = _AsyncCursor(NativeCursor())
     cursor._initialize_result_metadata()
-    task = asyncio.create_task(cursor.execute("unused", value))
+
+    async def execute():
+        try:
+            await cursor.execute("unused", value)
+        except asyncio.CancelledError as error:
+            # Inspect the driver's exception before asyncio can replace it at the task boundary.
+            if cleanup_fails:
+                assert isinstance(error.__cause__, OperationalError)
+                assert error.__cause__.__cause__ is failure
+            raise
+
+    task = asyncio.create_task(execute())
     await entered.wait()
     task.cancel()
     await settling.wait()
@@ -233,13 +244,11 @@ async def test_public_tvp_cancellation_waits_for_settlement_despite_repeated_can
     assert not task.done()
     assert not cursor._result_ready.is_set()
     release.set()
-    with pytest.raises(asyncio.CancelledError) as caught:
+    with pytest.raises(asyncio.CancelledError):
         await task
+    assert task.cancelled()
     assert cursor._result_ready.is_set()
     assert cursor.description is None
-    if cleanup_fails:
-        assert isinstance(caught.value.__cause__, OperationalError)
-        assert caught.value.__cause__.__cause__ is failure
 
 
 @pytest.mark.asyncio
