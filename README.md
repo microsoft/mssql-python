@@ -100,6 +100,53 @@ bulk copy, or optional features across the full matrix. Validate-only success do
 authorize production publication.
 
 ## Key Features
+
+### Registered application identity
+
+**User Agent V2 is release-gated.** The currently pinned 18.6 ODBC runtime rejects
+`SQL_COPT_SS_REGISTERED_APPLICATION`, so automatic reporting is disabled by a private
+release gate. Ordinary connections retain their existing attributes and pool keys.
+Explicit registered application IDs raise `NotSupportedError` before authentication
+or native connection work. Enable the gate only together with an exact published
+ODBC package pin qualified for this attribute; installing a preview alone does not
+enable it.
+
+Once release-enabled, the Microsoft ODBC path automatically identifies connections
+as Python without customer code changes. Django and SQLAlchemy integrations can pass
+`SQL_REGISTERED_APPLICATION_PYTHON_DJANGO` or
+`SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY` in `attrs_before`, respectively.
+Explicit unsigned 16-bit integer IDs, including `SQL_REGISTERED_APPLICATION_UNKNOWN`
+(`0`), override the Python default. Different IDs use separate pools while preserving
+authentication isolation. IDs cannot be changed after login. A rejected setting
+raises an error rather than reconnecting without it.
+
+Customer connection code and `APP` / `Application Name` behavior are unchanged.
+Framework-specific identification requires an updated backend/dialect. Rust-backed
+async, bulk copy, and the alternate `mssql-odbc` provider are not covered; explicit
+registered identity on that provider raises `NotSupportedError`.
+
+Shipped-driver native tests run with `MSSQL_ARROW_TEST_INTERPOSITION=1` at build time.
+They simulate acceptance or rejection of attribute 1406 in isolated subprocesses,
+while login, pooling and queries use the real driver. They assert native attribute
+values/call ordering, physical pool isolation, clean-pool reset counts and failure
+recovery without a preview runtime or profiler. This is native-logic coverage, not
+qualification of actual User Agent reporting.
+
+Separate real-runtime qualification runs automatically whenever the active
+`mssql_python_odbc.__version__` differs from the known-unsupported `18.6.2.2` baseline,
+including packaging-only version changes. A different version is a candidate, not
+proof of support: rejected attributes fail the tests rather than causing a skip.
+The baseline stays fixed when the dependency pin changes. To test a supporting
+runtime overlay that retains the baseline package version, set
+`MSSQL_TEST_USER_AGENT_V2=1`. Run
+`python -m pytest tests/test_009_pooling.py -k registered_application -v`.
+These tests enable the private gate only in their subprocesses; this environment
+variable and package version changes do not enable production reporting.
+Real-runtime clean-pool call-count
+checks additionally require a profiling-enabled native build.
+Mocked identity unit tests exercise the enabled path independently of driver support;
+normal connection/authentication tests continue to exercise the disabled default.
+
 ### Supported Platforms
  
 Windows, MacOS and Linux (manylinux - Debian, Ubuntu, RHEL, SUSE (x64 only) & musllinux - Alpine)

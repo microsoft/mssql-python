@@ -9242,6 +9242,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     arrowTestPointers["SQLColAttribute_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLColAttribute_ptr);
     arrowTestPointers["SQLSetStmtAttr_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLSetStmtAttr_ptr);
     arrowTestPointers["SQLSetConnectAttr_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLSetConnectAttr_ptr);
+    arrowTestPointers["SQLDriverConnect_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDriverConnect_ptr);
     arrowTestPointers["SQLFreeStmt_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeStmt_ptr);
     arrowTestPointers["SQLFreeHandle_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeHandle_ptr);
     m.attr("_arrow_test_pointer_addresses") = std::move(arrowTestPointers);

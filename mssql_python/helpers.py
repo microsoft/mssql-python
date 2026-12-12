@@ -168,6 +168,7 @@ def validate_attribute_value(
         ConstantsDDBC.SQL_ATTR_LOGIN_TIMEOUT.value,
         ConstantsDDBC.SQL_ATTR_PACKET_SIZE.value,
         ConstantsDDBC.SQL_ATTR_TXN_ISOLATION.value,
+        ConstantsDDBC.SQL_COPT_SS_REGISTERED_APPLICATION.value,
     ]
 
     # Check if attribute is supported
@@ -184,6 +185,7 @@ def validate_attribute_value(
     before_only_attributes = [
         ConstantsDDBC.SQL_ATTR_LOGIN_TIMEOUT.value,
         ConstantsDDBC.SQL_ATTR_PACKET_SIZE.value,
+        ConstantsDDBC.SQL_COPT_SS_REGISTERED_APPLICATION.value,
     ]
 
     # Check if attribute can be set at the current connection state

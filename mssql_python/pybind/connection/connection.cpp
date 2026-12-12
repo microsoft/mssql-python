@@ -16,6 +16,7 @@
 
 #define SQL_MAX_SMALL_INT 32767        // Maximum value for SQLSMALLINT
 #define ACCESS_TOKEN_LENGTH_HEADER_SIZE 4
+static constexpr SQLINTEGER kRegisteredApplicationAttribute = 1406;
 
 // Logging uses LOG() macro for all diagnostic output
 #include "logger_bridge.hpp"
@@ -693,12 +694,11 @@ void Connection::applyAttrsBefore(const py::dict& attrs) {
             continue;
         }
 
-        // Python injects the requested lease mode into attrs_before so pooled
-        // checkout can configure it under a bounded timeout. Unlike arbitrary
-        // attributes, this scalar is fully tracked and must not permanently
-        // disable the clean-connection proof.
+        // These pre-connect scalars cannot retain buffers or execute user work.
+        // Registered identity is immutable after login and partitions Python pools.
         const bool preservePoolProof =
-            key == SQL_ATTR_AUTOCOMMIT && PyLong_CheckExact(item.second.ptr());
+            (key == SQL_ATTR_AUTOCOMMIT || key == kRegisteredApplicationAttribute) &&
+            PyLong_CheckExact(item.second.ptr());
         const bool poolProofDisabled = _poolProofDisabled;
         bool odbcCalled;
         SQLRETURN ret = setAttribute(key, py::reinterpret_borrow<py::object>(item.second),
