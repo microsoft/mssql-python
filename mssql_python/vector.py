@@ -7,6 +7,7 @@ import struct
 from numbers import Real
 from typing import Literal, Optional, Union, overload
 
+from . import _optional_types, ddbc_bindings
 from .constants import ConstantsDDBC
 from .exceptions import NotSupportedError
 
@@ -125,6 +126,10 @@ def _vector_from_hint(value: object, dimensions: int, subtype: int) -> Optional[
     if value.dimensions != dimensions or value.base_type != base_type:
         raise ValueError("Vector dimensions and base_type must match the input hint")
     return value
+
+
+ddbc_bindings._register_vector_type(Vector)
+_optional_types.vector_type = Vector
 
 
 class OutputParameter:

@@ -653,6 +653,20 @@ struct DateTimeOffset {
 
 // Struct to hold data buffers and indicators for each column
 struct ColumnBuffers {
+    struct ReleasePages {
+        size_t bytes = 0;
+        void operator()(void* address) const noexcept;
+    };
+    using TextPages = std::unique_ptr<void, ReleasePages>;
+    std::vector<TextPages> textPages;
+
+    template <typename T>
+    const T* textData(size_t index, const std::vector<std::vector<T>>& ordinary) const {
+        if (!textPages.empty() && textPages[index])
+            return static_cast<const T*>(textPages[index].get());
+        return ordinary[index].data();
+    }
+
     std::vector<std::vector<SQLCHAR>> charBuffers;
     std::vector<std::vector<SQLWCHAR>> wcharBuffers;
     std::vector<std::vector<SQLINTEGER>> intBuffers;
@@ -712,6 +726,7 @@ struct ColumnInfoExt {
     std::string charEncoding;  // Effective decoding encoding for SQL_C_CHAR data
     PyObject* messages = nullptr;  // Borrowed from the enclosing native fetch call.
     bool converterText = false;
+    const void* textData = nullptr;  // Base of this batch's bound text column.
 };
 
 // Forward declare FetchLobColumnData (defined in ddbc_bindings.cpp) - MUST be
@@ -845,7 +860,8 @@ inline void ProcessChar(PyObject* row, ColumnBuffers& buffers, const void* colIn
     SQLLEN dataLen = buffers.indicators[col - 1][rowIdx];
     if (colInfo->converterText && colInfo->useWideChar && !colInfo->isLob && dataLen >= 0 &&
         static_cast<uint64_t>(dataLen / sizeof(SQLWCHAR)) < colInfo->fetchBufferSize) {
-        const auto* data = &buffers.wcharBuffers[col - 1][rowIdx * colInfo->fetchBufferSize];
+        const auto* data = static_cast<const SQLWCHAR*>(colInfo->textData) +
+                           rowIdx * colInfo->fetchBufferSize;
         py::object text = OutputConverters::text(reinterpret_cast<const char*>(data), dataLen);
         if (text) {
             PyList_SET_ITEM(row, col - 1, text.release().ptr());
@@ -869,10 +885,11 @@ inline void ProcessChar(PyObject* row, ColumnBuffers& buffers, const void* colIn
         if (dataLen % sizeof(SQLWCHAR) != 0) {
             ThrowStdException("Wide-character data has an invalid byte length");
         }
-        // Wide-char path: data was bound as SQL_C_WCHAR, lives in wcharBuffers
+        // Wide-char path: data was bound as SQL_C_WCHAR.
         uint64_t numCharsInData = dataLen / sizeof(SQLWCHAR);
         if (!colInfo->isLob && numCharsInData < colInfo->fetchBufferSize) {
-            SQLWCHAR* wcharData = &buffers.wcharBuffers[col - 1][rowIdx * colInfo->fetchBufferSize];
+            const auto* wcharData = static_cast<const SQLWCHAR*>(colInfo->textData) +
+                                    rowIdx * colInfo->fetchBufferSize;
 #if defined(__APPLE__) || defined(__linux__)
             PyObject* pyStr =
                 FetchText::decode_utf16_native(reinterpret_cast<const char*>(wcharData),
@@ -916,8 +933,8 @@ inline void ProcessChar(PyObject* row, ColumnBuffers& buffers, const void* colIn
     // fetchBufferSize includes null-terminator, numCharsInData doesn't. Hence
     // '<'
     if (!colInfo->isLob && numCharsInData < colInfo->fetchBufferSize) {
-        const char* dataPtr = reinterpret_cast<char*>(
-            &buffers.charBuffers[col - 1][rowIdx * colInfo->fetchBufferSize]);
+        const char* dataPtr = static_cast<const char*>(colInfo->textData) +
+                              rowIdx * colInfo->fetchBufferSize;
         PyObject* pyStr = nullptr;
 #if defined(__APPLE__) || defined(__linux__)
         // On Linux/macOS, ODBC driver returns UTF-8 — PyUnicode_FromStringAndSize
@@ -970,7 +987,8 @@ inline void ProcessWChar(PyObject* row, ColumnBuffers& buffers, const void* colI
     SQLLEN dataLen = buffers.indicators[col - 1][rowIdx];
     if (colInfo->converterText && !colInfo->isLob && dataLen >= 0 &&
         static_cast<uint64_t>(dataLen / sizeof(SQLWCHAR)) < colInfo->fetchBufferSize) {
-        const auto* data = &buffers.wcharBuffers[col - 1][rowIdx * colInfo->fetchBufferSize];
+        const auto* data = static_cast<const SQLWCHAR*>(colInfo->textData) +
+                           rowIdx * colInfo->fetchBufferSize;
         py::object text = OutputConverters::text(reinterpret_cast<const char*>(data), dataLen);
         if (text) {
             PyList_SET_ITEM(row, col - 1, text.release().ptr());
@@ -998,7 +1016,8 @@ inline void ProcessWChar(PyObject* row, ColumnBuffers& buffers, const void* colI
     // fetchBufferSize includes null-terminator, numCharsInData doesn't. Hence
     // '<'
     if (!colInfo->isLob && numCharsInData < colInfo->fetchBufferSize) {
-        SQLWCHAR* wcharData = &buffers.wcharBuffers[col - 1][rowIdx * colInfo->fetchBufferSize];
+        const auto* wcharData = static_cast<const SQLWCHAR*>(colInfo->textData) +
+                                rowIdx * colInfo->fetchBufferSize;
         PyList_SET_ITEM(row, col - 1, FetchText::decode_batch_utf16_native(
             reinterpret_cast<const char*>(wcharData), numCharsInData * sizeof(SQLWCHAR)));
     } else {

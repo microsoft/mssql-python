@@ -336,7 +336,7 @@ def test_jitter_keeps_capped_delays_spread_out(monkeypatch):
 
 
 def test_jittered_delays_are_used_when_retrying(native, sleeps, monkeypatch):
-    monkeypatch.setattr(mssql_python.retry, "_random", lambda: 0.5)
+    monkeypatch.setattr("random.random", lambda: 0.5)
     native.failures = 2
     connect(CONN_STR, retry_policy=RetryPolicy(max_attempts=3))
     assert sleeps == [0.5, 1.0]

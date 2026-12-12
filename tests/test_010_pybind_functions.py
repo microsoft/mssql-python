@@ -202,6 +202,12 @@ def test_driver_fetch_validation_rejects_malformed_lengths(scenario, message):
 
 
 @pytest.mark.skipif(not DDBC_AVAILABLE, reason="ddbc_bindings not available")
+def test_failed_text_page_allocation_raises_memory_error():
+    with pytest.raises(MemoryError):
+        ddbc._test_fetch_validation("text_page_allocation_failure")
+
+
+@pytest.mark.skipif(not DDBC_AVAILABLE, reason="ddbc_bindings not available")
 def test_sql_no_total_fetch_makes_progress_in_isolated_process():
     code = """
 import mssql_python.ddbc_bindings as ddbc

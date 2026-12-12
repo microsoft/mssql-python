@@ -9,7 +9,7 @@ import sys
 import threading
 import types
 import weakref
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 # Import settings from helpers module
 from .helpers import Settings, get_settings, _settings, _settings_lock
@@ -52,7 +52,6 @@ from .type import (
 )
 
 # Connection Objects
-from .json import Json
 from .db_connection import connect, Connection
 
 # Token provider protocol (structural type for the token_provider= parameter)
@@ -70,8 +69,11 @@ from .cursor import Cursor
 
 # Row Objects
 from .row import Row, RowMapping
-from .vector import Vector, OutputParameter, InputOutputParameter
 from .table_valued_parameter import TableValuedParameter
+
+if TYPE_CHECKING:
+    from .json import Json
+    from .vector import Vector, OutputParameter, InputOutputParameter
 
 # Logging Configuration (Simplified single-level DEBUG system)
 from .logging import logger, setup_logging, driver_logger
@@ -612,8 +614,31 @@ def _custom_setattr(name: str, value: object) -> None:
 setattr(sys.modules[__name__], "__setattr__", _custom_setattr)
 
 
-# Create a custom module class that uses properties instead of __setattr__
+_VALUE_EXPORTS = {
+    "json": "json",
+    "Json": "json",
+    "vector": "vector",
+    "Vector": "vector",
+    "OutputParameter": "vector",
+    "InputOutputParameter": "vector",
+}
+
+
 class _MSSQLModule(types.ModuleType):
+    def __getattr__(self, name: str) -> object:
+        module_name = _VALUE_EXPORTS.get(name)
+        if module_name is None:
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+        from importlib import import_module
+
+        module = import_module(f".{module_name}", self.__name__)
+        value = module if name == module_name else getattr(module, name)
+        setattr(self, name, value)
+        return value
+
+    def __dir__(self) -> list[str]:
+        return sorted(set(super().__dir__()).union(_VALUE_EXPORTS))
+
     @property
     def lowercase(self) -> bool:
         """Get the lowercase setting."""

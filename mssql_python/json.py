@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, final
 
+from . import _optional_types, ddbc_bindings
 from .exceptions import DataError, NotSupportedError
 
 
@@ -59,6 +60,10 @@ class Json:
 
     def __repr__(self) -> str:
         return "Json(<serialized>)"
+
+
+ddbc_bindings._register_json_type(Json)
+_optional_types.json_type = Json
 
 
 def _decode_json(value: str) -> dict[str, Any] | list[Any]:

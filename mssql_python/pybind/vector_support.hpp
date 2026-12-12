@@ -62,18 +62,27 @@ struct VectorBinding {
     VectorBinding(const VectorBinding&) = delete;
     VectorBinding& operator=(const VectorBinding&) = delete;
 
-    py::object toPython() const {
-        if (indicator == SQL_NULL_DATA) return py::none();
+    void validateResult() const {
+        if (indicator == SQL_NULL_DATA) return;
         ValidateVectorShape(value.dimension, value.type);
         if (static_cast<size_t>(value.dimension) > elements.size() ||
             indicator != static_cast<SQLLEN>(VectorBufferSize(value.dimension)))
             throw py::value_error("ODBC returned an invalid vector length");
+    }
+
+    py::object toPython() const {
+        if (indicator == SQL_NULL_DATA) return py::none();
+        validateResult();
         py::tuple values(value.dimension);
         for (size_t i = 0; i < static_cast<size_t>(value.dimension); ++i)
             values[i] = py::float_(elements[i]);
         // The shape check above covers what ODBC can get wrong, and SQL Server cannot
         // store non-finite elements, so skip the public constructor's per-element checks.
-        PyTypeCache::initialize();
+        if (!PyTypeCache::vector_from_trusted) {
+            py::module_::import("mssql_python.vector");
+            if (!PyTypeCache::vector_from_trusted)
+                throw std::runtime_error("Vector result factory was not initialized");
+        }
         return py::reinterpret_borrow<py::object>(PyTypeCache::vector_from_trusted)(
             values, value.type == SQL_VECTOR_TYPE_FLOAT16 ? "float16" : "float32");
     }

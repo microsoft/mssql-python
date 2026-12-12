@@ -6,7 +6,6 @@ attempt, and how Cursor.execute() retries a statement on the same connection, wh
 carries a transient SQLSTATE.
 """
 
-import random
 import threading
 import time
 from typing import FrozenSet, Iterable, Optional
@@ -15,7 +14,13 @@ from typing import FrozenSet, Iterable, Optional
 # assert on the exact delay sequence without waiting or depending on the random source.
 # connect() sleeps through _sleep; Cursor.execute() waits through _wait, which cancel() can end.
 _sleep = time.sleep
-_random = random.random
+
+
+def _random() -> float:
+    from random import random
+
+    return random()
+
 
 # The longest single wait inside _wait. On Windows a wait on a lock may not see Ctrl+C until it
 # times out, while time.sleep sees it at once, so a long delay is waited out in short slices.

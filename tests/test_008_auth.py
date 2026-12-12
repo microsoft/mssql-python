@@ -7,7 +7,6 @@ Tests for the auth module.
 import pytest
 import collections
 import os
-import platform
 import subprocess
 import sys
 import textwrap
@@ -880,13 +879,13 @@ class TestProcessAuthParameters:
         assert auth_type is None
 
     def test_interactive_auth_windows(self, monkeypatch):
-        monkeypatch.setattr(platform, "system", lambda: "Windows")
+        monkeypatch.setattr(sys, "platform", "win32")
         params = {"Authentication": "ActiveDirectoryInteractive", "Server": "test"}
         auth_type = process_auth_parameters(params)
         assert auth_type is None
 
     def test_interactive_auth_non_windows(self, monkeypatch):
-        monkeypatch.setattr(platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(sys, "platform", "darwin")
         params = {"Authentication": "ActiveDirectoryInteractive", "Server": "test"}
         auth_type = process_auth_parameters(params)
         assert auth_type == "interactive"
@@ -3016,7 +3015,7 @@ class TestTokenExpiryCapture:
     def test_get_auth_token_info_windows_interactive_returns_none(self):
         # Windows Interactive auth is handled natively by the driver, so the
         # Python layer must not acquire a token (auth.py line 478).
-        with patch("mssql_python.auth.platform.system", return_value="Windows"):
+        with patch.object(sys, "platform", "win32"):
             assert get_auth_token_info("interactive") is None
 
     def test_get_auth_token_info_raises_on_runtime_error(self):

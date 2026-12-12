@@ -45,6 +45,15 @@ publisher = load("post_profiler_comment", ".github/scripts/post_profiler_comment
 extractor = load("extract_coverage_artifact", ".github/scripts/extract_coverage_artifact.py")
 
 
+def test_coverage_log_join_preserves_source_locations():
+    from eng.scripts.join_logs_for_coverage import join_log_statements
+
+    source = 'LOG("first %s",\n    label);\nif (failed)\n    throw Error();\n'
+    joined = join_log_statements(source).splitlines()
+    assert joined[0] == 'LOG("first %s", label);'
+    assert joined[2:] == source.splitlines()[2:]
+
+
 def ado_build(**values):
     build = dict(
         id=42,

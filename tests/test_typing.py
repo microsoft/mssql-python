@@ -67,6 +67,11 @@ def supported_calls(cursor: Cursor) -> None:
     )
     rows: list[tuple[int]] = [(1,), (2,)]
     TableValuedParameter("dbo.IntValues", [("value", SQL_INTEGER)], rows)
+    documents: list[tuple[int, Json | None]] = [(1, Json({{}})), (2, None)]
+    cursor.execute(
+        "SELECT * FROM ?",
+        TableValuedParameter("dbo.Documents", [("id", SQL_INTEGER), ("doc", SQL_JSON)], documents),
+    )
 """,
         encoding="utf-8",
     )
