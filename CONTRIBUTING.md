@@ -101,6 +101,13 @@ To run the budget cases locally with `DB_CONNECTION_STRING` configured:
 python -m pytest tests/test_004_cursor_arrow.py -v -m stress -k native_budget
 ```
 
+### Pool concurrency tests
+
+The database-free native pool suite runs with `BUILD_NATIVE_POOL_TESTS=ON`.
+Set `MSSQL_POOL_TEST_HOOKS=1` before running the build script to enable the
+additional Python pool-concurrency tests. Use the default build for release
+wheels, which excludes these test-only bindings.
+
 ### Install Local Formatting Hooks
 
 From the repository root, with your Python 3.10+ development virtual environment
