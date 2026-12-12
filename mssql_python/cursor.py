@@ -614,9 +614,10 @@ class Cursor:
                 f"got {type(retry_policy).__name__}"
             )
         self._retry_policy: Optional[retry.RetryPolicy] = retry_policy
-        # Set by cancel() to end a statement retry delay early. Each execute() that can retry
-        # makes a fresh one, so an event set for one execute() never ends the delay of another.
-        self._retry_wake: Optional[threading.Event] = None
+        # Held by an execute() that can retry, and released by cancel() to end a statement retry
+        # delay early. Each such execute() makes a fresh one, so releasing the lock of one
+        # execute() never ends the delay of another.
+        self._retry_wake: Optional[threading.Lock] = None
         # self.connection.autocommit = False
         self._initialize_cursor()
         self.description: _Description | None = None
@@ -1381,19 +1382,23 @@ class Cursor:
             self._end_retry_delay(operation)
 
     def _end_retry_delay(self, operation: object) -> None:
-        """Set the retry event while ``operation`` is still this cursor's active one.
+        """Release the retry lock while ``operation`` is still this cursor's active one.
 
-        cancel() calls this only once the request is latched, so the event is read only then.
-        An event that execute() publishes after this read is never waited on, because the
-        latched request fails the next ODBC call with HY008, which is never retried. Nothing is
-        set for an operation that already ended, so a later execute() keeps its own delay.
+        cancel() calls this only once the request is latched, so the lock is read only then. A
+        lock that execute() publishes after this read is never waited on, because the latched
+        request fails the next ODBC call with HY008, which is never retried. Nothing is
+        released for an operation that already ended, so a later execute() keeps its own delay.
         """
         with self.connection._query_state.lock:
             if self._query_slot.active is not operation:
                 return
             wake = getattr(self, "_retry_wake", None)
         if wake is not None:
-            wake.set()
+            try:
+                wake.release()
+            except RuntimeError:
+                # An earlier cancel() already released it.
+                pass
 
     def _query_operation(self, *, cancellable: bool = True) -> QueryOperation:
         return QueryOperation(self, cancellable)
@@ -2179,27 +2184,27 @@ class Cursor:
         attempt: int,
         max_attempts: int,
         error: BaseException,
-        wake: Optional[threading.Event],
+        wake: Optional[threading.Lock],
         refusal: Optional[str] = None,
     ) -> bool:
         """Wait out the retry delay and return True when the failed statement should run again.
 
         The SQLSTATE is the ``sqlstate`` attribute of the error the attempt raised, and only of
-        an error the driver built from a diagnostic record, as it does for a failed statement
-        on the direct and on the prepared path alike. Any other error is never retried: a
+        an error the driver raised for this statement, as it does for a failed statement on the
+        direct and on the prepared path alike. Any other error is never retried: a
         ``RuntimeError`` from the native layer, a ``TypeError`` from parameter conversion, or a
         driver exception that a conversion callback, such as a ``time.isoformat`` override,
-        raised itself, even with a SQLSTATE the policy lists. The mark does not say which
-        handle the record came from, so a driver error from another statement that a callback
-        lets escape is read the same way.
+        raised itself or let escape from another statement, even with a SQLSTATE the policy
+        lists. The driver marks the errors it raises, and each operation clears the mark as the
+        error leaves it, so the failure of another statement arrives here unmarked.
         ``refusal`` is a reason the caller already has for not running the statement again; it
         is logged like any other refusal, with no delay and no autocommit read.
 
-        ``wake`` is the event ``cancel()`` sets; ``_execute`` makes one whenever more than one
-        attempt is allowed, the only case that waits, and without one nothing is retried. Once
-        it is set the delay ends, the statement does not run again, and this raises the
-        ``OperationalError`` with SQLSTATE HY008 that a cancelled statement raises, chained to
-        ``error``.
+        ``wake`` is the lock ``cancel()`` releases; ``_execute`` makes and holds one whenever
+        more than one attempt is allowed, the only case that waits, and without one nothing is
+        retried. Once it is released the delay ends, the statement does not run again, and this
+        raises the ``OperationalError`` with SQLSTATE HY008 that a cancelled statement raises,
+        chained to ``error``.
 
         The checks run once before the delay and once more after it, since the delay is the
         widest window in which another thread could turn autocommit off. Each retry is logged
@@ -2216,7 +2221,7 @@ class Cursor:
         else:
             sqlstate = None
             if refusal is None:
-                refusal = f"{type(error).__name__} did not come from a diagnostic record"
+                refusal = f"{type(error).__name__} was not raised by the driver for this statement"
         reason = (
             refusal
             if refusal is not None
@@ -2293,11 +2298,11 @@ class Cursor:
 
             Only codes accepted by ``RetryPolicy.is_retriable_on_same_connection()`` are
             retried: class 08, HYT01 and 40003 never are, even if the policy lists them. The
-            code is the ``sqlstate`` of an error the driver raised from a diagnostic record.
-            Any other exception is never retried, such as a parameter conversion error raised
+            code is the ``sqlstate`` of an error the driver raised for this statement. Any
+            other exception is never retried, such as a parameter conversion error raised
             before the statement was sent, or a driver exception that a conversion callback (a
-            ``time.isoformat`` override, for example) raised itself, even with a SQLSTATE the
-            policy lists.
+            ``time.isoformat`` override, for example) raised itself or let escape from another
+            statement, even with a SQLSTATE the policy lists.
 
             Attempts after the first run on a fresh statement handle, since the failed
             attempt's handle is released; a parameterized statement is prepared again on it,
@@ -2533,13 +2538,15 @@ class Cursor:
             )
             else None
         )
-        # cancel() sets this event to end a retry delay early. It latches the request first and
-        # only then reads the event under this lock. If it reads before the event is published
-        # here, the latched request fails the first attempt's ODBC call with HY008, which is
-        # never retried, so nothing waits on this event.
-        wake: Optional[threading.Event] = None
+        # cancel() releases this lock to end a retry delay early. It latches the request first
+        # and only then reads the lock under the admission lock. If it reads before the lock is
+        # published here, the latched request fails the first attempt's ODBC call with HY008,
+        # which is never retried, so nothing waits on this lock.
+        wake: Optional[threading.Lock] = None
         if max_attempts > 1:
-            wake = threading.Event()
+            wake = threading.Lock()
+            # Held across the attempts and released by cancel(), so a with block cannot hold it.
+            wake.acquire()  # pylint: disable=consider-using-with
             with self.connection._query_state.lock:
                 self._retry_wake = wake
         for attempt in range(1, max_attempts + 1):
@@ -2588,9 +2595,9 @@ class Cursor:
                     # With no statement handle there is nothing to run again; after a retry
                     # the attempt that gives up is still logged with this reason.
                     refusal = f"the cursor could not be reset ({type(cleanup_error).__name__})"
-                # The SQLSTATE is read from the raised error only when the driver built it from
-                # a diagnostic record, as the native execute does for most parameterized
-                # failures and check_error does for the rest.
+                # The SQLSTATE is read from the raised error only when the driver raised it for
+                # this statement, as the native execute does for most parameterized failures and
+                # check_error does for the rest.
                 if not self._wait_to_retry_statement(
                     policy, attempt, max_attempts, e, wake, refusal
                 ):
@@ -3891,9 +3898,22 @@ class Cursor:
             # On error, don't increment rownumber - rethrow the error
             raise
 
+    def _check_fetch_result(self, ret: int) -> None:
+        """Raise the error for a failed fetch, as check_error does, without the retry mark.
+
+        The native fetch path calls the two completions below without the operation wrapper
+        that clears the mark, so it is cleared here. A failed fetch is never the failure of the
+        statement an execute() is running, so execute() never retries it.
+        """
+        try:
+            check_error(_SQL_HANDLE_STMT, self.hstmt, ret)
+        except Error as error:
+            error._from_diagnostics = False  # pylint: disable=protected-access
+            raise
+
     def _complete_fetchone(self, row_data: list[Any], ret: int) -> Row | None:
         """Complete an already-consumed fetch, including mutation/error fallback."""
-        check_error(_SQL_HANDLE_STMT, self.hstmt, ret)
+        self._check_fetch_result(ret)
         if ret == _SQL_NO_DATA:
             if self._next_row_index == 0 and self.description is not None:
                 self.rowcount = 0
@@ -4007,7 +4027,7 @@ class Cursor:
         self, rows_data: list[list[Any]], ret: int, deferred_text: bool = False
     ) -> list[Row]:
         """Complete a batch without issuing another fetch on deoptimization."""
-        check_error(_SQL_HANDLE_STMT, self.hstmt, ret)
+        self._check_fetch_result(ret)
         if rows_data and self._has_result_set:
             self._next_row_index += len(rows_data)
             self._rownumber = self._next_row_index - 1

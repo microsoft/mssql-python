@@ -27,18 +27,21 @@ def _random() -> float:
 _WAIT_SLICE_SECONDS = 1.0
 
 
-def _wait(wake: threading.Event, delay: float) -> bool:
-    """Wait up to ``delay`` seconds and return True as soon as ``wake`` is set.
+def _wait(wake: threading.Lock, delay: float) -> bool:
+    """Wait up to ``delay`` seconds and return True as soon as ``wake`` is released.
 
     Returns False when the whole delay passed without it. Cursor.execute() waits out a
-    statement retry delay here, and Cursor.cancel() sets ``wake`` to end that delay early.
+    statement retry delay here on a lock it holds, and Cursor.cancel() releases that lock to
+    end the delay early. It is a lock and not an Event because releasing a lock never blocks,
+    while Event.set() takes a lock that the waiting thread itself holds for a moment in each
+    wait, so a cancel() from a signal handler on that thread could hang there.
     """
     deadline = time.monotonic() + delay
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return wake.is_set()
-        if wake.wait(min(remaining, _WAIT_SLICE_SECONDS)):
+            return wake.acquire(blocking=False)
+        if wake.acquire(timeout=min(remaining, _WAIT_SLICE_SECONDS)):
             return True
 
 

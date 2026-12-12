@@ -9,7 +9,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Callable, Concatenate, ParamSpec, TypeVar, cast
 
 from . import ddbc_bindings
-from .exceptions import NotSupportedError, OperationalError, ProgrammingError
+from .exceptions import Error, NotSupportedError, OperationalError, ProgrammingError
 from .logging import logger
 
 if TYPE_CHECKING:
@@ -166,15 +166,23 @@ def _guard(
 
     @wraps(method)
     def guarded(self: T, *args: P.args, **kwargs: P.kwargs) -> R:
-        runtime = _NATIVE_QUERY_RUNTIME
-        if isinstance(runtime, tuple):
-            return cast(
-                R,
-                ddbc_bindings._run_query_operation(
-                    self, method, args, kwargs, runtime, fallback, cancellable, connection
-                ),
-            )
-        return fallback(self, *args, **kwargs)
+        try:
+            runtime = _NATIVE_QUERY_RUNTIME
+            if isinstance(runtime, tuple):
+                return cast(
+                    R,
+                    ddbc_bindings._run_query_operation(
+                        self, method, args, kwargs, runtime, fallback, cancellable, connection
+                    ),
+                )
+            return fallback(self, *args, **kwargs)
+        except Error as error:
+            # Statement retry reads this mark only inside the operation that raised the error.
+            # Clearing it here means a failure of another statement that a conversion callback
+            # lets escape is never taken for the failure of the statement that ran the callback.
+            # The native fetch path skips this wrapper; Cursor._check_fetch_result clears it.
+            error._from_diagnostics = False  # pylint: disable=protected-access
+            raise
 
     return cast("Callable[Concatenate[T, P], R]", guarded)
 

@@ -5,9 +5,9 @@ https://github.com/microsoft/mssql-python/issues/682.
 They need a SQL Server through DB_CONNECTION_STRING and are skipped without one. Each test opens
 its own connections from the conn_str fixture and closes them. The one second query timeout,
 the SQLSTATE read from the driver's diagnostic record, the fresh statement handle and the second
-prepare are all real; only the retry module's wait is replaced, so no test waits out a retry
-delay, except the one where cancel() ends it. test_043_cursor_retry_policy.py covers the same
-rules with fakes and no server.
+prepare are all real. The retry module's wait is replaced, so no test waits out a retry delay,
+except the one where cancel() ends it, which also counts the statements that reach the native
+execute. test_043_cursor_retry_policy.py covers the same rules with fakes and no server.
 """
 
 import datetime
@@ -40,7 +40,7 @@ def sleeps(monkeypatch):
 
     def wait(wake, delay):
         recorded.append(delay)
-        return wake.is_set()
+        return wake.acquire(blocking=False)
 
     monkeypatch.setattr(mssql_python.retry, "_wait", wait)
     return recorded
@@ -287,3 +287,35 @@ def test_driver_exception_from_a_conversion_callback_is_not_retried(conn_str, sl
         assert cursor.execute("SELECT 1").fetchone()[0] == 1
     finally:
         conn.close()
+
+
+def test_timeout_of_another_statement_run_by_a_callback_is_not_retried(
+    conn_str, sleeps, driver_log
+):
+    # The callback runs a query on another connection, and that query's timeout escapes it. The
+    # driver raised that error for the other statement, so the statement that ran the callback
+    # is not retried, although the policy lists HYT00.
+    lookup = connect(conn_str, autocommit=True)
+    conn = connect(conn_str, autocommit=True)
+    try:
+        lookup.timeout = 1
+        calls = []
+
+        class LookupInIsoformat(datetime.time):
+            def isoformat(self, timespec="auto"):
+                calls.append(timespec)
+                with lookup.cursor() as other:
+                    other.execute(SLOW_DIRECT)
+                return super().isoformat(timespec)
+
+        cursor = conn.cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
+        with pytest.raises(OperationalError) as exc_info:
+            cursor.execute("SELECT ?", LookupInIsoformat(1, 2, 3))
+        assert exc_info.value.sqlstate == "HYT00"
+        assert calls == ["microseconds"]
+        assert sleeps == []
+        assert retry_lines(driver_log, logging.WARNING) == []
+        assert cursor.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        conn.close()
+        lookup.close()

@@ -42,9 +42,11 @@ class Exception(builtins.Exception):
     native_error is the native diagnostic number when available, otherwise None.
     """
 
-    # True only on an error that raise_exception built from a diagnostic record. Statement retry
-    # reads it, so a driver exception that other code raised itself is never retried. It is not
-    # pickled, so a copy reads False.
+    # True on an error raised through raise_exception, as the driver raises a failed statement.
+    # Statement retry reads it, so a driver exception that other code raised itself is never
+    # retried. Each cursor and connection operation clears it as the error leaves, and so does
+    # a failed fetch on the native fetch path, which skips the operation wrapper, so only the
+    # operation that raised the error sees it. It is not pickled, so a copy reads False.
     _from_diagnostics = False
 
     def __init__(
@@ -675,8 +677,8 @@ def raise_exception(sqlstate: str, ddbc_error: str, *, native_error: Optional[in
     This function raises a custom exception based on the provided SQLSTATE code.
     If the code is not found in the mapping, a generic DatabaseError is raised.
 
-    The raised error is marked as built from a diagnostic record, which is what statement
-    retry checks before it reads the SQLSTATE.
+    The raised error is marked for statement retry, which checks the mark before it reads the
+    SQLSTATE.
 
     Args:
         sqlstate (str): The SQLSTATE code to map to a custom exception.
