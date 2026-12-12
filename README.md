@@ -573,13 +573,85 @@ row = await async_cursor.fetchone()  # document is text, not a decoded object
 
 Positional values and existing tuple/list/Row normalization are also supported.
 Snapshots are passed as owned native JSON text without another `dumps` or `loads`.
-Bare `None` remains SQL NULL; nested `None` remains JSON null. Results remain text;
-there is no async `json_output` option. Batch input is still consumed and validated
+Bare `None` remains SQL NULL; nested `None` remains JSON null. Results default to text.
+Batch input is still consumed and validated
 eagerly before dispatch, not streamed; source errors stop consumption without replay.
 The existing internal async hint `244` retains its dict/list serialization contract
 and can type SQL NULL. A snapshot accepts only no hint or hint `244` with zero or
 omitted size/scale; conflicting hints fail before dispatch. The synchronous `-157`
-hint remains rejected. Public async TVPs are not enabled by this adapter.
+hint remains rejected.
+
+#### Async JSON objects and public TVPs (source-runtime preview)
+
+The internal async cursor also supports `json_output="objects"` with a source-built
+runtime declaring **JSON result metadata version 1**. The setting is captured at
+each `execute()`/`executemany()` and retained across `nextset()`. Changing it during
+execution or fetching affects only a later execution. Only columns identified by
+the native runtime as TDS JSON are decoded; VARCHAR/NVARCHAR remain text even when
+their contents look like JSON. `description[i][1]` stays `str`, SQL NULL stays
+`None`, and dict/list decoding uses the same precision, duplicate-key and
+object/array-root rules as synchronous JSON objects. Invalid results raise
+`DataError` with column context. The async connection has no output-converter
+registration API; synchronous connection converters are not applied to it.
+
+```python
+async_cursor.json_output = "objects"
+await async_cursor.execute("SELECT ? AS document", Json({"items": [1, None]}))
+assert (await async_cursor.fetchone()).document == {"items": [1, None]}
+```
+
+Public `TableValuedParameter` inputs require **streaming TVP bridge version 1**,
+plus snapshot bridge version 1 for JSON cells. The pinned runtime does not provide
+these contracts; unsupported runtimes raise `NotSupportedError` before dispatch.
+This does not change the release pin or the JSON bulk-copy release gate.
+
+```python
+from mssql_python import Json, SQL_INTEGER, SQL_JSON, TableValuedParameter
+
+# An application-owned dbo.Documents table type with (id INT, doc JSON).
+documents = TableValuedParameter(
+    "dbo.Documents",
+    [("id", SQL_INTEGER), ("doc", SQL_JSON)],
+    ((index, Json({"index": index})) for index in range(1000)),
+)
+await async_cursor.execute("SELECT id, doc FROM ? ORDER BY id", documents)
+rows = await async_cursor.fetchall()
+```
+
+Declarations remain positional. JSON cells require `Json` or `None`, never bare
+dict/list/str inference. Public size zero retains its MAX meaning for variable
+columns.
+
+**JSON TVP transport differs from scalar JSON.** In this new public async path,
+the core encodes declared JSON cells as NVARCHAR(MAX) metadata with UTF-16 text.
+The application-owned server table type must declare the corresponding column
+as JSON; SQL Server performs JSON conversion and validation. This is a fixed
+transport choice before sending, not native `0xF4` JSON TVP wire binding, a
+retry, or a fallback after an error. Declarations must match the server type;
+the adapter does not look up or rewrite the server schema. Scalar async JSON
+retains native JSON/UTF-8 transport. Existing eager/internal TVPs, synchronous
+ODBC TVPs, and bulk-copy encoding are unchanged.
+
+The adapter retains the source without pulling rows during preflight,
+then validates and copies one current row at a time after the native operation
+owns the connection. Synchronous producers run on the initiating event-loop
+thread; keep them short-running, because producing a row can block that loop.
+Driver-owned source and iterator references are released on that loop in the
+original context. Keep the loop running through operation and cancellation
+settlement so cleanup can execute. Cleanup does not explicitly close generators
+still owned by the application.
+Network waits do not hold the GIL. Sources are not replayed after errors or
+cancellation; a partially sent operation may have effects, and recovery may
+retire the connection rather than make it reusable. Public TVP cancellation
+waits for native settlement before releasing the cursor's result transition;
+repeated task cancellation does not bypass cleanup.
+
+Public TVPs work only with `execute()`, including positional/named parameters and
+scalar parameters alongside the table. `rows=[]` is an empty TVP; `rows=None` and
+asynchronous iterators are not accepted. Repeating the same public TVP object
+within one execution is rejected before consumption. Public TVPs in
+`executemany()` are rejected; the separate, eager internal `_TableValuedParameter`
+API is unchanged.
 
 Run the opt-in async JSON integration cases with `MSSQL_TEST_ASYNC_JSON=1` only
 against an explicitly provisioned JSON-capable server and compatible core. These
@@ -1013,8 +1085,10 @@ validates serialized JSON, including the object/array root requirement.
 The existing lazy-row and large-cell streaming rules apply. Caller rows and
 snapshots are not modified. Native JSON results use the existing execution-scoped
 `cursor.json_output` policy (text by default, objects opt-in) and converter
-precedence. This does not add async TVP support or `callproc()` TVP parameters;
-invoke procedures with `execute("EXEC ...", documents)` instead.
+precedence. For the separate async path and its runtime requirements, see
+[Async JSON objects and public TVPs](#async-json-objects-and-public-tvps-source-runtime-preview).
+`callproc()` TVP parameters are not supported; invoke procedures with
+`execute("EXEC ...", documents)` instead.
 
 ## Cancelling a synchronous query
 

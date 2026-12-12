@@ -3,7 +3,16 @@ import pytest_asyncio
 import os
 
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
-from mssql_python.async_query._native import json_snapshot_factory
+from mssql_python import NotSupportedError
+from mssql_python.async_query._native import json_snapshot_factory, streaming_tvp_factory
+
+
+@pytest.fixture(scope="module")
+def async_streaming_tvp_runtime():
+    try:
+        streaming_tvp_factory()
+    except NotSupportedError as error:
+        pytest.skip(str(error))
 
 
 @pytest.fixture
