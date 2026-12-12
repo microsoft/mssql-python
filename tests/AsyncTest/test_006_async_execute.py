@@ -194,6 +194,42 @@ def test_public_tvp_duplicate_binding_rejected_without_iteration(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hook,expected_error,message",
+    (
+        ("missing", NotSupportedError, "lacks cancellation settlement"),
+        ("cancelled", OperationalError, "settlement was cancelled"),
+    ),
+)
+async def test_public_tvp_cancellation_reports_unverified_settlement(
+    monkeypatch, hook, expected_error, message
+):
+    value = TableValuedParameter("dbo.Ids", [("id", SQL_INTEGER)], [(1,)])
+    monkeypatch.setattr(
+        async_execute, "streaming_tvp_factory", lambda: lambda name, columns, rows: rows
+    )
+
+    class NativeCursor:
+        description = None
+
+        def execute(self, *_args, **_kwargs):
+            operation = asyncio.get_running_loop().create_future()
+            operation.cancel()
+            if hook == "cancelled":
+                settlement = asyncio.get_running_loop().create_future()
+                settlement.cancel()
+                operation._cancel_and_settle = lambda: settlement
+            return operation
+
+    cursor = _AsyncCursor(NativeCursor())
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await cursor.execute("unused", value)
+    assert isinstance(caught.value.__cause__, expected_error)
+    assert message in str(caught.value.__cause__)
+    assert cursor._result_ready.is_set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_fails", (False, True))
 async def test_public_tvp_cancellation_waits_for_settlement_despite_repeated_cancel(
     monkeypatch, cleanup_fails
