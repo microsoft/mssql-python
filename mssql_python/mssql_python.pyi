@@ -325,7 +325,10 @@ class Cursor:
     # DB-API 2.0 Required Methods
     def callproc(
         self, procname: str, parameters: Optional[Sequence[Any]] = None
-    ) -> Optional[Sequence[Any]]: ...
+    ) -> Optional[Sequence[Any]]:
+        """Return input values and final Vector/JSON outputs; JSON follows json_output."""
+        ...
+
     def close(self) -> None: ...
     def cancel(self) -> None: ...
     def execute(
@@ -534,6 +537,11 @@ SQL_ATTR_LOGIN_TIMEOUT: int
 SQL_ATTR_PACKET_SIZE: int
 SQL_ATTR_TXN_ISOLATION: int
 SQL_TXN_ISOLATION_LEVEL: int
+SQL_COPT_SS_REGISTERED_APPLICATION: int
+SQL_REGISTERED_APPLICATION_UNKNOWN: int
+SQL_REGISTERED_APPLICATION_PYTHON: int
+SQL_REGISTERED_APPLICATION_PYTHON_DJANGO: int
+SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY: int
 
 # Legacy Statement Options (not information types)
 SQL_CONCURRENCY: int

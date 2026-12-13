@@ -1,4 +1,5 @@
 import asyncio
+import json
 import pytest
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -7,8 +8,31 @@ from uuid import UUID
 pytest.importorskip("mssql_py_core", exc_type=ImportError)
 
 import mssql_python
-from mssql_python import DataError, OperationalError, ProgrammingError, Row
+from mssql_python import DataError, Json, OperationalError, ProgrammingError, Row
 from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+async def test_json_native_results_remain_text_across_nextset(async_json_cursor, use_prepare):
+    cursor = async_json_cursor
+    expected = {"items": [None, "\U0001f600"]}
+    await cursor.execute(
+        "DECLARE @doc JSON = ?; SELECT @doc AS doc; "
+        "SELECT @doc AS doc, CAST(NULL AS JSON) AS absent, N'{not json}' AS ordinary",
+        Json(expected),
+        use_prepare=use_prepare,
+    )
+    first = await cursor.fetchone()
+    assert type(first.doc) is str
+    assert json.loads(first.doc) == expected
+    assert await cursor.nextset() is True
+    second = (await cursor.fetchall())[0]
+    assert type(second.doc) is str
+    assert json.loads(second.doc) == expected
+    assert second.absent is None
+    assert second.ordinary == "{not json}"
+    assert await cursor.nextset() is False
 
 
 @pytest.mark.asyncio

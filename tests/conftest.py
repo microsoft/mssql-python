@@ -85,6 +85,14 @@ def cursor(db_connection):
 
 
 @pytest.fixture
+def registered_application_enabled(monkeypatch):
+    """Exercise identity logic without enabling it for the published ODBC runtime."""
+    from mssql_python import connection as connection_module
+
+    monkeypatch.setattr(connection_module, "_REGISTERED_APPLICATION_RUNTIME_QUALIFIED", True)
+
+
+@pytest.fixture
 def json_bulk_runtime(monkeypatch):
     """Exercise candidate runtimes without enabling the bridge in production."""
     from mssql_python import cursor as cursor_module

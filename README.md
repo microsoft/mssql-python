@@ -100,6 +100,53 @@ bulk copy, or optional features across the full matrix. Validate-only success do
 authorize production publication.
 
 ## Key Features
+
+### Registered application identity
+
+**User Agent V2 is release-gated.** The currently pinned 18.6 ODBC runtime rejects
+`SQL_COPT_SS_REGISTERED_APPLICATION`, so automatic reporting is disabled by a private
+release gate. Ordinary connections retain their existing attributes and pool keys.
+Explicit registered application IDs raise `NotSupportedError` before authentication
+or native connection work. Enable the gate only together with an exact published
+ODBC package pin qualified for this attribute; installing a preview alone does not
+enable it.
+
+Once release-enabled, the Microsoft ODBC path automatically identifies connections
+as Python without customer code changes. Django and SQLAlchemy integrations can pass
+`SQL_REGISTERED_APPLICATION_PYTHON_DJANGO` or
+`SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY` in `attrs_before`, respectively.
+Explicit unsigned 16-bit integer IDs, including `SQL_REGISTERED_APPLICATION_UNKNOWN`
+(`0`), override the Python default. Different IDs use separate pools while preserving
+authentication isolation. IDs cannot be changed after login. A rejected setting
+raises an error rather than reconnecting without it.
+
+Customer connection code and `APP` / `Application Name` behavior are unchanged.
+Framework-specific identification requires an updated backend/dialect. Rust-backed
+async, bulk copy, and the alternate `mssql-odbc` provider are not covered; explicit
+registered identity on that provider raises `NotSupportedError`.
+
+Shipped-driver native tests run with `MSSQL_ARROW_TEST_INTERPOSITION=1` at build time.
+They simulate acceptance or rejection of attribute 1406 in isolated subprocesses,
+while login, pooling and queries use the real driver. They assert native attribute
+values/call ordering, physical pool isolation, clean-pool reset counts and failure
+recovery without a preview runtime or profiler. This is native-logic coverage, not
+qualification of actual User Agent reporting.
+
+Separate real-runtime qualification runs automatically whenever the active
+`mssql_python_odbc.__version__` differs from the known-unsupported `18.6.2.2` baseline,
+including packaging-only version changes. A different version is a candidate, not
+proof of support: rejected attributes fail the tests rather than causing a skip.
+The baseline stays fixed when the dependency pin changes. To test a supporting
+runtime overlay that retains the baseline package version, set
+`MSSQL_TEST_USER_AGENT_V2=1`. Run
+`python -m pytest tests/test_009_pooling.py -k registered_application -v`.
+These tests enable the private gate only in their subprocesses; this environment
+variable and package version changes do not enable production reporting.
+Real-runtime clean-pool call-count
+checks additionally require a profiling-enabled native build.
+Mocked identity unit tests exercise the enabled path independently of driver support;
+normal connection/authentication tests continue to exercise the disabled default.
+
 ### Supported Platforms
  
 Windows, MacOS and Linux (manylinux - Debian, Ubuntu, RHEL, SUSE (x64 only) & musllinux - Alpine)
@@ -453,6 +500,47 @@ per `fetchmany()`/`fetchall()` call, including buffered procedure results.
 Decode failures raise `DataError` identifying the column, without including its
 payload or silently returning text.
 
+#### JSON procedure output parameters
+
+Synchronous `callproc()` supports native JSON OUTPUT and INPUT/OUTPUT parameters
+with the same qualified preview provider/server requirements. Supply an explicit
+output capacity in **UTF-16 code units**, excluding the terminator; astral
+characters occupy two units. `size` bounds the complete serialized JSON document,
+not the number of array elements. `scale` must be zero.
+
+```python
+from mssql_python import Json, SQL_JSON, OutputParameter, InputOutputParameter
+
+# dbo.UpdateDocument: @result JSON OUTPUT, @document JSON OUTPUT
+output = OutputParameter(SQL_JSON, 10000)
+inout = InputOutputParameter(Json({"items": []}), size=10000)
+cursor.json_output = "objects"
+parameters = cursor.callproc("dbo.UpdateDocument", [output, inout])
+document = output.value
+```
+
+Use `InputOutputParameter(None, size=10000)` for an initial typed SQL NULL.
+Both `.value` and the returned parameter sequence contain text by default,
+dict/list values in objects mode, or `None` for SQL NULL. The execution's
+`json_output` setting applies to parameters as well as result columns. Registered
+output converters still apply **only to result-set columns**, as for vector
+parameters. An input/output wrapper can be reused with its returned value,
+including SQL NULL, or assigned a new `Json` snapshot.
+
+Results are buffered and fully drained before outputs are published. If any JSON
+output exceeds its capacity, `callproc()` raises `DataError` without publishing
+partial JSON outputs or retrying the procedure. **The procedure has already run:**
+its writes are subject to the connection's transaction settings. Increasing
+`size` and calling again executes it again. Initial JSON input/output text must
+also fit its capacity; oversized inputs are rejected before execution. Combined
+JSON output buffers, including their terminators, are limited to 256 MiB per call.
+Bound JSON input/output buffers may exceed 4000 units; ordinary input-only
+`callproc()` text/JSON parameters retain their inline limit.
+
+This does not add `execute()` output bindings, procedure return-status bindings,
+or an async `callproc()` API. `DECLARE ...; EXEC ... OUTPUT; SELECT ...` remains a
+result-set workaround, not a bound-output API.
+
 Object decoding uses Python's `json.loads` and **is not a lossless round trip for
 arbitrary numbers**: fractional numbers become floats, and Python's integer
 digit and nesting limits apply. Re-inserting decoded objects can preserve a
@@ -508,10 +596,41 @@ ordinary application SQL is not rewritten or retried.
 
 The synchronous `SQL_JSON` constant maps to `SQL_SS_JSON` (`-157`). The existing
 `mssql_python.async_query.SQL_JSON` is a separate Rust-backed symbol; do not pass
-type codes between backends. Async execution does not support `Json`.
+type codes between backends.
 Synchronous TVPs accept `Json` under the
 [native JSON TVP provider requirements](#native-json-columns-in-synchronous-tvps)
 below, which currently require a qualified preview provider.
+
+The internal async cursor can adapt `Json` inputs in `execute()` and `executemany()`
+only with a compatible Rust runtime implementing **JSON snapshot bridge version 1**
+and a native-JSON-capable server. The currently pinned `mssql-python-rs==0.5.0`
+does not implement that bridge: it raises `NotSupportedError` before dispatch.
+An unpublished source-built wheel can be qualified locally; this does not change
+the release pin or make the async API production-ready. Carrier presence alone is
+insufficient: the runtime must declare the scalar/batch dispatch contract.
+
+```python
+from mssql_python import Json
+
+# Existing internal async cursor, compatible core, and JSON-capable server:
+document = Json(' {"items":[1,null]} ')
+await async_cursor.execute("SELECT %(doc)s AS document", {"doc": document})
+row = await async_cursor.fetchone()  # document is text, not a decoded object
+```
+
+Positional values and existing tuple/list/Row normalization are also supported.
+Snapshots are passed as owned native JSON text without another `dumps` or `loads`.
+Bare `None` remains SQL NULL; nested `None` remains JSON null. Results remain text;
+there is no async `json_output` option. Batch input is still consumed and validated
+eagerly before dispatch, not streamed; source errors stop consumption without replay.
+The existing internal async hint `244` retains its dict/list serialization contract
+and can type SQL NULL. A snapshot accepts only no hint or hint `244` with zero or
+omitted size/scale; conflicting hints fail before dispatch. The synchronous `-157`
+hint remains rejected. Public async TVPs are not enabled by this adapter.
+
+Run the opt-in async JSON integration cases with `MSSQL_TEST_ASYNC_JSON=1` only
+against an explicitly provisioned JSON-capable server and compatible core. These
+tests do not require the synchronous ODBC JSON preview provider.
 
 Arrow fetching returns native JSON as `large_string()` text, including with
 `json_output="objects"`; it does not parse documents or produce an extension
@@ -652,8 +771,10 @@ pack TDS headers, encode half floats, or serialize vectors as binary/JSON.
 `OutputParameter(sql_type, size, scale)` / `InputOutputParameter(vector)`
 wrappers. Use `execute()` to pass table-valued parameters. `OutputParameter`
 takes the same triple as `setinputsizes()`; today
-only `SQL_SS_VECTOR` is supported (size is dimensions, scale is 0 for FLOAT32 or
-1 for FLOAT16), and other SQL types raise `NotSupportedError`.
+`SQL_SS_VECTOR` uses dimensions for size and 0 for FLOAT32 or 1 for FLOAT16 as
+scale. Native `SQL_JSON` outputs are also supported with explicit text capacity;
+see [JSON procedure output parameters](#json-procedure-output-parameters).
+Other SQL types raise `NotSupportedError`.
 `InputOutputParameter` infers its type from the initial `Vector`; if its
 `.value` is later `None` (for example after a NULL output), it is sent as a NULL
 of that type. `callproc()`

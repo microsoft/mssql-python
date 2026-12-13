@@ -1,7 +1,23 @@
 import pytest
 import pytest_asyncio
+import os
 
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query._native import json_snapshot_factory
+
+
+@pytest.fixture
+def async_json_runtime():
+    if os.environ.get("MSSQL_TEST_ASYNC_JSON") != "1":
+        pytest.skip("Set MSSQL_TEST_ASYNC_JSON=1 with a qualified snapshot core and JSON server")
+    json_snapshot_factory()
+
+
+@pytest_asyncio.fixture
+async def async_json_cursor(async_json_runtime, async_cursor):
+    await async_cursor.execute("SELECT CAST(N'{}' AS JSON)")
+    assert await async_cursor.fetchone() == ["{}"]
+    return async_cursor
 
 
 @pytest.fixture

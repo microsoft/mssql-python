@@ -4,10 +4,11 @@ import asyncio
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from .. import _optional_types
 from ..exceptions import OperationalError, ProgrammingError
 from ..logging import logger
 from ..row import Row
-from ..json import _reject_json_parameters
+from ._native import json_snapshot_factory
 from .exception_translator import translate_py_core_exceptions
 
 if TYPE_CHECKING:
@@ -17,6 +18,27 @@ if TYPE_CHECKING:
 
 def _get_py_core_async_cursor(cursor: "_AsyncCursor") -> "AsyncCoreCursor":
     return cursor._py_core_async_cursor  # pyright: ignore[reportPrivateUsage]
+
+
+def _adapt_json_parameters(parameters: Any) -> Any:
+    """Copy only parameter containers containing explicit Json snapshots."""
+    if isinstance(parameters, Mapping):
+        if not any(isinstance(value, _optional_types.json_type) for value in parameters.values()):
+            return parameters
+        snapshot = json_snapshot_factory()
+        return {
+            key: snapshot(value._text) if isinstance(value, _optional_types.json_type) else value
+            for key, value in parameters.items()
+        }
+    if isinstance(parameters, (Sequence, Row)) and any(
+        isinstance(value, _optional_types.json_type) for value in parameters
+    ):
+        snapshot = json_snapshot_factory()
+        return tuple(
+            snapshot(value._text) if isinstance(value, _optional_types.json_type) else value
+            for value in parameters
+        )
+    return parameters
 
 
 def _is_non_mutating_rejection(error: BaseException) -> bool:
@@ -51,10 +73,10 @@ async def execute(
     """Execute a statement using the py-core async cursor."""
     if len(parameters) == 1 and isinstance(parameters[0], (tuple, list, Row)):
         parameters = tuple(parameters[0])
-    _reject_json_parameters(
-        parameters[0] if len(parameters) == 1 and isinstance(parameters[0], dict) else parameters,
-        "async execution",
-    )
+    if len(parameters) == 1 and isinstance(parameters[0], dict):
+        parameters = (_adapt_json_parameters(parameters[0]),)
+    else:
+        parameters = _adapt_json_parameters(parameters)
 
     logger.debug(
         "AsyncCursor.execute: starting; param_count=%d; use_prepare=%s; reset_cursor=%s",
@@ -114,9 +136,13 @@ async def executemany(
         while True:
             try:
                 row = next(iterator)
-                _reject_json_parameters(row, "async execution")
             except StopIteration:
                 return
+            except BaseException as error:
+                iteration_error = error
+                raise
+            try:
+                row = _adapt_json_parameters(row)
             except BaseException as error:
                 iteration_error = error
                 raise
