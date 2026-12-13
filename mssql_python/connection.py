@@ -36,7 +36,7 @@ from mssql_python.logging import logger
 from mssql_python import ddbc_bindings
 from mssql_python import retry
 from mssql_python.pooling import PoolingManager
-from mssql_python.odbc_provider import ProviderManager
+from mssql_python.odbc_provider import ProviderManager, PROVIDER_MSODBCSQL18
 from mssql_python.exceptions import (
     Warning,  # pylint: disable=redefined-builtin
     Error,
@@ -98,6 +98,9 @@ class TokenProvider(Protocol):
 # Add SQL_WMETADATA constant for metadata decoding configuration
 SQL_WMETADATA: int = -99  # Special flag for column name decoding
 INFO_TYPE_STRING_THRESHOLD: int = 10000  # Legacy fallback for unlisted information types
+
+# Enable only with an exact published ODBC runtime pin qualified for attribute 1406.
+_REGISTERED_APPLICATION_RUNTIME_QUALIFIED = False
 
 # ODBC integers have fixed widths and native byte order; handles are pointer-sized.
 _SQLUSMALLINT = struct.Struct("=H")
@@ -578,6 +581,30 @@ class Connection:
         # caller's object would leak the access token into user state and break
         # re-using the same attrs_before dict across multiple connections.
         self._attrs_before = dict(attrs_before) if attrs_before else {}
+        registered_attribute = ConstantsDDBC.SQL_COPT_SS_REGISTERED_APPLICATION.value
+        registered_application_id: int = ConstantsDDBC.SQL_REGISTERED_APPLICATION_PYTHON.value
+        if registered_attribute in self._attrs_before:
+            application_id = self._attrs_before[registered_attribute]
+            if (
+                isinstance(application_id, bool)
+                or not isinstance(application_id, int)
+                or not 0 <= application_id <= 0xFFFF
+            ):
+                raise ProgrammingError(
+                    driver_error="Invalid registered application ID",
+                    ddbc_error="Expected an integer from 0 through 65535, excluding bool.",
+                )
+            registered_application_id = application_id
+            if ProviderManager.effective() != PROVIDER_MSODBCSQL18:
+                raise NotSupportedError(
+                    driver_error="Registered application identity is not supported",
+                    ddbc_error="The selected native provider does not support this setting.",
+                )
+            if not _REGISTERED_APPLICATION_RUNTIME_QUALIFIED:
+                raise NotSupportedError(
+                    driver_error="Registered application identity is release-gated",
+                    ddbc_error="A qualified mssql-python-odbc runtime must be published and pinned.",
+                )
 
         # Validate and apply the LOGIN/connection-attempt timeout up front —
         # before any Entra/token acquisition below — so invalid input (negative,
@@ -939,6 +966,17 @@ class Connection:
         # connection can then still choose a different provider without a process
         # restart.
         _provider = ProviderManager.ensure_available()
+        if _provider == PROVIDER_MSODBCSQL18 and _REGISTERED_APPLICATION_RUNTIME_QUALIFIED:
+            # Deferred token factories retain this same dictionary as base_attrs.
+            self._attrs_before.setdefault(registered_attribute, registered_application_id)
+        elif registered_attribute in self._attrs_before:
+            raise NotSupportedError(
+                driver_error="Registered application identity is not supported",
+                ddbc_error="The selected native provider does not support this setting.",
+            )
+        if registered_attribute in self._attrs_before:
+            base_pool_key = self._pool_key or self.connection_str
+            self._pool_key = f"{base_pool_key}\x00ua_app:{registered_application_id}"
         ddbc_bindings._set_odbc_provider(_provider)
 
         # Configure a reused connection's mode inside native checkout, while
