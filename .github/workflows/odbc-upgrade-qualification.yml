@@ -1,0 +1,109 @@
+name: ODBC issue qualification
+
+on:
+  push:
+    branches: [jahnvi/latest-odbc-testing]
+    paths:
+      - '.github/workflows/odbc-upgrade-qualification.yml'
+      - 'eng/scripts/qualify_odbc_issues.py'
+      - 'eng/scripts/prepare_latest_odbc.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    runs-on: macos-26
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+    env:
+      MSSQL_PYTHON_NATIVE_PROVIDER: msodbcsql18
+      MSSQL_ODBC_TEST_LATEST: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: arm64
+      - name: Require native ARM64 and install build dependencies
+        run: |
+          set -euo pipefail
+          python -c "import platform; assert platform.machine() == 'arm64', platform.machine()"
+          brew install cmake openssl@3 openssl@4
+          python -m pip install -r requirements.txt
+          python eng/scripts/mssql_python_rs.py --write-version-file "$RUNNER_TEMP/rs.version"
+          python -m pip install "mssql-python-rs==$(cat "$RUNNER_TEMP/rs.version")"
+      - name: Build current main with baseline driver
+        run: |
+          set -euo pipefail
+          cd mssql_python/pybind
+          ./build.sh
+      - name: Baseline OpenSSL 4 lookup control
+        env:
+          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+          python eng/scripts/qualify_odbc_issues.py --require-arm64 --baseline --cases openssl \
+            --expected-version 18.06.0002 --label baseline-openssl4 \
+            --output evidence/baseline-openssl4.json
+      - name: Baseline encrypted fetch and shutdown controls
+        env:
+          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export DYLD_LIBRARY_PATH="$(brew --prefix openssl@3)/lib"
+          python eng/scripts/qualify_odbc_issues.py --require-arm64 --cases openssl \
+            --expected-version 18.06.0002 --openssl-major 3 --label baseline-preflight \
+            --output evidence/baseline-preflight.json
+          python eng/scripts/qualify_odbc_issues.py --require-arm64 --baseline \
+            --expected-version 18.06.0002 --openssl-major 3 --label baseline \
+            --repetitions 25 --output evidence/baseline.json
+      - name: Stage verified candidate and configure both driver slices
+        run: |
+          set -euo pipefail
+          python eng/scripts/prepare_latest_odbc.py --platform macos --output "$RUNNER_TEMP/candidate"
+          python eng/scripts/prepare_latest_odbc.py --apply "$RUNNER_TEMP/candidate"
+      - name: Candidate OpenSSL 4 without a lookup workaround
+        env:
+          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+          python -c "from pathlib import Path; assert Path('$(brew --prefix)/opt/openssl').resolve() == Path('$(brew --prefix openssl@4)').resolve()"
+          python eng/scripts/qualify_odbc_issues.py --require-arm64 --cases openssl \
+            --expected-version 18.07.0002 --openssl-major 4 --output evidence/openssl4.json
+      - name: Candidate encrypted fetch and shutdown regressions
+        env:
+          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
+          python eng/scripts/qualify_odbc_issues.py --require-arm64 \
+            --expected-version 18.07.0002 --openssl-major 4 --repetitions 50 \
+            --output evidence/candidate.json
+      - name: Candidate OpenSSL 3 compatibility
+        env:
+          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export DYLD_LIBRARY_PATH="$(brew --prefix openssl@3)/lib"
+          python eng/scripts/qualify_odbc_issues.py --require-arm64 --cases openssl \
+            --expected-version 18.07.0002 --openssl-major 3 --output evidence/openssl3.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: macos-arm64-odbc-${{ matrix.python }}
+          path: evidence/
+          if-no-files-found: warn

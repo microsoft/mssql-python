@@ -1521,6 +1521,12 @@ jobs:
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
         python main.py
         python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName)-$(archName).xml --cov=. --cov-report=xml:coverage-$(distroName)-$(archName).xml --capture=tee-sys --cache-clear
+        suite_status=\$?
+        if [ \$suite_status -ne 0 ]; then exit \$suite_status; fi
+        for attempt in \$(seq 1 20); do
+          echo \"Cancellation regression without retries: \$attempt/20\"
+          python eng/scripts/mssql_python_rs.py --verify && python -m pytest 'tests/test_query_cancellation.py::test_cancel_blocked_row_fetch[scalar-fetchone]' --reruns 0 -vv --capture=tee-sys --maxfail=1 || exit \$?
+        done
       "
     displayName: 'Run pytest with coverage in $(distroName) ARM64 container'
     env:

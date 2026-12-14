@@ -3,6 +3,8 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -15,6 +17,68 @@ def staging():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def issue_probe():
+    path = Path(__file__).resolve().parents[1] / "eng" / "scripts" / "qualify_odbc_issues.py"
+    spec = importlib.util.spec_from_file_location("odbc_issue_probe", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "returncode,stdout,timed_out,case,expected",
+    [
+        (-11, '{"event":"driver"}', False, "fetchall", "signal"),
+        (0, '{"event":"driver"}', True, "fetchall", "timeout"),
+        (0, '{"event":"driver"}', False, "fetchmany", "incomplete"),
+        (1, '{"event":"validated"}', False, "fetchall", "error"),
+        (0, '{"event":"validated"}', False, "fetchmany", "clean"),
+        (0, '{"event":"driver"}', False, "openssl", "clean"),
+        (0, '{"event":"driver"}', False, "active-exit", "incomplete"),
+        (0, '{"event":"exiting-with-pool"}', False, "active-exit", "clean"),
+    ],
+)
+def test_issue_probe_requires_completed_work_and_clean_process_exit(
+    issue_probe, returncode, stdout, timed_out, case, expected
+):
+    assert issue_probe.classify(returncode, stdout, timed_out, case) == expected
+
+
+@pytest.mark.parametrize("baseline", [False, True])
+def test_issue_probe_stops_repeated_timeouts_and_retains_failure_evidence(
+    issue_probe, monkeypatch, tmp_path, baseline
+):
+    calls = []
+
+    def timeout(command, **kwargs):
+        calls.append(command)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setenv("DB_CONNECTION_STRING", "approved-test-target")
+    monkeypatch.setattr(issue_probe.subprocess, "run", timeout)
+    args = SimpleNamespace(
+        require_arm64=False,
+        label="test",
+        expected_version="18.07.0002",
+        cases=["fetchall"],
+        repetitions=25,
+        timeout=1,
+        openssl_major="",
+        baseline=baseline,
+        output=tmp_path / "evidence.json",
+    )
+    if baseline:
+        issue_probe.run(args)
+    else:
+        with pytest.raises(SystemExit, match="Candidate fetchall probe failed: timeout"):
+            issue_probe.run(args)
+    assert len(calls) == 1
+    report = json.loads(args.output.read_text(encoding="utf-8"))
+    assert report["cases"]["fetchall"][0]["status"] == "timeout"
+    assert report["complete"] is baseline
 
 
 def test_download_rejects_corrupt_archive(staging, monkeypatch, tmp_path):

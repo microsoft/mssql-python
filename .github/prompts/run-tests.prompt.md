@@ -397,6 +397,19 @@ release/publish pipelines. Select that exact build's artifacts for the stress ru
 JUnit properties record the live driver version when a test database is configured.
 Build-only Windows ARM64 and unexecuted macOS ARM64 slices are not runtime coverage.
 
+The branch-only `ODBC issue qualification` GitHub workflow uses standard native
+macOS ARM64 runners and the existing `DB_CONNECTION_STRING` secret for read-only
+SELECT workloads. It compares old/new drivers in fresh subprocesses, records
+driver versions/hashes, checks the server reports encryption, and verifies the
+loaded OpenSSL major. It tests encrypted LOB `fetchall`, scalar `fetchmany`, pooled
+shutdown, and active process exit with bounded timeouts. Baseline failures are
+recorded; a baseline timeout ends that case, and the first candidate failure fails
+the job so repeated hangs cannot exhaust the runner time budget. A clean teardown control on both
+versions does not establish that #685 is fixed. No retry is applied to these probes.
+The ARM64 Debian PR legs also repeat the previously retried scalar-fetchone
+cancellation case 20 times with `--reruns 0`; investigate a failure before changing
+driver code or relaxing the assertion.
+
 ### Common Commands
 
 ```bash

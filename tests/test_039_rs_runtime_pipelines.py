@@ -523,7 +523,16 @@ def test_validation_retries_pytest_cases_not_suites():
             for line in script.splitlines():
                 command = line.strip()
                 if "python -m pytest " in command or command.startswith("./generate_codecov.sh"):
-                    assert "$(pytestRetryArgs)" in command, (job["job"], command)
+                    if "--reruns 0" in command:
+                        assert job["job"] == "PytestOnLinux_ARM64"
+                        assert (
+                            "tests/test_query_cancellation.py::"
+                            "test_cancel_blocked_row_fetch[scalar-fetchone]"
+                        ) in command
+                        assert r"for attempt in \$(seq 1 20)" in script
+                        assert "--maxfail=1" in command
+                    else:
+                        assert "$(pytestRetryArgs)" in command, (job["job"], command)
                     assert "retryCountOnTaskFailure" not in step, job["job"]
 
     for platform, count in (("linux", 2), ("windows", 1), ("macos", 1)):
