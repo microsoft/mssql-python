@@ -581,7 +581,7 @@ class Cursor:
         self.closed: bool = False
         self.hstmt: ddbc_bindings.SqlHandle | None = None
         self._query_slot = QuerySlot()
-        self._skipped_rowcounts: list[int | None] = []
+        self._skipped_rowcounts: list[int | None] | None = None
 
         self._connection: "Connection" = connection  # Store as private attribute
         self._timeout: int = timeout
@@ -646,7 +646,8 @@ class Cursor:
         This is an ordered prefix of ODBC completions, not a per-statement
         summary. Fetching and nextset() do not change it.
         """
-        return tuple(self._skipped_rowcounts)
+        counts = self._skipped_rowcounts
+        return () if counts is None else tuple(counts)
 
     @property
     def json_output(self) -> Literal["text", "objects"]:
@@ -2127,6 +2128,8 @@ class Cursor:
 
     def _skip_non_query_results(self) -> None:
         """Advance within the existing execute operation, preserving diagnostics."""
+        counts: list[int | None] = []
+        self._skipped_rowcounts = counts
         while True:
             column_count = ddbc_bindings.DDBCSQLNumResultCols(self.hstmt, self.messages)
             if column_count:
@@ -2137,7 +2140,7 @@ class Cursor:
                 return
 
             count = ddbc_bindings.DDBCSQLRowCount(self.hstmt, self.messages, checked=True)
-            self._skipped_rowcounts.append(None if count == -1 else count)
+            counts.append(None if count == -1 else count)
             ret = ddbc_bindings.DDBCSQLMoreResults(self.hstmt)
             check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
             self._capture_diagnostics(ret)
@@ -2174,7 +2177,7 @@ class Cursor:
         logger.debug("Executing query: %s", operation)
 
         self._check_closed()  # Check if the cursor is closed
-        self._skipped_rowcounts = []
+        self._skipped_rowcounts = None
         if reset_cursor:
             if self.hstmt:
                 self._soft_reset_cursor()

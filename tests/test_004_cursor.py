@@ -8839,6 +8839,29 @@ def test_skip_non_query_results_prepared_reuse(multistatement_cursor, reset_curs
         assert cursor.fetchone().id == value
 
 
+def test_skip_non_query_results_default_does_not_allocate_counts(multistatement_cursor):
+    cursor = multistatement_cursor
+    for options in ({}, {"skip_non_query_results": False}):
+        cursor.execute("SELECT 1 AS id", **options)
+        assert cursor._skipped_rowcounts is None
+        assert cursor.skipped_rowcounts == ()
+        assert cursor.fetchone().id == 1
+
+    cursor.execute(
+        "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (2); SELECT id FROM @items",
+        skip_non_query_results=True,
+    )
+    snapshot = cursor.skipped_rowcounts
+    assert snapshot == (1,)
+    assert cursor.fetchone().id == 2
+
+    cursor.execute("SELECT 3 AS id")
+    assert cursor._skipped_rowcounts is None
+    assert cursor.skipped_rowcounts == ()
+    assert cursor.fetchone().id == 3
+    assert snapshot == (1,)
+
+
 def test_skip_non_query_results_preserves_messages(multistatement_cursor):
     cursor = multistatement_cursor
     cursor.execute(
