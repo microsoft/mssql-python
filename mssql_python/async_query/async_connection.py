@@ -39,11 +39,16 @@ from .exception_translator import (
 _monotonic = time.monotonic
 
 
-async def _release_undelivered(connect: "asyncio.Future[Any]") -> None:
+async def _release_undelivered(connect: object) -> None:
     # Native delivery can finish just before the caller is cancelled or times
     # out. The done future, still referenced from the exception traceback, would
     # otherwise keep the session checked out, so return it explicitly.
-    if not connect.done() or connect.cancelled() or connect.exception() is not None:
+    if (
+        not asyncio.isfuture(connect)
+        or not connect.done()
+        or connect.cancelled()
+        or connect.exception() is not None
+    ):
         return
     with suppress(Exception):
         await connect.result().close()
@@ -190,21 +195,22 @@ class _AsyncConnection:
             if isolation_level is not None:
                 native_options["isolation_level"] = isolation_level
 
-            connect = asyncio.ensure_future(
-                py_core.PyAsyncConnection.connect(
-                    client_context_dict,
-                    python_logger=logger_bridge,
-                    autocommit=autocommit,
-                    **native_options,
-                )
+            connect: Awaitable["AsyncCoreConnection"] = py_core.PyAsyncConnection.connect(
+                client_context_dict,
+                python_logger=logger_bridge,
+                autocommit=autocommit,
+                **native_options,
             )
             try:
                 if deadline is None:
+                    # Await the native awaitable as-is so the unbounded direct
+                    # path keeps its exact results and exceptions.
                     py_core_async_connection = await connect
                 else:
+                    connect = pending = asyncio.ensure_future(connect)
                     try:
                         py_core_async_connection = await _await_within(
-                            connect, max(0.0, deadline - _monotonic())
+                            pending, max(0.0, deadline - _monotonic())
                         )
                     except asyncio.TimeoutError as native_error:
                         raise _acquire_timeout_error(
@@ -216,7 +222,7 @@ class _AsyncConnection:
             if deadline is not None and _monotonic() > deadline:
                 # Dropping the only references discards the session without
                 # spending cleanup time after the caller's deadline.
-                del connect, py_core_async_connection
+                del connect, pending, py_core_async_connection
                 raise _acquire_timeout_error("Async connection acquisition timed out")
         logger.debug("AsyncConnection.connect: connected")
         return cls(py_core_async_connection)
