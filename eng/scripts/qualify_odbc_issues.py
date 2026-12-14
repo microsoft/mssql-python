@@ -31,6 +31,7 @@ def loaded_openssl():
 
 
 def child(case, expected_version, openssl_major):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     import mssql_python
     from mssql_python import SQL_DRIVER_VER
 

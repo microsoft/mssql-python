@@ -2,8 +2,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -79,6 +81,29 @@ def test_issue_probe_stops_repeated_timeouts_and_retains_failure_evidence(
     report = json.loads(args.output.read_text(encoding="utf-8"))
     assert report["cases"]["fetchall"][0]["status"] == "timeout"
     assert report["complete"] is baseline
+
+
+def test_issue_probe_child_imports_built_checkout_outside_repository(issue_probe, tmp_path):
+    env = os.environ.copy()
+    env.pop("DB_CONNECTION_STRING", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            issue_probe.__file__,
+            "--child",
+            "openssl",
+            "--expected-version",
+            "18.06.0002",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert "KeyError: 'DB_CONNECTION_STRING'" in result.stderr, result.stderr
 
 
 def test_download_rejects_corrupt_archive(staging, monkeypatch, tmp_path):
