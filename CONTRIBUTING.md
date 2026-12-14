@@ -106,7 +106,7 @@ python -m pytest tests/test_004_cursor_arrow.py -v -m stress -k native_budget
 The database-free native pool suite runs with `BUILD_NATIVE_POOL_TESTS=ON`.
 It exercises the real connection and pool implementation using fake ODBC
 functions defined only in the test executable, including deterministic
-close/open and teardown interleavings. No mock modes or Python test bindings
+close/open, disable/checkout, and teardown interleavings. No mock modes or Python test bindings
 are needed in the driver.
 
 ```console

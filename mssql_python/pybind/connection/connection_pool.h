@@ -30,6 +30,7 @@ class ConnectionPool {
     // When token_factory is set, a pooled candidate whose access token is within
     // the expiry threshold is discarded and reopened so a caller never receives
     // a connection with an about-to-expire token.
+    // Returns nullptr if the manager disables this pool before checkout completes.
     std::shared_ptr<Connection> acquire(const std::u16string& connStr,
                                         const py::dict& attrs_before = py::dict(),
                                         const py::object& token_factory = py::object());
@@ -42,6 +43,9 @@ class ConnectionPool {
 
     // Closes all connections in the pool, releasing resources
     void close();
+
+    // Changes admission and idle-return policy without performing ODBC or Python calls.
+    void setAccepting(bool accepting);
 
     // Drains and disconnects connections outside the lock, decrementing in-flight capacity
     void drainDisconnectList(std::vector<std::shared_ptr<Connection>>& list);
@@ -82,6 +86,7 @@ class ConnectionPool {
     size_t _in_flight = 0;     // Connects or validations currently in flight (#746)
     uint64_t _generation = 0;  // Pool reset generation for reservation attribution (#746)
     uint64_t _pool_id = 0;     // Monotonic process-wide pool ID to avoid ABA reuse (#746)
+    bool _accepting = true;   // Guarded by _mutex, including checkout publication and return.
     // Failed teardowns retain their in-flight reservation until a later acquire/close retries.
     std::vector<std::shared_ptr<Connection>> _pending_disconnects;
     std::deque<std::shared_ptr<Connection>> _pool;  // Available connections
@@ -103,19 +108,17 @@ class ConnectionPoolManager {
     // token_factory is forwarded to ConnectionPool::acquire for lazy token
     // acquisition on a pool miss.
     //
-    // Returns nullptr when pooling is not currently accepting new pools (i.e. a
-    // concurrent disable won the race). The enabled-check and the pool creation
-    // share _manager_mutex, so this decision is atomic with respect to
-    // closePools(): the caller must fall back to a non-pooled connection.
+    // Returns nullptr when pooling is disabled, including when a previously
+    // selected pool is disabled before checkout completes. The caller must
+    // fall back to a non-pooled connection.
     std::shared_ptr<Connection> acquireConnection(
         const std::u16string& conn_str, const py::dict& attrs_before = py::dict(),
         const std::u16string& pool_key = std::u16string(),
         const py::object& token_factory = py::object(),
         std::weak_ptr<ConnectionPool>* originating_pool = nullptr);
 
-    // Arms (true) or disarms (false) new-pool creation. Disarming, done under
-    // _manager_mutex, guarantees that any acquireConnection() serialized after
-    // it declines to create a pool, closing the disable()-vs-connect() race.
+    // Arms or disarms both manager selection and existing pools' checkout/return
+    // policies under _manager_mutex, then each pool's mutex. No ODBC calls.
     void setAccepting(bool accepting);
 
     // Returns a connection to its original pool, identified by pool_key

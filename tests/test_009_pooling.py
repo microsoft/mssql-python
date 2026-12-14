@@ -2882,6 +2882,87 @@ def test_pooling_enable_disable_cycle(conn_str):
     print("All enable/disable cycles completed successfully")
 
 
+def test_disable_after_pool_selection_closes_racing_connection(conn_str):
+    """A connect selected before disable must not leave an idle physical connection."""
+    if not conn_str:
+        pytest.skip("Live database connection required")
+    _run_in_subprocess(
+        """
+        import logging
+        import os
+        import sys
+        import threading
+        import mssql_python as ms
+        from mssql_python import ddbc_bindings
+        from mssql_python.logging import logger
+
+        selected = threading.Event()
+        resume = threading.Event()
+        timed_out = threading.Event()
+        connections, errors = [], []
+
+        class SelectionGate(logging.Handler):
+            def emit(self, record):
+                if record.getMessage() == "[DDBC] Creating new connection pool":
+                    selected.set()
+                    if not resume.wait(10):
+                        timed_out.set()
+
+        def acquire():
+            try:
+                connections.append(ms.connect(os.environ["DB_CONNECTION_STRING"]))
+            except Exception as error:
+                errors.append(error)
+
+        ms.pooling(enabled=False)
+        with ms.connect(os.environ["DB_CONNECTION_STRING"], autocommit=True) as observer:
+            ms.pooling(max_size=1)
+            gate = SelectionGate()
+            logger._logger.addHandler(gate)
+            ddbc_bindings.update_log_level(logging.DEBUG)
+            worker = threading.Thread(target=acquire, daemon=True)
+            try:
+                worker.start()
+                assert selected.wait(10), "Connect did not reach pool selection"
+                ms.pooling(enabled=False)
+            finally:
+                resume.set()
+                worker.join(15)
+                logger._logger.removeHandler(gate)
+                ddbc_bindings.update_log_level(logging.CRITICAL)
+            assert not worker.is_alive(), "Racing connect did not finish"
+            assert not timed_out.is_set(), "Pool selection gate timed out"
+            assert not errors, errors
+            assert len(connections) == 1
+            connection = connections[0]
+            try:
+                try:
+                    with connection.cursor() as cursor:
+                        identity = cursor.execute(
+                            "SELECT CONVERT(nvarchar(36), connection_id) "
+                            "FROM sys.dm_exec_connections "
+                            "WHERE session_id = @@SPID AND parent_connection_id IS NULL"
+                        ).fetchval()
+                finally:
+                    connection.close()
+                with observer.cursor() as cursor:
+                    remaining = cursor.execute(
+                        "SELECT COUNT(*) FROM sys.dm_exec_connections "
+                        "WHERE connection_id = CONVERT(uniqueidentifier, ?)", (identity,)
+                    ).fetchval()
+            except ms.ProgrammingError as error:
+                if "permission" not in str(error).lower():
+                    raise
+                sys.stderr.write("Requires permission to read sys.dm_exec_connections")
+                sys.exit(77)
+            finally:
+                ddbc_bindings.close_pooling()
+            assert remaining == 0, "Disabled pooling retained the racing connection"
+        """,
+        str(conn_str),
+    )
+
+
 def test_reenable_rearms_disable_guard(conn_str):
     """After enable -> disable -> enable, a second disable() must actually
     disarm the native manager (call disable_pooling) rather than being skipped.

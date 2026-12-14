@@ -182,6 +182,9 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
             uint64_t candidate_generation = 0;
             {
                 std::unique_lock<std::mutex> lock(_mutex);
+                if (!_accepting) {
+                    return nullptr;
+                }
                 if (_pool.empty()) {
                     // No more candidates — try to reserve a slot for a new connection.
                     if (_current_size < _max_size) {
@@ -278,7 +281,7 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                 bool gen_valid = false;
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
-                    if (_generation == candidate_generation) {
+                    if (_accepting && _generation == candidate_generation) {
                         candidate->updateLastUsed();
                         candidate->setPoolOrigin(_pool_id, _generation);
                         valid_conn = candidate;
@@ -319,6 +322,9 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                 // Drain any siblings placed into to_disconnect before reserving a new slot
                 drainDisconnectList(to_disconnect);
                 std::lock_guard<std::mutex> lock(_mutex);
+                if (!_accepting) {
+                    return nullptr;
+                }
                 if (_current_size < _max_size) {
                     // Reserve the slot here but construct the Connection outside
                     // _mutex (Phase 3): the constructor emits GIL-acquiring log
@@ -380,7 +386,7 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                 bool gen_valid = false;
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
-                    if (_generation == reservation_generation) {
+                    if (_accepting && _generation == reservation_generation) {
                         new_conn->updateLastUsed();
                         new_conn->setPoolOrigin(_pool_id, _generation);
                         valid_conn = new_conn;
@@ -432,7 +438,7 @@ void ConnectionPool::release(std::shared_ptr<Connection> conn) {
         std::lock_guard<std::mutex> lock(_mutex);
         if (conn->originPoolId() == _pool_id) {
             bool generation_matches = (conn->originGeneration() == _generation);
-            if (generation_matches && _pool.size() < _max_size) {
+            if (_accepting && generation_matches && _pool.size() < _max_size) {
                 conn->updateLastUsed();
                 _pool.push_back(conn);
                 if (_checked_out > 0) {
@@ -542,6 +548,11 @@ void ConnectionPool::close() {
         }
         finishDisconnect(conn);
     }
+}
+
+void ConnectionPool::setAccepting(bool accepting) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _accepting = accepting;
 }
 
 ConnectionPoolManager& ConnectionPoolManager::getInstance() {
@@ -840,5 +851,10 @@ void ConnectionPoolManager::closePools() {
 void ConnectionPoolManager::setAccepting(bool accepting) {
     std::lock_guard<std::mutex> lock(_manager_mutex);
     _accepting = accepting;
+    for (auto& [key, pool] : _pools) {
+        if (pool) {
+            pool->setAccepting(accepting);
+        }
+    }
     _manager_cv.notify_all();
 }

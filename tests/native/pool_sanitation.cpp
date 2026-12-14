@@ -1687,6 +1687,78 @@ int main() {
             require(original.canEvict() && replacement.canEvict(),
                     "Foreign-release fixture did not retire both pools");
         });
+        run("disable rejects acquisition through a previously selected empty pool", [] {
+            ScenarioDeadline deadline;
+            auto& manager = ConnectionPoolManager::getInstance();
+            const std::u16string key = u"native disable selected pool";
+            std::weak_ptr<ConnectionPool> origin;
+            auto connection = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+            manager.returnConnection(key, origin, connection);
+            auto selected = origin.lock();
+            manager.setAccepting(false);
+            manager.closePools();
+            require(selected && selected->current_size() == 0,
+                    "Disable did not close the selected pool's idle connection");
+            auto raced = selected->acquire(key);
+            require(!raced && logins == 1 && selected->canEvict(),
+                    "A previously selected pool opened a connection after disable");
+            selected.reset();
+            manager.closePools();
+            require(origin.expired(), "Disable retained an empty pool");
+        });
+        for (bool validation : {false, true}) {
+            run("disable prevents publication of an in-flight open or validation", [validation] {
+                ScenarioDeadline deadline;
+                auto& manager = ConnectionPoolManager::getInstance();
+                const std::u16string key = u"native disable in-flight checkout";
+                std::weak_ptr<ConnectionPool> origin;
+                std::shared_ptr<Connection> candidate;
+                if (validation) {
+                    candidate = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+                    manager.returnConnection(key, origin, candidate);
+                }
+                OdbcGate blocked;
+                CallbackScope callback(validation ? duringReset : duringLogin,
+                                       [&] { blocked.block(); });
+                PoolWorker worker([&] {
+                    return manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+                });
+                blocked.waitUntilEntered();
+                auto pool = origin.lock();
+                require(pool && pool->current_size() == 1 && pool->in_flight() == 1,
+                        "Checkout did not retain its reservation");
+                manager.setAccepting(false);
+                // Do not advance the generation: admission must stop as soon as
+                // disable starts, not only after closePools reaches this pool.
+                blocked.resume();
+                auto raced = worker.finish();
+                require(!raced && logins == 1 && pool->current_size() == 0 &&
+                            pool->in_flight() == 0 && pool->checked_out() == 0,
+                        "Disabled checkout published or retried a pooled connection");
+                if (candidate) {
+                    require(!candidate->getDbcHandle(), "Disabled validation leaked its DBC");
+                }
+                pool.reset();
+                manager.closePools();
+                require(origin.expired(), "Disable retained a completed checkout's pool");
+            });
+        }
+        run("return after disable disconnects before the pool generation advances", [] {
+            ScenarioDeadline deadline;
+            auto& manager = ConnectionPoolManager::getInstance();
+            const std::u16string key = u"native disable checked-out return";
+            std::weak_ptr<ConnectionPool> origin;
+            auto connection = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+            auto pool = origin.lock();
+            manager.setAccepting(false);
+            manager.returnConnection(key, origin, connection);
+            require(!connection->getDbcHandle() && pool->current_size() == 0 &&
+                        pool->checked_out() == 0 && pool->in_flight() == 0,
+                    "Return cached a connection after admission was disabled");
+            pool.reset();
+            manager.closePools();
+            require(origin.expired(), "Disable retained a returned lease's pool");
+        });
         run("manager defers replacement while old-generation leases are checked out", [] {
             ScenarioDeadline deadline;
             auto& manager = ConnectionPoolManager::getInstance();
