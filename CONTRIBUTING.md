@@ -104,9 +104,16 @@ python -m pytest tests/test_004_cursor_arrow.py -v -m stress -k native_budget
 ### Pool concurrency tests
 
 The database-free native pool suite runs with `BUILD_NATIVE_POOL_TESTS=ON`.
-Set `MSSQL_POOL_TEST_HOOKS=1` before running the build script to enable the
-additional Python pool-concurrency tests. Use the default build for release
-wheels, which excludes these test-only bindings.
+It exercises the real connection and pool implementation using fake ODBC
+functions defined only in the test executable, including deterministic
+close/open and teardown interleavings. No mock modes or Python test bindings
+are needed in the driver.
+
+```console
+cmake -S mssql_python/pybind -B mssql_python/pybind/build/native-tests -DCMAKE_BUILD_TYPE=Release -DBUILD_NATIVE_POOL_TESTS=ON
+cmake --build mssql_python/pybind/build/native-tests --target pool_sanitation_tests --parallel 2
+ctest --test-dir mssql_python/pybind/build/native-tests --output-on-failure --timeout 120 -R '^pool_sanitation$'
+```
 
 ### Install Local Formatting Hooks
 

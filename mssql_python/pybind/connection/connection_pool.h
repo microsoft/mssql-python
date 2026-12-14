@@ -10,7 +10,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -72,35 +71,7 @@ class ConnectionPool {
         return _pool_id;
     }
 
-#ifdef MSSQL_POOL_TEST_HOOKS
-    // Test helper to inject a candidate connection for race testing
-    void inject_candidate(std::shared_ptr<Connection> conn) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        _pool.push_back(conn);
-        ++_current_size;
-    }
-
-    // Test hooks for deterministic race testing (#746)
-    void set_mock_mode(bool enable) {
-        _mock_mode = enable;
-    }
-    bool mock_mode() const {
-        return _mock_mode;
-    }
-    void set_on_disconnect_hook(std::shared_ptr<std::function<void()>> hook) {
-        std::shared_ptr<std::function<void()>> old_hook;
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            old_hook = std::move(_on_disconnect_hook);
-            _on_disconnect_hook = std::move(hook);
-        }
-    }
-#endif
-
   private:
-#ifdef MSSQL_POOL_TEST_HOOKS
-    void invokeDisconnectHook();
-#endif
     void finishDisconnect(const std::shared_ptr<Connection>& conn);
     void retryDisconnects();
 
@@ -111,10 +82,6 @@ class ConnectionPool {
     size_t _in_flight = 0;     // Connects or validations currently in flight (#746)
     uint64_t _generation = 0;  // Pool reset generation for reservation attribution (#746)
     uint64_t _pool_id = 0;     // Monotonic process-wide pool ID to avoid ABA reuse (#746)
-#ifdef MSSQL_POOL_TEST_HOOKS
-    std::atomic<bool> _mock_mode{false};
-    std::shared_ptr<std::function<void()>> _on_disconnect_hook;
-#endif
     // Failed teardowns retain their in-flight reservation until a later acquire/close retries.
     std::vector<std::shared_ptr<Connection>> _pending_disconnects;
     std::deque<std::shared_ptr<Connection>> _pool;  // Available connections
@@ -164,30 +131,6 @@ class ConnectionPoolManager {
     // Closes all pools and their connections
     void closePools();
 
-#ifdef MSSQL_POOL_TEST_HOOKS
-    // Test hooks for mock mode
-    void set_mock_mode(bool enable) {
-        std::lock_guard<std::mutex> lock(_manager_mutex);
-        _mock_mode = enable;
-        for (auto& [_, pool] : _pools) {
-            if (pool) {
-                pool->set_mock_mode(enable);
-            }
-        }
-    }
-    bool mock_mode() const {
-        std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(_manager_mutex));
-        return _mock_mode;
-    }
-
-    // Test accessor to look up an existing pool for deterministic testing (#746)
-    std::shared_ptr<ConnectionPool> getPool(const std::u16string& key) {
-        std::lock_guard<std::mutex> lock(_manager_mutex);
-        auto it = _pools.find(key);
-        return (it != _pools.end()) ? it->second : nullptr;
-    }
-#endif
-
   private:
     ConnectionPoolManager() = default;
     ~ConnectionPoolManager() = default;
@@ -212,10 +155,6 @@ class ConnectionPoolManager {
     // explicit enable_pooling() call; only disable_pooling() disarms it, and
     // enable_pooling() re-arms it.
     bool _accepting = true;
-#ifdef MSSQL_POOL_TEST_HOOKS
-    bool _mock_mode = false;
-#endif
-
     // Throttle for the lazy-eviction sweep in acquireConnection(). The sweep
     // iterates every pool (and every idle connection within each) under
     // _manager_mutex, so running it on literally every connect is an O(pools ×

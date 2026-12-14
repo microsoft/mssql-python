@@ -141,12 +141,6 @@ void Connection::allocateDbcHandle() {
 
 void Connection::connect(const py::dict& attrs_before) {
     PERF_TIMER("Connection::connect");
-#ifdef MSSQL_POOL_TEST_HOOKS
-    if (_isMock) {
-        updateLastUsed();
-        return;
-    }
-#endif
     LOG("Connecting to database");
     // Apply access token before connect
     if (!attrs_before.is_none() && py::len(attrs_before) > 0) {
@@ -176,12 +170,6 @@ void Connection::connect(const py::dict& attrs_before) {
 void Connection::disconnect(bool rollbackBeforeDisconnect) {
     PERF_TIMER("Connection::disconnect");
     clearResultMetadata(true);
-#ifdef MSSQL_POOL_TEST_HOOKS
-    if (_isMock) {
-        _dbcHandle.reset();
-        return;
-    }
-#endif
     // Determine GIL state once, up front. disconnect() runs both from
     // pybind11-bound methods (GIL held) and from GIL-less destructor / shutdown
     // paths: Connection::~Connection() dropping the last shared_ptr, or teardown
@@ -751,11 +739,6 @@ void Connection::applyAttrsBefore(const py::dict& attrs) {
 }
 
 bool Connection::isAlive() const {
-#ifdef MSSQL_POOL_TEST_HOOKS
-    if (_isMock) {
-        return true;
-    }
-#endif
     if (!_dbcHandle) {
         ThrowStdException("Connection handle not allocated");
     }
@@ -766,11 +749,6 @@ bool Connection::isAlive() const {
 }
 
 bool Connection::reset(unsigned int timeoutSeconds, bool autocommit) {
-#ifdef MSSQL_POOL_TEST_HOOKS
-    if (_isMock) {
-        return true;
-    }
-#endif
     if (!_dbcHandle) {
         ThrowStdException("Connection handle not allocated");
     }
@@ -873,11 +851,6 @@ bool Connection::reset(unsigned int timeoutSeconds, bool autocommit) {
 
 void Connection::prepareForPool() {
     PERF_TIMER("Connection::prepareForPool");
-#ifdef MSSQL_POOL_TEST_HOOKS
-    if (_isMock) {
-        return;
-    }
-#endif
     if (!_dbcHandle) {
         ThrowStdException("Connection handle not allocated");
     }
@@ -1048,11 +1021,6 @@ ConnectionHandle::ConnectionHandle(const std::u16string& connStr, bool usePool,
     }
     if (!_usePool) {
         _conn = std::make_shared<Connection>(_connStr, false);
-#ifdef MSSQL_POOL_TEST_HOOKS
-        if (ConnectionPoolManager::getInstance().mock_mode()) {
-            _conn->setMock(true);
-        }
-#endif
         // Non-pooled connect still honors the lazy token factory: a
         // token is materialized only when a physical connection is opened. The
         // factory may also carry the token expiry, but a non-pooled

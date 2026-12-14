@@ -4,7 +4,6 @@
 #include "connection/connection_pool.h"
 #include <algorithm>
 #include <chrono>
-#include <exception>
 #include <memory>
 #include <limits>
 #include <vector>
@@ -63,22 +62,6 @@ ConnectionPool::ConnectionPool(size_t max_size, int idle_timeout_secs)
       _in_flight(0),
       _pool_id(s_next_pool_id.fetch_add(1)) {}
 
-#ifdef MSSQL_POOL_TEST_HOOKS
-void ConnectionPool::invokeDisconnectHook() {
-    std::shared_ptr<std::function<void()>> hook;
-    {
-        std::lock_guard<std::mutex> lock(_mutex);
-        hook = _on_disconnect_hook;
-    }
-    if (hook) {
-        if (*hook) {
-            (*hook)();
-        }
-        hook.reset();
-    }
-}
-#endif
-
 void ConnectionPool::finishDisconnect(const std::shared_ptr<Connection>& conn) {
     std::lock_guard<std::mutex> lock(_mutex);
     if (conn && conn->getDbcHandle()) {
@@ -107,9 +90,6 @@ void ConnectionPool::drainDisconnectList(std::vector<std::shared_ptr<Connection>
         if (!conn) {
             continue;
         }
-#ifdef MSSQL_POOL_TEST_HOOKS
-        invokeDisconnectHook();
-#endif
         try {
             conn->disconnect();
         } catch (const std::exception& ex) {
@@ -246,49 +226,41 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                     long long fresh_expiry = 0;
                     py::dict fresh_attrs =
                         Connection::invokeTokenFactory(token_factory, fresh_expiry);
-#ifdef MSSQL_POOL_TEST_HOOKS
-                    if (candidate->isMock()) {
+                    std::string fresh_token = extractAccessToken(fresh_attrs);
+                    if (!fresh_token.empty() &&
+                        fresh_token == candidate->currentAccessToken() &&
+                        tokenExpirySafelyBeyond(fresh_expiry, TOKEN_EXPIRY_THRESHOLD_SECS)) {
                         candidate->setTokenExpiry(fresh_expiry);
-                        reuse_candidate = true;
-                    } else
-#endif
-                    {
-                        std::string fresh_token = extractAccessToken(fresh_attrs);
-                        if (!fresh_token.empty() &&
-                            fresh_token == candidate->currentAccessToken() &&
-                            tokenExpirySafelyBeyond(fresh_expiry, TOKEN_EXPIRY_THRESHOLD_SECS)) {
-                            candidate->setTokenExpiry(fresh_expiry);
-                            if (candidate->isAlive()) {
-                                validation_attempted = true;
-                                reuse_candidate = candidate->reset(validation_timeout, autocommit);
-                            }
-                            if (!reuse_candidate) {
-                                pending_attrs = fresh_attrs;
-                                pending_expiry = fresh_expiry;
-                                have_pending_token = true;
-                            }
-                        } else {
+                        if (candidate->isAlive()) {
+                            validation_attempted = true;
+                            reuse_candidate = candidate->reset(validation_timeout, autocommit);
+                        }
+                        if (!reuse_candidate) {
                             pending_attrs = fresh_attrs;
                             pending_expiry = fresh_expiry;
                             have_pending_token = true;
-                            const std::string stale_token = candidate->currentAccessToken();
-                            if (!stale_token.empty()) {
-                                std::lock_guard<std::mutex> lock(_mutex);
-                                if (_generation == candidate_generation) {
-                                    _pool.erase(
-                                        std::remove_if(
-                                            _pool.begin(), _pool.end(),
-                                            [this, &stale_token, &to_disconnect](
-                                                const std::shared_ptr<Connection>& sibling) {
-                                                if (sibling->currentAccessToken() == stale_token) {
-                                                    to_disconnect.push_back(sibling);
-                                                    ++_in_flight;
-                                                    return true;
-                                                }
-                                                return false;
-                                            }),
-                                        _pool.end());
-                                }
+                        }
+                    } else {
+                        pending_attrs = fresh_attrs;
+                        pending_expiry = fresh_expiry;
+                        have_pending_token = true;
+                        const std::string stale_token = candidate->currentAccessToken();
+                        if (!stale_token.empty()) {
+                            std::lock_guard<std::mutex> lock(_mutex);
+                            if (_generation == candidate_generation) {
+                                _pool.erase(
+                                    std::remove_if(
+                                        _pool.begin(), _pool.end(),
+                                        [this, &stale_token, &to_disconnect](
+                                            const std::shared_ptr<Connection>& sibling) {
+                                            if (sibling->currentAccessToken() == stale_token) {
+                                                to_disconnect.push_back(sibling);
+                                                ++_in_flight;
+                                                return true;
+                                            }
+                                            return false;
+                                        }),
+                                    _pool.end());
                             }
                         }
                     }
@@ -382,11 +354,6 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                 // allocates ODBC handles and emits log records that acquire the GIL,
                 // so it must not run while _mutex is held.
                 new_conn = std::make_shared<Connection>(connStr, true);
-#ifdef MSSQL_POOL_TEST_HOOKS
-                if (_mock_mode) {
-                    new_conn->setMock(true);
-                }
-#endif
                 if (have_pending_token) {
                     // Reopen with the fresh token captured during expiry-aware
                     // checkout (the previous connection's token had rotated).
@@ -431,9 +398,6 @@ std::shared_ptr<Connection> ConnectionPool::acquire(const std::u16string& connSt
                 // immediately BEFORE relinquishing the in-flight reservation, so that
                 // the stale physical connection and any newly reserved connections do
                 // not co-exist and exceed max_size (#746).
-#ifdef MSSQL_POOL_TEST_HOOKS
-                invokeDisconnectHook();
-#endif
                 try {
                     new_conn->disconnect();
                 } catch (const std::exception& ex) {
@@ -494,9 +458,6 @@ void ConnectionPool::release(std::shared_ptr<Connection> conn) {
     // Disconnect outside the mutex to avoid holding it during the
     // blocking ODBC call (which releases the GIL).
     if (should_disconnect) {
-#ifdef MSSQL_POOL_TEST_HOOKS
-        invokeDisconnectHook();
-#endif
         try {
             conn->disconnect();
         } catch (const std::exception& ex) {
@@ -522,23 +483,10 @@ void ConnectionPool::discard(std::shared_ptr<Connection> conn) {
             conn->setPoolOrigin(0, 0);
         }
     }
-#ifdef MSSQL_POOL_TEST_HOOKS
-    std::exception_ptr hook_error;
-    try {
-        invokeDisconnectHook();
-    } catch (...) {
-        hook_error = std::current_exception();
-    }
-#endif
     conn->disconnectNoThrow();
     if (accounted) {
         finishDisconnect(conn);
     }
-#ifdef MSSQL_POOL_TEST_HOOKS
-    if (hook_error) {
-        std::rethrow_exception(hook_error);
-    }
-#endif
 }
 
 bool ConnectionPool::canEvict() {
@@ -587,9 +535,6 @@ void ConnectionPool::close() {
         ++_generation;
     }
     for (auto& conn : to_close) {
-#ifdef MSSQL_POOL_TEST_HOOKS
-        invokeDisconnectHook();
-#endif
         try {
             conn->disconnect();
         } catch (const std::exception& ex) {
@@ -712,11 +657,6 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(const std::
                 auto& pool_ref = _pools[key];
                 if (!pool_ref) {
                     pool_ref = std::make_shared<ConnectionPool>(_default_max_size, _default_idle_secs);
-#ifdef MSSQL_POOL_TEST_HOOKS
-                    if (_mock_mode) {
-                        pool_ref->set_mock_mode(true);
-                    }
-#endif
                     created = true;
                 }
                 pool = pool_ref;
@@ -744,11 +684,6 @@ std::shared_ptr<Connection> ConnectionPoolManager::acquireConnection(const std::
                     auto& pool_ref = _pools[key];
                     if (!pool_ref) {
                         pool_ref = std::make_shared<ConnectionPool>(_default_max_size, _default_idle_secs);
-#ifdef MSSQL_POOL_TEST_HOOKS
-                        if (_mock_mode) {
-                            pool_ref->set_mock_mode(true);
-                        }
-#endif
                         created = true;
                     }
                     pool = pool_ref;
