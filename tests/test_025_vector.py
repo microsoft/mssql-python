@@ -1,8 +1,8 @@
 """Vector unit contracts and live SQL Server end-to-end API coverage.
 
 Live tests require DB_CONNECTION_STRING. Enable the v2 matrix with
-MSSQL_TEST_VECTOR_FLOAT16=1 on an ODBC 18.7.1.1+ / FLOAT16-capable server.
-Live tests require the Microsoft ODBC provider and a server advertising the
+MSSQL_TEST_VECTOR_FLOAT16=1 on a v2-capable provider / FLOAT16-capable server.
+Live tests accept msodbcsql18 and mssql-odbc with a server advertising the
 vector type. No live operation is mocked; connection/backend errors fail.
 """
 
@@ -927,8 +927,8 @@ def test_bulkcopy_preserves_vector_rejection(
 def _require_live_vector_server(conn_str):
     if not conn_str:
         pytest.skip("DB_CONNECTION_STRING is not configured")
-    if mssql_python.get_native_provider_info()["id"] != "msodbcsql18":
-        pytest.skip("Vector integration currently qualifies the Microsoft ODBC provider only")
+    if mssql_python.get_native_provider_info()["id"] not in ("msodbcsql18", "mssql-odbc"):
+        pytest.skip("Vector integration requires a supported provider: msodbcsql18 or mssql-odbc")
     connection = mssql_python.connect(conn_str)
     try:
         with connection.cursor() as cursor:
@@ -937,19 +937,33 @@ def _require_live_vector_server(conn_str):
             )
             if not cursor.fetchval():
                 pytest.skip("Server does not advertise the native vector type")
+        return {
+            **mssql_python.get_native_provider_info(),
+            "driver_version": connection.getinfo(mssql_python.SQL_DRIVER_VER),
+            "server_version": connection.getinfo(18),  # SQL_DBMS_VER
+        }
     finally:
         connection.close()
 
 
 @pytest.mark.parametrize("supported", [False, True])
-def test_vector_server_gate_uses_type_metadata_and_closes_connection(monkeypatch, supported):
+@pytest.mark.parametrize("provider", ["msodbcsql18", "mssql-odbc"])
+def test_vector_server_gate_uses_type_metadata_and_closes_connection(
+    monkeypatch, supported, provider
+):
     connection = MagicMock()
     cursor = connection.cursor.return_value.__enter__.return_value
     cursor.fetchval.return_value = int(supported)
+    connection.getinfo.side_effect = ["test-driver", "test-server"]
+    provider_info = {"id": provider, "version": "test-package", "driver_path": "test-library"}
     monkeypatch.setattr(mssql_python, "connect", Mock(return_value=connection))
-    monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: {"id": "msodbcsql18"})
+    monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: provider_info)
     if supported:
-        _require_live_vector_server("Server=localhost")
+        assert _require_live_vector_server("Server=localhost") == {
+            **provider_info,
+            "driver_version": "test-driver",
+            "server_version": "test-server",
+        }
     else:
         with pytest.raises(pytest.skip.Exception, match="native vector type"):
             _require_live_vector_server("Server=localhost")
@@ -959,8 +973,9 @@ def test_vector_server_gate_uses_type_metadata_and_closes_connection(monkeypatch
     connection.close.assert_called_once()
 
 
-def test_vector_server_gate_does_not_hide_connection_failures(monkeypatch):
-    monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: {"id": "msodbcsql18"})
+@pytest.mark.parametrize("provider", ["msodbcsql18", "mssql-odbc"])
+def test_vector_server_gate_does_not_hide_connection_failures(monkeypatch, provider):
+    monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: {"id": provider})
     monkeypatch.setattr(
         mssql_python, "connect", Mock(side_effect=mssql_python.OperationalError("failed", "08001"))
     )
@@ -968,18 +983,33 @@ def test_vector_server_gate_does_not_hide_connection_failures(monkeypatch):
         _require_live_vector_server("Server=localhost")
 
 
-def test_vector_server_gate_does_not_connect_unqualified_provider(monkeypatch):
+@pytest.mark.parametrize("provider", ["msodbcsql18", "mssql-odbc"])
+@pytest.mark.parametrize("failure", ["execute", "getinfo"])
+def test_vector_server_gate_closes_connection_on_probe_failure(monkeypatch, provider, failure):
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    probe = cursor.execute if failure == "execute" else connection.getinfo
+    probe.side_effect = mssql_python.OperationalError("probe failed", "HY000")
+    monkeypatch.setattr(mssql_python, "connect", Mock(return_value=connection))
+    monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: {"id": provider})
+    with pytest.raises(mssql_python.OperationalError, match="probe failed"):
+        _require_live_vector_server("Server=localhost")
+    connection.close.assert_called_once()
+
+
+def test_vector_server_gate_does_not_connect_unsupported_provider(monkeypatch):
     connect = Mock()
     monkeypatch.setattr(mssql_python, "connect", connect)
-    monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: {"id": "mssql-odbc"})
+    monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: {"id": "unsupported"})
     with pytest.raises(pytest.skip.Exception, match="provider"):
         _require_live_vector_server("Server=localhost")
     connect.assert_not_called()
 
 
 @pytest.fixture(scope="session")
-def vector_server(conn_str):
-    _require_live_vector_server(conn_str)
+def vector_server(conn_str, record_testsuite_property):
+    for name, value in _require_live_vector_server(conn_str).items():
+        record_testsuite_property(f"vector_{name}", str(value))
 
 
 @pytest.fixture(
@@ -992,7 +1022,7 @@ def vector_server(conn_str):
 def live_vector_connection(request, conn_str, vector_server):
     mode, dtype = request.param
     if mode == "v2" and os.getenv("MSSQL_TEST_VECTOR_FLOAT16") != "1":
-        pytest.skip("Set MSSQL_TEST_VECTOR_FLOAT16=1 with ODBC 18.7.1.1+ and server support")
+        pytest.skip("Set MSSQL_TEST_VECTOR_FLOAT16=1 with a v2-capable provider and server")
     # Keyword overrides avoid duplicate keys or a pre-existing mode in conn_str.
     connection = mssql_python.connect(conn_str, VectorTypeSupport=mode)
     try:
