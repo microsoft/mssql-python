@@ -639,11 +639,11 @@ class Cursor:
 
     @property
     def json_output(self) -> Literal["text", "objects"]:
-        """JSON result representation; changes take effect on the next execution.
+        """JSON result/output-parameter representation, captured for each execution.
 
         Registered converters (including str and SQL_WVARCHAR fallbacks) take
-        precedence. Object decoding uses json.loads and is not lossless for
-        arbitrary JSON numbers; use text mode when preserving numeric text.
+        precedence for result columns only. Object decoding uses json.loads and
+        is not lossless for arbitrary numbers; use text mode to preserve numeric text.
         """
         return self._json_output
 
@@ -5222,7 +5222,11 @@ class Cursor:
             output parameters with their new values)
 
         Vector outputs use OutputParameter(SQL_SS_VECTOR, dimensions, subtype) or
-        InputOutputParameter(Vector(...)). Results are buffered so output values
+        InputOutputParameter(Vector(...)). JSON outputs use OutputParameter(SQL_JSON,
+        size) or InputOutputParameter(Json(...) or None, size=size), with size in
+        UTF-16 code units. JSON values follow json_output; registered converters
+        apply only to result-set columns. Overflow raises DataError after execution,
+        without retrying the procedure. Results are buffered so output values
         are available on return; fetch methods and nextset() expose those results.
         procname may be 1-3 parts; parts may already be bracket-quoted.
         Use execute() to pass table-valued parameters.
@@ -5237,6 +5241,18 @@ class Cursor:
             if isinstance(parameters, (str, bytes, bytearray)):
                 raise TypeError("parameters must be a sequence of parameter values")
             values = list(parameters) if parameters is not None else []
+            from .vector import OutputParameter
+
+            json_outputs = [
+                (index, value)
+                for index, value in enumerate(values)
+                if isinstance(value, OutputParameter)
+                and value.sql_type == ddbc_sql_const.SQL_SS_JSON.value
+            ]
+            if json_outputs or any(
+                isinstance(value, _optional_types.json_type) for value in values
+            ):
+                self._require_json_provider()
             if any(isinstance(value, TableValuedParameter) for value in values):
                 raise NotSupportedError(
                     "callproc() does not support table-valued parameters",
@@ -5260,6 +5276,20 @@ class Cursor:
                 self._cached_char_ctype,
             )
             self._reset_inputsizes()
+            if json_outputs:
+                if self._execution_json_output == "objects":
+                    from .json import _decode_json
+
+                    for index, _ in json_outputs:
+                        if outputs[index] is not None:
+                            try:
+                                outputs[index] = _decode_json(outputs[index])
+                            except DataError as error:
+                                raise DataError(
+                                    f"{error.driver_error} in output parameter {index + 1}", ""
+                                ) from error
+                for index, parameter in json_outputs:
+                    parameter.value = outputs[index]
             self._procedure_results = deque(results)
             self._next_procedure_result()
             return outputs
