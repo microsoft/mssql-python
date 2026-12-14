@@ -8585,6 +8585,144 @@ def test_nextset_rowcount_in_loop_batch(cursor, db_connection):
         db_connection.commit()
 
 
+@pytest.fixture(params=[False, True], ids=["transaction", "autocommit"])
+def multistatement_cursor(conn_str, request):
+    with mssql_python.connect(conn_str, autocommit=request.param) as connection:
+        with connection.cursor() as batch_cursor:
+            batch_cursor.execute("SET NOCOUNT OFF")
+            yield batch_cursor
+
+
+def test_multistatement_preserves_completion_results(multistatement_cursor):
+    cursor = multistatement_cursor
+    with patch.object(
+        mssql_python.ddbc_bindings,
+        "DDBCSQLMoreResults",
+        wraps=mssql_python.ddbc_bindings.DDBCSQLMoreResults,
+    ) as more_results:
+        cursor.execute("""
+            DECLARE @items TABLE (id INT);
+            INSERT INTO @items VALUES (1);
+            INSERT INTO @items VALUES (2), (3);
+            SELECT id AS empty_id FROM @items WHERE 1 = 0;
+            SELECT CAST(id AS NVARCHAR(10)) AS text_id, id AS numeric_id
+            FROM @items ORDER BY id;
+            UPDATE @items SET id = id + 10;
+            """)
+        more_results.assert_not_called()
+
+    assert cursor.description is None
+    assert cursor.rowcount == 1
+    assert cursor.nextset() is True
+    assert cursor.description is None
+    assert cursor.rowcount == 2
+
+    assert cursor.nextset() is True
+    assert cursor.description[0][0:2] == ("empty_id", int)
+    assert cursor.rowcount == -1
+    assert cursor.fetchall() == []
+
+    assert cursor.nextset() is True
+    assert [column[0:2] for column in cursor.description] == [
+        ("text_id", str),
+        ("numeric_id", int),
+    ]
+    assert [(row.text_id, row.numeric_id) for row in cursor.fetchall()] == [
+        ("1", 1),
+        ("2", 2),
+        ("3", 3),
+    ]
+
+    assert cursor.nextset() is True
+    assert cursor.description is None
+    assert cursor.rowcount == 3
+    assert cursor.nextset() is False
+    assert cursor.description is None
+
+
+def test_multistatement_temp_table_separate_execute(multistatement_cursor):
+    cursor = multistatement_cursor
+    cursor.execute("CREATE TABLE #issue228_separate (id INT, name NVARCHAR(100))")
+    try:
+        cursor.execute(
+            "INSERT INTO #issue228_separate VALUES (?, ?)",
+            (1, "Alice; Smith"),
+        )
+        assert cursor.rowcount == 1
+        cursor.execute("SELECT id, name FROM #issue228_separate")
+        row = cursor.fetchone()
+        assert (row.id, row.name) == (1, "Alice; Smith")
+        assert cursor.nextset() is False
+    finally:
+        cursor.execute("DROP TABLE #issue228_separate")
+
+
+@pytest.mark.parametrize("nocount", [False, True], ids=["nocount-off", "nocount-on"])
+def test_multistatement_temp_table_batch(multistatement_cursor, nocount):
+    cursor = multistatement_cursor
+    if nocount:
+        cursor.execute("SET NOCOUNT ON")
+    try:
+        cursor.execute("""
+            SELECT 1 AS id, N'Alice; Smith' AS name INTO #issue228_batch;
+            SELECT id, name FROM #issue228_batch;
+            """)
+        if not nocount:
+            assert cursor.description is None
+            assert cursor.rowcount == 1
+            assert cursor.nextset() is True
+
+        assert [column[0] for column in cursor.description] == ["id", "name"]
+        row = cursor.fetchone()
+        assert (row.id, row.name) == (1, "Alice; Smith")
+        assert cursor.nextset() is False
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS #issue228_batch")
+
+
+def test_multistatement_late_error_is_not_suppressed(multistatement_cursor):
+    cursor = multistatement_cursor
+    cursor.execute("""
+        DECLARE @items TABLE (id INT);
+        INSERT INTO @items VALUES (1);
+        RAISERROR ('issue228_late_error', 16, 1);
+        """)
+    assert cursor.description is None
+    assert cursor.rowcount == 1
+    with pytest.raises(mssql_python.DatabaseError, match="issue228_late_error"):
+        cursor.nextset()
+
+    cursor.execute("SELECT 42 AS recovered")
+    assert cursor.fetchone().recovered == 42
+
+
+def test_multistatement_preserves_nextset_messages(multistatement_cursor):
+    cursor = multistatement_cursor
+    cursor.execute("""
+        DECLARE @items TABLE (id INT);
+        INSERT INTO @items VALUES (1);
+        PRINT 'issue228_before_select';
+        SELECT id FROM @items;
+        PRINT 'issue228_after_select';
+        """)
+    assert cursor.description is None
+    assert cursor.rowcount == 1
+    messages = list(cursor.messages)
+    rows = []
+    while True:
+        has_next = cursor.nextset()
+        messages.extend(cursor.messages)
+        if not has_next:
+            break
+        if cursor.description is not None:
+            rows.extend(row.id for row in cursor.fetchall())
+
+    assert rows == [1]
+    message_text = " ".join(message[1] for message in messages)
+    assert "issue228_before_select" in message_text
+    assert "issue228_after_select" in message_text
+
+
 def _setup_tables(cursor, db_connection):
     """Create test objects for tables method testing"""
     try:

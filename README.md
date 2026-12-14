@@ -330,6 +330,64 @@ The Microsoft **mssql-python** module is designed to be fully compliant with the
  
 By adhering to the DB API 2.0 specification, the mssql-python module ensures compatibility with a wide range of Python applications and frameworks, making it a versatile choice for developers working with Microsoft SQL Server, Azure SQL Database, and Azure SQL Managed Instance.
  
+### Temporary tables and multi-statement batches
+
+A local temporary table (`#name`) created directly in a session can be used by
+later `execute()` calls on the **same open connection**. Create it separately
+from parameterized statements; temporary tables created inside a stored procedure
+or a nested execution scope do not necessarily survive that scope. Do not close
+and reopen the connection between calls, even when connection pooling is enabled.
+
+```python
+import os
+from mssql_python import connect
+
+with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE #people (id INT, name NVARCHAR(100))")
+        try:
+            cursor.execute("INSERT INTO #people VALUES (?, ?)", (1, "Alice"))
+            cursor.execute("SELECT id, name FROM #people")
+            print(cursor.fetchall())
+        finally:
+            cursor.execute("DROP TABLE #people")
+    connection.commit()
+```
+
+In a single batch, SQL Server can return affected-row results before or between
+tabular results. `execute()` preserves the first result; it does not automatically
+skip affected-row results, split the SQL, or inject `SET NOCOUNT ON`. Use
+`description` to distinguish a tabular result from a completion result, and
+`nextset()` to advance explicitly:
+
+```python
+cursor.execute("""
+    SELECT 1 AS id, N'Alice' AS name INTO #batch_people;
+    SELECT id, name FROM #batch_people;
+    DROP TABLE #batch_people;
+""")
+while True:
+    if cursor.description is not None:
+        print(cursor.fetchall())
+    else:
+        print("Rows affected:", cursor.rowcount)
+    if not cursor.nextset():
+        break
+```
+
+An empty `SELECT` still has a non-`None` `description` and must not be confused
+with a completion result. Each successful `nextset()` refreshes the current
+metadata and row count. Read `cursor.messages` after each operation if needed:
+`nextset()` clears messages from the preceding result. Errors in later statements
+can surface during `nextset()` or fetching, so consume the batch and handle
+exceptions there as well as at `execute()`.
+
+If affected-row results are unnecessary, explicitly use `SET NOCOUNT ON` before
+the batch. This suppresses affected-row-count messages, not additional `SELECT`
+results; multiple tabular results still require `nextset()`. `NOCOUNT` is a
+session setting and affects later commands on the connection until changed back
+with `SET NOCOUNT OFF`.
+
 ### Error classification with SQLSTATE and native error numbers
 
 DB-API exceptions expose `sqlstate: str | None` and `native_error: int | None`.
