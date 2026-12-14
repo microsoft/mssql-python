@@ -28,6 +28,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   connection disconnect, including partially rebound batches.
 
 ### Added
+- Preview JSON OUTPUT and INPUT/OUTPUT parameters for synchronous `callproc()`,
+  using explicit UTF-16 output capacities and the execution's `json_output`
+  setting. SQL NULL and wrapper reuse are supported; oversized initial values
+  fail before execution, and output overflow raises `DataError` without retrying
+  or publishing partial JSON values. Requires a qualified JSON-capable
+  `msodbcsql18` preview; vector behavior is unchanged.
 - Preview synchronous native JSON support with immutable `Json(dict | list | str)`
   inputs, `SQL_JSON` / `SQL_SS_JSON` binding, typed NULLs and large-value streaming.
   Text results remain the default; execution-scoped `cursor.json_output="objects"`
@@ -49,7 +55,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   validation; unhinted lists keep their existing meanings. Added buffered
   `callproc()` (1-3 part names, optionally bracket-quoted) with
   `OutputParameter(sql_type, size, scale)` / `InputOutputParameter` wrappers;
-  output parameters currently support `SQL_SS_VECTOR`. Buffered `fetchmany()` and
+  output parameters support `SQL_SS_VECTOR` and `SQL_JSON`. Buffered `fetchmany()` and
   `fetchall()` calls use one output-converter snapshot per batch. Procedure calls invalidate
   the previous prepared-query cache even when the procedure fails; overwritten
   non-vector INPUT_OUTPUT values are rejected before binding. FLOAT16 requires

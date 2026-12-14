@@ -186,7 +186,7 @@ def test_vector_consumer_call_shapes(tmp_path: Path, module: str) -> None:
     usage.write_text(
         f"""\
 from {module} import (
-    Cursor, Vector, OutputParameter, InputOutputParameter, SQL_SS_VECTOR,
+    Cursor, Vector, Json, OutputParameter, InputOutputParameter, SQL_SS_VECTOR, SQL_JSON,
 )
 
 def supported_calls(cursor: Cursor) -> None:
@@ -200,6 +200,10 @@ def supported_calls(cursor: Cursor) -> None:
     cursor.setinputsizes([(SQL_SS_VECTOR, 3, 1)])
     cursor.executemany("INSERT INTO v VALUES (?)", [([1, 2, 3],), (None,), (vector,)])
     cursor.callproc("[dbo].[p]", [vector, output, inout])
+    json_output = OutputParameter(SQL_JSON, 10000)
+    json_inout = InputOutputParameter(Json({{"v": []}}), size=10000)
+    json_null = InputOutputParameter(None, size=10000)
+    cursor.callproc("[dbo].[json_p]", [json_output, json_inout, json_null])
 """,
         encoding="utf-8",
     )

@@ -156,6 +156,60 @@ def test_native_json_snapshot_constructor_is_strict_and_private():
     assert not hasattr(async_query, "_JsonSnapshot")
 
 
+@pytest.mark.parametrize("version", (None, 0, 2, True, "1"))
+@pytest.mark.parametrize(
+    "factory,marker",
+    (
+        (native.streaming_tvp_factory, "_ASYNC_STREAMING_TVP_VERSION"),
+        (native.require_json_result_support, "_ASYNC_JSON_RESULT_VERSION"),
+    ),
+)
+def test_async_json_extension_capabilities_require_version_one(
+    monkeypatch, version, factory, marker
+):
+    py_core = ModuleType("mssql_py_core.mssql_py_core")
+    setattr(py_core, marker, version)
+    py_core._StreamingTableValuedParameter = lambda *_args: None
+    monkeypatch.setattr(native, "load_py_core", lambda: py_core)
+    with pytest.raises(NotSupportedError, match="version 1"):
+        factory()
+
+
+def test_streaming_tvp_factory_returns_version_one_constructor(monkeypatch):
+    py_core = ModuleType("mssql_py_core.mssql_py_core")
+    py_core._ASYNC_STREAMING_TVP_VERSION = 1
+
+    def stream(*args):
+        pytest.fail("Resolving the factory must not construct a TVP")
+
+    py_core._StreamingTableValuedParameter = stream
+    monkeypatch.setattr(native, "load_py_core", lambda: py_core)
+    assert native.streaming_tvp_factory() is stream
+
+
+def test_streaming_tvp_capability_requires_carrier(monkeypatch):
+    py_core = ModuleType("mssql_py_core.mssql_py_core")
+    py_core._ASYNC_STREAMING_TVP_VERSION = 1
+    monkeypatch.setattr(native, "load_py_core", lambda: py_core)
+    with pytest.raises(NotSupportedError, match="streaming TVP bridge"):
+        native.streaming_tvp_factory()
+
+
+@pytest.mark.parametrize(
+    "factory", (native.streaming_tvp_factory, native.require_json_result_support)
+)
+def test_async_json_extension_missing_runtime_reports_cause(monkeypatch, factory):
+    missing = ImportError("missing native runtime")
+
+    def load():
+        raise missing
+
+    monkeypatch.setattr(native, "load_py_core", load)
+    with pytest.raises(NotSupportedError) as caught:
+        factory()
+    assert caught.value.__cause__ is missing
+
+
 @pytest.mark.parametrize(
     "name", ("SQL_MONEY", "SQL_SMALLMONEY", "SQL_XML", "SQL_JSON", "SQL_VECTOR")
 )
