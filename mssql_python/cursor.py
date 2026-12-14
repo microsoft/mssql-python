@@ -48,6 +48,7 @@ from mssql_python.odbc_provider import ProviderManager, PROVIDER_MSSQL_ODBC
 from mssql_python._query_operation import (
     QueryOperation,
     QuerySlot,
+    _discard_connection,
     cursor_operation,
     uncancellable_cursor_operation,
 )
@@ -580,6 +581,7 @@ class Cursor:
         self.closed: bool = False
         self.hstmt: ddbc_bindings.SqlHandle | None = None
         self._query_slot = QuerySlot()
+        self._skipped_rowcounts: list[int | None] = []
 
         self._connection: "Connection" = connection  # Store as private attribute
         self._timeout: int = timeout
@@ -636,6 +638,15 @@ class Cursor:
             False  # Track if we need to skip incrementing the row index
         )
         self.messages: List[Tuple[str, str]] = []  # Store diagnostic messages
+
+    @property
+    def skipped_rowcounts(self) -> tuple[int | None, ...]:
+        """Counts consumed by the latest execute; None means an unavailable count.
+
+        This is an ordered prefix of ODBC completions, not a per-statement
+        summary. Fetching and nextset() do not change it.
+        """
+        return tuple(self._skipped_rowcounts)
 
     @property
     def json_output(self) -> Literal["text", "objects"]:
@@ -2096,11 +2107,43 @@ class Cursor:
         *parameters: Any,
         use_prepare: bool = True,
         reset_cursor: bool = True,
+        skip_non_query_results: bool = False,
     ) -> Cursor:
-        """Prepare and execute a synchronous database operation."""
+        """Execute SQL, optionally advancing past leading zero-column results.
+
+        The opt-in stops at the first tabular result, including an empty one.
+        Consumed counts are available in skipped_rowcounts. Later results still
+        require nextset(); execution and advancement errors are not suppressed.
+        """
+        if not isinstance(skip_non_query_results, bool):
+            raise TypeError("skip_non_query_results must be a bool")
         return self._execute(
-            operation, *parameters, use_prepare=use_prepare, reset_cursor=reset_cursor
+            operation,
+            *parameters,
+            use_prepare=use_prepare,
+            reset_cursor=reset_cursor,
+            skip_non_query_results=skip_non_query_results,
         )
+
+    def _skip_non_query_results(self) -> None:
+        """Advance within the existing execute operation, preserving diagnostics."""
+        while True:
+            column_count = ddbc_bindings.DDBCSQLNumResultCols(self.hstmt, self.messages)
+            if column_count:
+                column_metadata: list[ColumnMetadata] = []
+                ret = ddbc_bindings.DDBCSQLDescribeCol(self.hstmt, column_metadata, self.messages)
+                check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
+                self._initialize_description(column_metadata)
+                return
+
+            count = ddbc_bindings.DDBCSQLRowCount(self.hstmt, self.messages, checked=True)
+            self._skipped_rowcounts.append(None if count == -1 else count)
+            ret = ddbc_bindings.DDBCSQLMoreResults(self.hstmt)
+            check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
+            self._capture_diagnostics(ret)
+            if ret == ddbc_sql_const.SQL_NO_DATA.value:
+                self._initialize_description(None)
+                return
 
     def _execute(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self,
@@ -2108,6 +2151,7 @@ class Cursor:
         *parameters: Any,
         use_prepare: bool = True,
         reset_cursor: bool = True,
+        skip_non_query_results: bool = False,
     ) -> "Cursor":
         """
         Prepare and execute a database operation (query or command).
@@ -2117,6 +2161,7 @@ class Cursor:
             parameters: Sequence of parameters to bind.
             use_prepare: Whether to use SQLPrepareW (default) or SQLExecDirectW.
             reset_cursor: Whether to reset the cursor before execution.
+            skip_non_query_results: Whether to skip leading zero-column results.
         """
         logger.debug(
             "execute: Starting - operation_length=%d, param_count=%d, use_prepare=%s",
@@ -2129,6 +2174,7 @@ class Cursor:
         logger.debug("Executing query: %s", operation)
 
         self._check_closed()  # Check if the cursor is closed
+        self._skipped_rowcounts = []
         if reset_cursor:
             if self.hstmt:
                 self._soft_reset_cursor()
@@ -2283,39 +2329,68 @@ class Cursor:
                     ret = ddbc_bindings.DDBCSQLExecDirect(self.hstmt, operation)
             # Check for errors but don't raise exceptions for info/warning messages
             check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
+            if skip_non_query_results:
+                # Preserve execution diagnostics before metadata calls replace them.
+                self._capture_diagnostics(ret)
+                self._skip_non_query_results()
         except BaseException as e:  # Reset even when a TVP iterator raises KeyboardInterrupt.
             logger.warning("Execute failed, resetting cursor: %s", e)
+            if skip_non_query_results:
+                self.description = None
+                self._column_sql_types = None
+                self.rowcount = -1
+                self.last_executed_stmt = ""
+                self._json_decode_indices = ()
+                self._cached_column_map = None
+                self._cached_column_map_lower = None
+                self._cached_converter_map = None
+                self._uuid_str_indices = None
+                self._reset_inputsizes()
             try:
-                self._reset_cursor()
-            except Exception as cleanup_error:
+                if skip_non_query_results:
+                    self._reset_cursor(checked=True)
+                else:
+                    self._reset_cursor()
+            except BaseException as cleanup_error:
+                if not skip_non_query_results and not isinstance(cleanup_error, Exception):
+                    raise
                 # A callback may have closed the connection. Preserve its
                 # original error instead of replacing it with an allocation error.
                 logger.warning("Cursor recovery failed: %s", cleanup_error)
+                if skip_non_query_results:
+                    try:
+                        _discard_connection(self.connection)
+                    except BaseException as discard_error:
+                        logger.error(
+                            "Discarding failed execution connection failed: %s", discard_error
+                        )
             raise
         finally:
             self._executing = False
 
         # Capture any diagnostic messages (SQL_SUCCESS_WITH_INFO, etc.)
         with perf_phase("py::execute::diag_records"):
-            self._capture_diagnostics(ret)
+            if not skip_non_query_results:
+                self._capture_diagnostics(ret)
 
         self.last_executed_stmt = operation
 
         with perf_phase("py::execute::post_execute"):
-            # Update rowcount after execution
-            # TODO: rowcount return code from SQL needs to be handled
-            self.rowcount = ddbc_bindings.DDBCSQLRowCount(self.hstmt)
+            if not skip_non_query_results:
+                # Update rowcount after execution
+                # TODO: rowcount return code from SQL needs to be handled
+                self.rowcount = ddbc_bindings.DDBCSQLRowCount(self.hstmt)
 
-            # Initialize description after execution
-            # After successful execution, initialize description if there are results
-            column_metadata: list[ColumnMetadata] = []
-            try:
-                ddbc_bindings.DDBCSQLDescribeCol(self.hstmt, column_metadata)
-                self._initialize_description(column_metadata)
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                # If describe fails, it's likely there are no results (e.g., for INSERT)
-                self.description = None
-                self._column_sql_types = None
+                # Initialize description after execution
+                # After successful execution, initialize description if there are results
+                column_metadata: list[ColumnMetadata] = []
+                try:
+                    ddbc_bindings.DDBCSQLDescribeCol(self.hstmt, column_metadata)
+                    self._initialize_description(column_metadata)
+                except Exception as e:  # pylint: disable=broad-exception-caught
+                    # If describe fails, it's likely there are no results (e.g., for INSERT)
+                    self.description = None
+                    self._column_sql_types = None
 
         # Reset rownumber for new result set (only for SELECT statements)
         if self.description:  # If we have column descriptions, it's likely a SELECT
@@ -2333,7 +2408,9 @@ class Cursor:
             self._cached_converter_map = self._build_converter_map()
             self._uuid_str_indices = self._compute_uuid_str_indices()
         else:
-            self.rowcount = ddbc_bindings.DDBCSQLRowCount(self.hstmt)
+            self.rowcount = (
+                -1 if skip_non_query_results else ddbc_bindings.DDBCSQLRowCount(self.hstmt)
+            )
             self._clear_rownumber()
             self._cached_column_map = None
             self._cached_column_map_lower = None
