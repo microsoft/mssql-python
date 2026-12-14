@@ -1,7 +1,7 @@
 """Native mssql-py-core dependency boundary for asynchronous queries."""
 
 from importlib import import_module
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING, cast
 
 from ..exceptions import NotSupportedError
@@ -48,3 +48,40 @@ def json_snapshot_factory() -> Callable[[str], object]:
     ):
         raise NotSupportedError(message, "")
     return py_core._JsonSnapshot
+
+
+def require_json_result_support() -> None:
+    """Require native column identity before opting into object decoding."""
+    message = (
+        "Async JSON object results require an mssql-python-rs runtime supporting "
+        "JSON result metadata version 1"
+    )
+    try:
+        py_core = load_py_core()
+    except ImportError as error:
+        raise NotSupportedError(message, "") from error
+    version = getattr(py_core, "_ASYNC_JSON_RESULT_VERSION", None)
+    if type(version) is not int or version != 1:
+        raise NotSupportedError(message, "")
+
+
+def streaming_tvp_factory() -> (
+    Callable[[str, Sequence[tuple[int, int, int]], Iterable[tuple[object, ...]]], object]
+):
+    """Require the lazy ownership and error-recovery contract."""
+    message = (
+        "Public async TVPs require an mssql-python-rs runtime supporting "
+        "streaming TVP bridge version 1"
+    )
+    try:
+        py_core = load_py_core()
+    except ImportError as error:
+        raise NotSupportedError(message, "") from error
+    version = getattr(py_core, "_ASYNC_STREAMING_TVP_VERSION", None)
+    if (
+        type(version) is not int
+        or version != 1
+        or not callable(getattr(py_core, "_StreamingTableValuedParameter", None))
+    ):
+        raise NotSupportedError(message, "")
+    return py_core._StreamingTableValuedParameter

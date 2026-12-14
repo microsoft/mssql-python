@@ -4,7 +4,7 @@ import asyncio
 
 from typing import TYPE_CHECKING, Any
 
-from ..exceptions import OperationalError, ProgrammingError
+from ..exceptions import DataError, OperationalError, ProgrammingError
 from ..logging import logger
 from ..row import Row
 from .exception_translator import translate_py_core_exceptions
@@ -19,6 +19,7 @@ _ResultSnapshot = tuple[
     tuple[int, ...] | None,
     dict[str, int] | None,
     tuple[str, ...] | None,
+    tuple[int, ...],
 ]
 
 
@@ -33,6 +34,7 @@ def _snapshot_result(cursor: "_AsyncCursor") -> _ResultSnapshot:
         cursor._uuid_str_indices,  # pyright: ignore[reportPrivateUsage]
         cursor._column_map_lower,  # pyright: ignore[reportPrivateUsage]
         cursor._column_names,  # pyright: ignore[reportPrivateUsage]
+        cursor._json_decode_indices,  # pyright: ignore[reportPrivateUsage]
     )
 
 
@@ -51,9 +53,22 @@ def _reconcile_failed_fetch(
 
 
 def _wrap_row(snapshot: _ResultSnapshot, values: tuple[Any, ...]) -> Row:
-    _, column_map, uuid_str_indices, column_map_lower, column_names = snapshot
+    _, column_map, uuid_str_indices, column_map_lower, column_names, json_indices = snapshot
+    row_values = list(values)
+    if json_indices:
+        from ..json import _decode_json
+
+        for index in json_indices:
+            if row_values[index] is not None:
+                try:
+                    row_values[index] = _decode_json(row_values[index])
+                except DataError as error:
+                    name = column_names[index] if column_names is not None else None
+                    raise DataError(
+                        f"{error.driver_error} in column {index + 1} ({name!r})", ""
+                    ) from error
     return Row(
-        list(values),
+        row_values,
         column_map,
         uuid_str_indices=uuid_str_indices,
         column_map_lower=column_map_lower,
