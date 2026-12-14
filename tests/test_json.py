@@ -217,8 +217,7 @@ def test_sync_json_name_does_not_replace_async_symbol(monkeypatch):
 
 
 def test_async_json_batch_guard_preserves_iterator_boundary(monkeypatch):
-    from mssql_python.async_query.async_execute import executemany
-    from mssql_python.async_query import _native
+    from mssql_python.async_query import _AsyncCursor, _native
 
     monkeypatch.setattr(_native, "load_py_core", lambda: SimpleNamespace())
     consumed = []
@@ -233,9 +232,9 @@ def test_async_json_batch_guard_preserves_iterator_boundary(monkeypatch):
         list(parameters)
 
     core = SimpleNamespace(executemany=consume)
-    cursor = SimpleNamespace(_check_closed=lambda: None, _py_core_async_cursor=core)
+    cursor = _AsyncCursor(core)
     with pytest.raises(NotSupportedError, match="async"):
-        asyncio.run(executemany(cursor, "SELECT ?", rows()))
+        asyncio.run(cursor.executemany("SELECT ?", rows()))
     assert consumed == ["first"]
 
 

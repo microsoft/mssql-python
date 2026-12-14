@@ -740,7 +740,7 @@ class SettlingNativeCursor:
 )
 async def test_repeated_cancellation_waits_for_native_settlement(operation, expected_description):
     native = SettlingNativeCursor()
-    cursor, task = await _start_settling_operation(native, operation)
+    cursor, task, outcome = await _start_settling_operation(native, operation)
 
     task.cancel()
     await asyncio.wait_for(native.operation.settling.wait(), 1)
@@ -754,6 +754,7 @@ async def test_repeated_cancellation_waits_for_native_settlement(operation, expe
         await task
 
     assert native.operation.settled
+    assert outcome["cause"] is None
     _assert_reconciled(cursor, expected_description)
 
 
@@ -774,7 +775,7 @@ async def test_failed_settlement_preserves_cancellation_and_reconciles(
     operation, expected_description, failure
 ):
     native = SettlingNativeCursor("hook" if failure == "hook" else "settle")
-    cursor, task = await _start_settling_operation(native, operation)
+    cursor, task, outcome = await _start_settling_operation(native, operation)
 
     task.cancel()
     if failure != "hook":
@@ -787,6 +788,9 @@ async def test_failed_settlement_preserves_cancellation_and_reconciles(
         await task
 
     assert not native.operation.settled
+    # Unrecognized native errors pass through translation unchanged.
+    assert isinstance(outcome["cause"], RuntimeError)
+    assert "native recovery" in str(outcome["cause"])
     _assert_reconciled(cursor, expected_description)
 
 
@@ -802,9 +806,19 @@ async def _start_settling_operation(native, operation):
         "fetchall": cursor.fetchall,
         "nextset": cursor.nextset,
     }
-    task = asyncio.create_task(calls[operation]())
+    outcome = {}
+
+    async def run():
+        try:
+            return await calls[operation]()
+        except asyncio.CancelledError as error:
+            # Inspect the driver's exception before asyncio can replace it at the task boundary.
+            outcome["cause"] = error.__cause__
+            raise
+
+    task = asyncio.create_task(run())
     await asyncio.wait_for(native.operation.started.wait(), 1)
-    return cursor, task
+    return cursor, task, outcome
 
 
 def _assert_reconciled(cursor, expected_description):

@@ -1,39 +1,51 @@
 """Cancellation settlement for native async query operations."""
 
 import asyncio
-from typing import Any
+from typing import Any, Callable
 
+from ..exceptions import NotSupportedError, OperationalError
 from ..logging import logger
+from .exception_translator import translate_py_core_exceptions
 
 
-async def settle_cancelled_operation(awaitable: Any) -> None:
-    """Wait for native protocol recovery without letting later cancellation interrupt it.
+async def settle_cancelled_operation(
+    awaitable: Any, cancellation: BaseException, *, required: bool = False
+) -> Exception | None:
+    """Wait for native recovery without letting later cancellation interrupt it.
 
-    Recovery failures are logged rather than raised so the caller's cancellation
-    stays primary; native code retires a session it could not settle.
+    A failed or unverifiable settlement becomes the cause of ``cancellation``
+    instead of replacing it, so the caller can reconcile and re-raise its
+    cancellation; native code retires a session it could not settle. Returns
+    that failure, or None when settlement completed or was not needed.
     """
     hook = getattr(awaitable, "_cancel_and_settle", None)
-    if hook is None:
-        return
-    try:
-        settlement = asyncio.ensure_future(hook())
-    except Exception as error:
-        _log_failed_settlement(error)
-        return
-    while True:
+    if not callable(hook):
+        if not required:
+            return None
+        failure: Exception = NotSupportedError(
+            "Streaming TVP runtime lacks cancellation settlement", ""
+        )
+    else:
+        try:
+            with translate_py_core_exceptions():
+                await _await_settlement(hook)
+            return None
+        except Exception as error:
+            failure = error
+    logger.warning("Async cancellation settlement failed: %s", failure)
+    cancellation.__cause__ = failure
+    cancellation.__suppress_context__ = True
+    return failure
+
+
+async def _await_settlement(hook: Callable[[], Any]) -> None:
+    settlement = asyncio.ensure_future(hook())
+    # A second caller cancellation must not release connection ownership early.
+    while not settlement.done():
         try:
             await asyncio.shield(settlement)
-            return
         except asyncio.CancelledError:
-            if not settlement.done():
-                continue
-            if not settlement.cancelled() and settlement.exception() is not None:
-                _log_failed_settlement(settlement.exception())
-            return
-        except Exception as error:
-            _log_failed_settlement(error)
-            return
-
-
-def _log_failed_settlement(error: BaseException | None) -> None:
-    logger.debug("Async cancellation settlement failed: %s", type(error).__name__)
+            continue
+    if settlement.cancelled():
+        raise OperationalError("Async cancellation settlement was cancelled", "")
+    settlement.result()

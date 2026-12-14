@@ -9,16 +9,17 @@ Warning:
 import asyncio
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, Optional, TYPE_CHECKING, AsyncIterator
+from typing import Any, Literal, Optional, TYPE_CHECKING, AsyncIterator
 import uuid
 
-from ..exceptions import NotSupportedError, OperationalError
+from ..exceptions import InterfaceError, NotSupportedError, OperationalError
 from ..constants import SQL_SS_JSON
 from ..helpers import get_settings
 from ..logging import logger
 from ..row import Row, _ColumnNames
 from . import async_execute, async_fetch
 from ._cancellation import settle_cancelled_operation
+from ._native import require_json_result_support
 from .exception_translator import translate_py_core_exceptions
 
 if TYPE_CHECKING:
@@ -51,6 +52,9 @@ class _AsyncCursor:
         self._column_map_lower: dict[str, int] | None = None
         self._column_names: tuple[str, ...] | None = None
         self._uuid_str_indices: tuple[int, ...] | None = None
+        self._json_output: Literal["text", "objects"] = "text"
+        self._execution_json_output: Literal["text", "objects"] = "text"
+        self._json_decode_indices: tuple[int, ...] = ()
 
     def _clear_result_metadata(self) -> None:
         self._result_generation += 1
@@ -59,6 +63,7 @@ class _AsyncCursor:
         self._column_map_lower = None
         self._column_names = None
         self._uuid_str_indices = None
+        self._json_decode_indices = ()
 
     def _initialize_result_metadata(self) -> None:
         with translate_py_core_exceptions():
@@ -66,6 +71,19 @@ class _AsyncCursor:
         if description is None:
             self._clear_result_metadata()
             return
+
+        json_indices: tuple[int, ...] = ()
+        if self._execution_json_output == "objects":
+            with translate_py_core_exceptions():
+                type_ids = self._py_core_async_cursor.native_column_type_ids
+            if (
+                not isinstance(type_ids, tuple)
+                or len(type_ids) != len(description)
+                or any(type(type_id) is not int for type_id in type_ids)
+            ):
+                raise InterfaceError("Invalid native async column type metadata", "")
+            # Native JSON uses TDS type 244, not the synchronous ODBC SQL_JSON (-157).
+            json_indices = tuple(index for index, type_id in enumerate(type_ids) if type_id == 244)
 
         settings = get_settings()
         self._description = [
@@ -84,6 +102,13 @@ class _AsyncCursor:
             if not settings.native_uuid
             else None
         )
+        self._json_decode_indices = json_indices
+
+    def _snapshot_json_output(self) -> Literal["text", "objects"]:
+        policy = self._json_output
+        if policy == "objects":
+            require_json_result_support()
+        return policy
 
     def _reset_fetch_tracking(self) -> None:
         self._fetched_row_count = 0
@@ -185,7 +210,7 @@ class _AsyncCursor:
                     has_next = await nextset_awaitable
             except (Exception, asyncio.CancelledError) as error:
                 if isinstance(error, asyncio.CancelledError):
-                    await settle_cancelled_operation(nextset_awaitable)
+                    await settle_cancelled_operation(nextset_awaitable, error)
                 self._reconcile_failed_result_operation("nextset", error)
                 raise
             self._reset_fetch_tracking()
@@ -233,6 +258,22 @@ class _AsyncCursor:
             )
         with translate_py_core_exceptions():
             self._py_core_async_cursor.setinputsizes(sizes)
+
+    @property
+    def json_output(self) -> Literal["text", "objects"]:
+        """Native JSON results as text (default) or decoded dict/list values.
+
+        The policy is captured for each execute/executemany and all its result
+        sets. Ordinary text columns and SQL NULL are unchanged. Object decoding
+        has the same precision and duplicate-key behavior as json.loads.
+        """
+        return self._json_output
+
+    @json_output.setter
+    def json_output(self, value: Literal["text", "objects"]) -> None:
+        if value not in ("text", "objects"):
+            raise ValueError("json_output must be 'text' or 'objects'")
+        self._json_output = value
 
     @property
     def closed(self) -> bool:
