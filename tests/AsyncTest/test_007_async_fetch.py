@@ -8,8 +8,197 @@ from uuid import UUID
 pytest.importorskip("mssql_py_core", exc_type=ImportError)
 
 import mssql_python
-from mssql_python import DataError, Json, OperationalError, ProgrammingError, Row
+from mssql_python import (
+    DataError,
+    InterfaceError,
+    Json,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+    Row,
+)
 from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query import _native
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fetch", ("fetchone", "fetchmany", "fetchall"))
+async def test_json_objects_snapshot_policy_and_native_column_identity(monkeypatch, fetch):
+    class NativeCursor:
+        description = [
+            (name, str, None, None, None, None, True) for name in ("doc", "absent", "ordinary")
+        ]
+        native_column_type_ids = (244, 244, 231)
+        rowcount = -1
+        arraysize = 1
+
+        async def execute(self, *_args, **_kwargs):
+            cursor.json_output = "text"
+
+        async def nextset(self):
+            return True
+
+        async def fetchone(self):
+            return ('{"items":[null,1]}', None, "{not json}")
+
+        async def fetchmany(self):
+            return [await self.fetchone()]
+
+        fetchall = fetchmany
+
+    monkeypatch.setattr(
+        _native, "load_py_core", lambda: type("Core", (), {"_ASYNC_JSON_RESULT_VERSION": 1})
+    )
+    cursor = _AsyncCursor(NativeCursor())
+    cursor.json_output = "objects"
+    await cursor.execute("unused")
+    for next_result in (False, True):
+        if next_result:
+            assert await cursor.nextset()
+        result = await getattr(cursor, fetch)()
+        row = result if fetch == "fetchone" else result[0]
+        assert row.doc == {"items": [None, 1]}
+        assert row.absent is None
+        assert row.ordinary == "{not json}"
+        assert cursor.description[0][1] is str
+    await cursor.execute("unused")
+    assert type((await cursor.fetchone()).doc) is str
+
+
+@pytest.mark.asyncio
+async def test_json_objects_unsupported_runtime_preserves_previous_result(monkeypatch):
+    class NativeCursor:
+        description = [("doc", str, None, None, None, None, True)]
+        rowcount = -1
+
+        def execute(self, *_args, **_kwargs):
+            pytest.fail("Unsupported object policy must fail before native dispatch")
+
+        async def fetchone(self):
+            return ("{}",)
+
+    monkeypatch.setattr(_native, "load_py_core", lambda: object())
+    cursor = _AsyncCursor(NativeCursor())
+    cursor._initialize_result_metadata()
+    before = cursor.description
+    cursor.json_output = "objects"
+    with pytest.raises(NotSupportedError, match="JSON result metadata version 1"):
+        await cursor.execute("unused")
+    assert cursor.description is before
+    assert (await cursor.fetchone()).doc == "{}"
+    with pytest.raises(ValueError, match="json_output"):
+        cursor.json_output = "auto"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ("{broken", "null", "42", '"string"'))
+async def test_json_objects_decode_error_has_column_context_and_consumes_row(text):
+    class NativeCursor:
+        description = [("document", str, None, None, None, None, True)]
+        native_column_type_ids = (244,)
+        rowcount = -1
+        values = [(text,), ("{}",)]
+
+        async def fetchone(self):
+            return self.values.pop(0)
+
+    cursor = _AsyncCursor(NativeCursor())
+    cursor._execution_json_output = "objects"
+    cursor._initialize_result_metadata()
+    with pytest.raises(DataError, match="column 1 \\('document'\\)"):
+        await cursor.fetchone()
+    assert (await cursor.fetchone()).document == {}
+    assert cursor.rowcount == 2
+
+
+@pytest.mark.asyncio
+async def test_json_objects_pending_fetch_owns_metadata_snapshot():
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class NativeCursor:
+        description = [("old", str, None, None, None, None, True)]
+        native_column_type_ids = (244,)
+        rowcount = -1
+
+        async def fetchall(self):
+            started.set()
+            await release.wait()
+            return [('{"old":true}',)]
+
+    native = NativeCursor()
+    cursor = _AsyncCursor(native)
+    cursor._execution_json_output = "objects"
+    cursor._initialize_result_metadata()
+    task = asyncio.create_task(cursor.fetchall())
+    try:
+        await started.wait()
+        cursor._clear_result_metadata()
+        cursor._reset_fetch_tracking()
+        native.description = [("new", str, None, None, None, None, True)]
+        native.native_column_type_ids = (231,)
+        cursor._initialize_result_metadata()
+    finally:
+        release.set()
+    row = (await task)[0]
+    assert row.old == {"old": True}
+    assert cursor.description[0][0] == "new"
+    assert cursor.rowcount == -1
+
+
+@pytest.mark.parametrize("metadata", (None, (), (244, 231), ("244",), (True,)))
+def test_json_objects_reject_inconsistent_native_metadata(metadata):
+    class NativeCursor:
+        description = [("doc", str, None, None, None, None, True)]
+        native_column_type_ids = metadata
+
+    cursor = _AsyncCursor(NativeCursor())
+    cursor._execution_json_output = "objects"
+    with pytest.raises(InterfaceError, match="column type metadata"):
+        cursor._initialize_result_metadata()
+    assert cursor.description is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+async def test_json_objects_native_results_and_nextset(async_json_cursor, use_prepare):
+    cursor = async_json_cursor
+    cursor.json_output = "objects"
+    await cursor.execute(
+        "DECLARE @doc JSON = ?; SELECT @doc AS doc; "
+        "SELECT @doc AS doc, CAST(NULL AS JSON) AS absent, "
+        "CAST('{broken' AS VARCHAR(MAX)) AS narrow, N'{broken' AS wide",
+        Json({"items": [None, "\U0001f600"]}),
+        use_prepare=use_prepare,
+    )
+    cursor.json_output = "text"
+    assert (await cursor.fetchone()).doc == {"items": [None, "\U0001f600"]}
+    assert await cursor.nextset()
+    row = (await cursor.fetchmany(2))[0]
+    assert row.doc == {"items": [None, "\U0001f600"]}
+    assert row.absent is None
+    assert row.narrow == row.wide == "{broken"
+    assert not await cursor.nextset()
+    await cursor.execute("SELECT CAST(N'{}' AS JSON) AS doc")
+    assert (await cursor.fetchone()).doc == "{}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_prepare", (False, True))
+async def test_json_objects_native_batch_policy(async_json_cursor, use_prepare):
+    cursor = async_json_cursor
+    cursor.json_output = "objects"
+    await cursor.executemany(
+        "SELECT ? AS doc, N'{not json}' AS ordinary",
+        [(Json({"first": None}),), (Json([1, 2]),)],
+        use_prepare=use_prepare,
+    )
+    cursor.json_output = "text"
+    first = (await cursor.fetchall())[0]
+    assert first.doc == {"first": None}
+    assert first.ordinary == "{not json}"
+    assert await cursor.nextset()
+    assert (await cursor.fetchone()).doc == [1, 2]
+    assert not await cursor.nextset()
 
 
 @pytest.mark.asyncio
