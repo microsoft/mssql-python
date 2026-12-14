@@ -76,6 +76,8 @@ def test_vector_procedure_parameters():
     inout = InputOutputParameter(value)
     assert inout.value == value
     assert (inout.sql_type, inout.size, inout.scale) == (mssql_python.SQL_SS_VECTOR, 3, 1)
+    with pytest.raises(TypeError, match="size is inferred"):
+        InputOutputParameter(value, size=3)
     with pytest.raises(TypeError):
         InputOutputParameter([1, 2])
 
