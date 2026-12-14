@@ -21,6 +21,8 @@ from mssql_python.constants import _ALLOWED_CONNECTION_STRING_PARAMS, _RESERVED_
 from mssql_python.helpers import sanitize_user_input
 from mssql_python.logging import logger
 
+_SENSITIVE_KEYS = frozenset({"pwd", "password"})
+
 
 class _ConnectionStringParser:
     """
@@ -79,7 +81,7 @@ class _ConnectionStringParser:
         This method performs several operations:
         - Normalizes parameter names (e.g., addr/address → Server, uid → UID)
         - Filters out parameters not in the allow-list
-        - Removes reserved parameters (Driver, APP)
+        - Removes reserved parameters (Driver)
         - Deduplicates via normalized keys
 
         Args:
@@ -90,8 +92,8 @@ class _ConnectionStringParser:
             Dictionary containing only allowed parameters with normalized keys
 
         Note:
-            Driver and APP parameters are filtered here but will be set by
-            the driver in _construct_connection_string to maintain control.
+            Driver is filtered here and supplied by _construct_connection_string.
+            APP is preserved for application-name resolution after kwargs are merged.
         """
         filtered = {}
 
@@ -104,7 +106,13 @@ class _ConnectionStringParser:
             normalized_key = _ConnectionStringParser.normalize_key(key)
 
             if normalized_key:
-                # Skip Driver and APP - these are controlled by the driver
+                if normalized_key == "VectorTypeSupport":
+                    value = value.strip().lower()
+                    if value not in ("off", "v1", "v2"):
+                        raise ConnectionStringParseError(
+                            ["VectorTypeSupport must be off, v1 or v2"]
+                        )
+                # Driver selection is controlled by the driver.
                 if normalized_key in _RESERVED_PARAMETERS:
                     continue
 
@@ -375,3 +383,48 @@ class _ConnectionStringParser:
 
         # Reached end without finding closing '}'
         raise ValueError(f"Unclosed braced value starting at position {brace_start_pos}")
+
+
+def sanitize_connection_string(conn_str: str) -> str:
+    """
+    Sanitize a connection string by masking sensitive values (PWD, Password).
+
+    Uses _ConnectionStringParser to correctly handle ODBC braced values
+    (e.g. PWD={Top;Secret}) rather than a simple regex, which would truncate
+    at the first semicolon and leak the tail of the password.
+
+    If parsing fails (malformed input), the entire string is redacted to
+    prevent any partial password leakage.
+
+    Args:
+        conn_str (str): The connection string to sanitize.
+    Returns:
+        str: The sanitized connection string.
+    """
+    from mssql_python.connection_string_builder import _ConnectionStringBuilder
+
+    logger.debug(
+        "sanitize_connection_string: Sanitizing connection string (length=%d)", len(conn_str)
+    )
+
+    try:
+        parser = _ConnectionStringParser(validate_keywords=False)
+        params = parser._parse(conn_str)
+
+        sanitized_params = {}
+        for key, value in params.items():
+            canonical = _ConnectionStringParser.normalize_key(key)
+            display_key = canonical if canonical else key
+            if key in _SENSITIVE_KEYS:
+                sanitized_params[display_key] = "***"
+            else:
+                sanitized_params[display_key] = value
+
+        builder = _ConnectionStringBuilder(sanitized_params)
+        sanitized = builder.build()
+    except Exception:
+        logger.debug("sanitize_connection_string: Failed to parse, redacting entire string")
+        sanitized = "<redacted – unparseable connection string>"
+
+    logger.debug("sanitize_connection_string: Password fields masked")
+    return sanitized

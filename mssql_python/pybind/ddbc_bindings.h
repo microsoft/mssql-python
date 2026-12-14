@@ -1,21 +1,27 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// INFO|TODO - Note that is file is Windows specific right now. Making it
-//             arch agnostic will be taken up in future.
-
 #pragma once
 
-// pybind11.h must be the first include
-#include <memory>
+// Python.h must precede standard-library headers so its feature-test macros
+// are established before libc headers consume them.
+#include <Python.h>
 #include <pybind11/chrono.h>
 #include <pybind11/complex.h>
 #include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/pytypes.h>  // Add this line for datetime support
 #include <pybind11/stl.h>
+
+#include <atomic>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
+
 
 namespace py = pybind11;
 using py::literals::operator""_a;
@@ -32,143 +38,43 @@ using py::literals::operator""_a;
 
 #include <sql.h>
 #include <sqlext.h>
+#include "result_metadata.hpp"
+
+//-------------------------------------------------------------------------------------------------
+// SQL Server specific ODBC constants
+//
+// These are not exposed via sql.h / sqlext.h, so they are defined here. They live in this shared
+// header rather than in a single .cpp because both the parameter-detection path
+// (param_detect.hpp) and the fetch paths in ddbc_bindings.cpp need them.
+//-------------------------------------------------------------------------------------------------
+
+#define SQL_SS_TIME2 (-154)
+#define SQL_SS_TIMESTAMPOFFSET (-155)
+#define SQL_C_SS_TIME2 (0x4000)
+#define SQL_C_SS_TIMESTAMPOFFSET (0x4001)
+#define MAX_DIGITS_IN_NUMERIC 64
+#define SQL_MAX_NUMERIC_LEN 16
+#define SQL_SS_XML (-152)
+#ifndef SQL_SS_JSON
+#define SQL_SS_JSON (-157)
+#endif
+#define SQL_SS_UDT (-151)
+#define SQL_SS_VARIANT (-150)
+#define SQL_SS_TABLE (-153)
+#define SQL_CA_SS_VARIANT_TYPE (1215)
+#define SQL_SS_VECTOR (-156)
+#define SQL_C_SS_VECTOR (0x4002)
+#define SQL_SOPT_SS_PARAM_FOCUS (1236)
+#define SQL_CA_SS_SCHEMA_NAME (1226)
+#define SQL_CA_SS_TYPE_NAME (1227)
 
 // Include logger bridge for LOG macros
 #include "logger_bridge.hpp"
-
-#if defined(_WIN32)
-inline std::vector<SQLWCHAR> WStringToSQLWCHAR(const std::wstring& str) {
-    std::vector<SQLWCHAR> result(str.begin(), str.end());
-    result.push_back(0);
-    return result;
-}
-
-inline std::wstring SQLWCHARToWString(const SQLWCHAR* sqlwStr, size_t length = SQL_NTS) {
-    if (!sqlwStr)
-        return std::wstring();
-
-    if (length == SQL_NTS) {
-        size_t i = 0;
-        while (sqlwStr[i] != 0)
-            ++i;
-        length = i;
-    }
-    return std::wstring(reinterpret_cast<const wchar_t*>(sqlwStr), length);
-}
-
-#endif
+#include "fetch_text.hpp"
+#include "output_converter.hpp"
 
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
-
-// Unicode constants for surrogate ranges and max scalar value
-constexpr uint32_t UNICODE_SURROGATE_HIGH_START = 0xD800;
-constexpr uint32_t UNICODE_SURROGATE_HIGH_END = 0xDBFF;
-constexpr uint32_t UNICODE_SURROGATE_LOW_START = 0xDC00;
-constexpr uint32_t UNICODE_SURROGATE_LOW_END = 0xDFFF;
-constexpr uint32_t UNICODE_MAX_CODEPOINT = 0x10FFFF;
-constexpr uint32_t UNICODE_REPLACEMENT_CHAR = 0xFFFD;
-
-// Validate whether a code point is a legal Unicode scalar value
-// (excludes surrogate halves and values beyond U+10FFFF)
-inline bool IsValidUnicodeScalar(uint32_t cp) {
-    return cp <= UNICODE_MAX_CODEPOINT &&
-           !(cp >= UNICODE_SURROGATE_HIGH_START && cp <= UNICODE_SURROGATE_LOW_END);
-}
-
-inline std::wstring SQLWCHARToWString(const SQLWCHAR* sqlwStr, size_t length = SQL_NTS) {
-    if (!sqlwStr)
-        return std::wstring();
-    if (length == SQL_NTS) {
-        size_t i = 0;
-        while (sqlwStr[i] != 0)
-            ++i;
-        length = i;
-    }
-    std::wstring result;
-    result.reserve(length);
-    if constexpr (sizeof(SQLWCHAR) == 2) {
-        // Use a manual increment to handle skipping
-        for (size_t i = 0; i < length;) {
-            uint16_t wc = static_cast<uint16_t>(sqlwStr[i]);
-            // Check for high surrogate and valid low surrogate
-            if (wc >= UNICODE_SURROGATE_HIGH_START && wc <= UNICODE_SURROGATE_HIGH_END &&
-                (i + 1 < length)) {
-                uint16_t low = static_cast<uint16_t>(sqlwStr[i + 1]);
-                if (low >= UNICODE_SURROGATE_LOW_START && low <= UNICODE_SURROGATE_LOW_END) {
-                    // Combine into a single code point
-                    uint32_t cp = (((wc - UNICODE_SURROGATE_HIGH_START) << 10) |
-                                   (low - UNICODE_SURROGATE_LOW_START)) +
-                                  0x10000;
-                    result.push_back(static_cast<wchar_t>(cp));
-                    i += 2;  // Move past both surrogates
-                    continue;
-                }
-            }
-            // If we reach here, it's not a valid surrogate pair or is a BMP
-            // character. Check if it's a valid scalar and append, otherwise
-            // append replacement char.
-            if (IsValidUnicodeScalar(wc)) {
-                result.push_back(static_cast<wchar_t>(wc));
-            } else {
-                result.push_back(static_cast<wchar_t>(UNICODE_REPLACEMENT_CHAR));
-            }
-            ++i;  // Move to the next code unit
-        }
-    } else {
-        // SQLWCHAR is UTF-32, so just copy with validation
-        for (size_t i = 0; i < length; ++i) {
-            uint32_t cp = static_cast<uint32_t>(sqlwStr[i]);
-            if (IsValidUnicodeScalar(cp)) {
-                result.push_back(static_cast<wchar_t>(cp));
-            } else {
-                result.push_back(static_cast<wchar_t>(UNICODE_REPLACEMENT_CHAR));
-            }
-        }
-    }
-    return result;
-}
-
-inline std::vector<SQLWCHAR> WStringToSQLWCHAR(const std::wstring& str) {
-    std::vector<SQLWCHAR> result;
-    result.reserve(str.size() + 2);
-    if constexpr (sizeof(SQLWCHAR) == 2) {
-        // Encode UTF-32 to UTF-16
-        for (wchar_t wc : str) {
-            uint32_t cp = static_cast<uint32_t>(wc);
-            if (!IsValidUnicodeScalar(cp)) {
-                cp = UNICODE_REPLACEMENT_CHAR;
-            }
-            if (cp <= 0xFFFF) {
-                // Fits in a single UTF-16 code unit
-                result.push_back(static_cast<SQLWCHAR>(cp));
-            } else {
-                // Encode as surrogate pair
-                cp -= 0x10000;
-                SQLWCHAR high = static_cast<SQLWCHAR>((cp >> 10) + UNICODE_SURROGATE_HIGH_START);
-                SQLWCHAR low = static_cast<SQLWCHAR>((cp & 0x3FF) + UNICODE_SURROGATE_LOW_START);
-                result.push_back(high);
-                result.push_back(low);
-            }
-        }
-    } else {
-        // Encode UTF-32 directly
-        for (wchar_t wc : str) {
-            uint32_t cp = static_cast<uint32_t>(wc);
-            if (IsValidUnicodeScalar(cp)) {
-                result.push_back(static_cast<SQLWCHAR>(cp));
-            } else {
-                result.push_back(static_cast<SQLWCHAR>(UNICODE_REPLACEMENT_CHAR));
-            }
-        }
-    }
-    result.push_back(0);  // null terminator
-    return result;
-}
-#endif
-
-#if defined(__APPLE__) || defined(__linux__)
-#include "unix_utils.h"  // Unix-specific fixes
 #endif
 
 //-------------------------------------------------------------------------------------------------
@@ -246,9 +152,17 @@ typedef SQLRETURN(SQL_API* SQLFreeHandleFunc)(SQLSMALLINT, SQLHANDLE);
 typedef SQLRETURN(SQL_API* SQLDisconnectFunc)(SQLHDBC);
 typedef SQLRETURN(SQL_API* SQLFreeStmtFunc)(SQLHSTMT, SQLUSMALLINT);
 
+// Cancel API (GH: arrow_reader.close): SQLCancel is one of the two ODBC
+// functions guaranteed safe to call from a thread other than the one running
+// SQLFetch/SQLExecute, so it is used by _ArrowReader.close() to unblock
+// in-flight fetches before SQLFreeStmt(SQL_CLOSE).
+typedef SQLRETURN(SQL_API* SQLCancelFunc)(SQLHSTMT);
+
 // Diagnostic APIs
 typedef SQLRETURN(SQL_API* SQLGetDiagRecFunc)(SQLSMALLINT, SQLHANDLE, SQLSMALLINT, SQLWCHAR*,
                                               SQLINTEGER*, SQLWCHAR*, SQLSMALLINT, SQLSMALLINT*);
+typedef SQLRETURN(SQL_API* SQLGetDiagFieldFunc)(SQLSMALLINT, SQLHANDLE, SQLSMALLINT, SQLSMALLINT,
+                                                SQLPOINTER, SQLSMALLINT, SQLSMALLINT*);
 
 typedef SQLRETURN(SQL_API* SQLDescribeParamFunc)(SQLHSTMT, SQLUSMALLINT, SQLSMALLINT*, SQLULEN*,
                                                  SQLSMALLINT*, SQLSMALLINT*);
@@ -303,9 +217,11 @@ extern SQLEndTranFunc SQLEndTran_ptr;
 extern SQLFreeHandleFunc SQLFreeHandle_ptr;
 extern SQLDisconnectFunc SQLDisconnect_ptr;
 extern SQLFreeStmtFunc SQLFreeStmt_ptr;
+extern SQLCancelFunc SQLCancel_ptr;
 
 // Diagnostic APIs
 extern SQLGetDiagRecFunc SQLGetDiagRec_ptr;
+extern SQLGetDiagFieldFunc SQLGetDiagField_ptr;
 
 extern SQLDescribeParamFunc SQLDescribeParam_ptr;
 
@@ -361,9 +277,15 @@ class DriverLoader {
     DriverLoader(const DriverLoader&) = delete;
     DriverLoader& operator=(const DriverLoader&) = delete;
 
-    bool m_driverLoaded;
     std::once_flag m_onceFlag;
+    // Captures a failure raised inside the std::call_once callable so loadDriver()
+    // can rethrow it from a normal context. This is required on musl libc
+    // (Alpine/musllinux), where an exception must not escape the call_once
+    // callable directly -- see loadDriver() for details.
+    std::exception_ptr m_loadError;
 };
+
+#include <unordered_map>
 
 //-------------------------------------------------------------------------------------------------
 // SqlHandle
@@ -371,13 +293,88 @@ class DriverLoader {
 // RAII wrapper around ODBC handles (ENV, DBC, STMT).
 // Use `std::shared_ptr<SqlHandle>` (alias: SqlHandlePtr) for shared ownership.
 //-------------------------------------------------------------------------------------------------
+
+// GH-610: Cached result of SQLDescribeParam for a single parameter.
+struct DescribedParamInfo {
+    SQLSMALLINT sqlType;
+    SQLULEN columnSize;
+    SQLSMALLINT decimalDigits;
+};
+
+class FailedBindingBuffers {
+  public:
+    explicit FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers);
+    ~FailedBindingBuffers();
+    void release() { _buffers.reset(); }
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    std::weak_ptr<void> firstBufferForTest() const {
+        if (_buffers && !_buffers->empty()) return _buffers->front();
+        return {};
+    }
+#endif
+
+  private:
+    std::unique_ptr<std::vector<std::shared_ptr<void>>> _buffers;
+};
+
+// The SQLBindParameter arguments that define a parameter (direction, C type, SQL
+// type, size, digits and data-at-execution), excluding the data pointers.
+struct ParamBindSignature {
+    SQLSMALLINT inputOutputType;
+    SQLSMALLINT cType;
+    SQLSMALLINT sqlType;
+    SQLULEN columnSize;
+    SQLSMALLINT decimalDigits;
+    bool isDAE;
+
+    bool operator==(const ParamBindSignature& other) const {
+        return inputOutputType == other.inputOutputType && cType == other.cType &&
+               sqlType == other.sqlType && columnSize == other.columnSize &&
+               decimalDigits == other.decimalDigits && isDAE == other.isDAE;
+    }
+    bool operator!=(const ParamBindSignature& other) const { return !(*this == other); }
+};
+
+struct ConnectionCleanupState {
+    std::mutex mutex;
+    bool disconnected = false;  // Protected by mutex, shared with every child.
+    std::vector<std::shared_ptr<FailedBindingBuffers>> failedBindingBuffers;
+    // Unlike weak_ptr expiration, this count includes destructors still freeing handles.
+    std::atomic<size_t> childStatementCount{0};
+    std::atomic<bool> childFreeFailed{false};  // Sticky for this physical connection.
+};
+
+struct PendingArrowRows;
+struct ErrorInfo;
+
 class SqlHandle {
   public:
-    SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle);
+    SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle,
+              std::shared_ptr<ConnectionCleanupState> cleanupState = nullptr);
     ~SqlHandle();
     SQLHANDLE get() const;
     SQLSMALLINT type() const;
     void free();
+    void freeChecked();
+    SQLRETURN freeHandle(ErrorInfo* error = nullptr);
+    void close_cursor();
+    // Cancel an in-progress statement (SQLCancel). Safe to call from a
+    // thread other than the one running the fetch — this is the *only*
+    // ODBC entry point (along with SQLGetDiagField/Rec) for which the spec
+    // guarantees cross-thread safety. Releases the GIL while calling.
+    // No-op for non-STMT handles, freed handles, or when the function is
+    // unavailable.
+    void cancel();
+    bool isImplicitlyFreed() const { return _implicitly_freed; }
+    void retainFailedParameters(std::vector<std::shared_ptr<void>> buffers);
+    void retainFailedBindings(std::shared_ptr<FailedBindingBuffers> buffers);
+    bool cleanupFailed() const { return _cleanupState && _cleanupState->childFreeFailed; }
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    std::weak_ptr<void> bindingStorageForTest() const {
+        return _failedBindingBuffers ? _failedBindingBuffers->firstBufferForTest()
+                                     : std::weak_ptr<void>{};
+    }
+#endif
 
     // Mark this handle as implicitly freed (freed by parent handle)
     // This prevents double-free attempts when the ODBC driver automatically
@@ -393,181 +390,196 @@ class SqlHandle {
     // before freeing the DBC handle.
     void markImplicitlyFreed();
 
+    // GH-610: Per-handle SQLDescribeParam result cache.
+    // Keyed by 0-based parameter index. Populated on first NULL param
+    // execution, cleared on SQLPrepare (new SQL = new param types) and
+    // on handle free. No mutex needed — ODBC statement handles are not
+    // thread-safe by spec (same assumption as the rest of the driver).
+    std::unordered_map<int, DescribedParamInfo> describeCache;
+    void clearDescribeCache() { describeCache.clear(); }
+    // A failed DAE reset retains native binding storage until unbind or handle release.
+    // The row guard removes Python references before leaving it here.
+    std::shared_ptr<void> retainedDaeBindings;
+    ResultMetadataCache resultMetadata;
+    std::shared_ptr<PendingArrowRows> pendingArrowRows() const {
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        return _pendingArrowRows;
+    }
+    std::pair<uint64_t, std::shared_ptr<PendingArrowRows>> pendingArrowSnapshot() const {
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        return {_pendingRowsGeneration, _pendingArrowRows};
+    }
+    bool publishPendingArrowRows(uint64_t generation, std::shared_ptr<PendingArrowRows> rows) {
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        if (generation != _pendingRowsGeneration) {
+            return false;
+        }
+        _pendingArrowRows = std::move(rows);
+        return true;
+    }
+    void setPendingArrowRows(std::shared_ptr<PendingArrowRows> rows) {
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        _pendingArrowRows = std::move(rows);
+    }
+    void clearResult() {
+        resultMetadata.clear();
+        std::lock_guard<std::mutex> lock(_pendingRowsMutex);
+        ++_pendingRowsGeneration;
+        _pendingArrowRows.reset();
+    }
+    // Only fetch calls under the GIL access this flag. Batch bindings are
+    // invalidated before installation and become reusable only after unbinding.
+    bool fetchColumnsUnbound = false;
+
+    // Parameter bindings that execute() leaves on the statement. Drivers
+    // re-prepare (sp_prepexec instead of sp_execute) when SQL_RESET_PARAMS
+    // clears the IPD or a parameter definition changes, so a re-execution of
+    // the same prepared SQL with an identical signature rebinds over these
+    // records instead of resetting them. Same threading contract as
+    // describeCache: only the thread that owns the statement touches these.
+    //
+    // paramsBound: SQLBindParameter may have been called since the last
+    //   SQL_RESET_PARAMS issued through this handle.
+    // boundParamSignature: definitions of the last complete execute() binding;
+    //   empty when that binding must not be reused.
+    // boundParamBuffers: buffers the bound APD records point at. Kept alive
+    //   until they are rebound, reset or the statement is freed (the member
+    //   outlives SQLFreeHandle in ~SqlHandle), so the APD never references
+    //   freed memory between executions.
+    bool paramsBound = false;
+    std::vector<ParamBindSignature> boundParamSignature;
+    std::vector<std::shared_ptr<void>> boundParamBuffers;
+    // SQL_ATTR_CURSOR_TYPE / SQL_ATTR_CONCURRENCY were set to forward-only /
+    // read-only on this statement. They persist for the handle's lifetime.
+    bool cursorAttrsApplied = false;
+
   private:
+    mutable std::mutex _pendingRowsMutex;
+    uint64_t _pendingRowsGeneration = 0;
+    std::shared_ptr<PendingArrowRows> _pendingArrowRows;
+    // The caller must release the GIL before waiting for native cleanup.
+    std::unique_lock<std::mutex> lockForCleanup() const;
     SQLSMALLINT _type;
     SQLHANDLE _handle;
     bool _implicitly_freed = false;  // Tracks if handle was freed by parent
+    std::shared_ptr<ConnectionCleanupState> _cleanupState;
+    // Native parameter or fetch storage left installed after failed cleanup.
+    // The connection also retains this native storage if the wrapper is dropped.
+    std::shared_ptr<FailedBindingBuffers> _failedBindingBuffers;
 };
 using SqlHandlePtr = std::shared_ptr<SqlHandle>;
+
+// One logical Python operation can contain multiple blocking ODBC calls.
+// Only its owner changes the binding or finishes; other threads may cancel.
+class StatementOperation {
+  public:
+    explicit StatementOperation(SqlHandlePtr handle, bool cancellable = true);
+    ~StatementOperation();
+    void bind(SqlHandlePtr handle);
+    void cancel();
+    bool finish();
+    bool finishUncaptured();
+    bool failed() const { return cancelFailed || (handle && handle->cleanupFailed()); }
+    void restartUnreferenced(bool cancellable = true);
+    bool matches(const SqlHandlePtr& statement) const { return handle == statement; }
+    static StatementOperation* current(SQLHSTMT handle);
+    bool beginCall();
+    void endCall();
+    SQLRETURN checkResult(SQLHSTMT handle, SQLRETURN result, bool attempted);
+
+  private:
+    std::mutex mutex;
+    SqlHandlePtr handle;
+    StatementOperation* previous;
+    std::atomic<bool> running{false};
+    std::atomic<bool> requested{false};
+    std::atomic<bool> finished{false};
+    bool cancelFailed = false;
+    bool cancellable = true;
+};
+
+// Accessed with the GIL held, including the Python admission fallback.
+struct QueryAdmission {
+    bool busy = false;
+    bool reserve(const void* owner = nullptr) {
+        if (busy)
+            return false;
+        reservationOwner = owner;
+        busy = true;
+        return true;
+    }
+    void releaseFor(const void* owner) {
+        if (busy && reservationOwner == owner) {
+            busy = false;
+            reservationOwner = nullptr;
+        }
+    }
+
+  private:
+    // Identity only; the Python admission frame or active slot keeps it alive.
+    const void* reservationOwner = nullptr;
+};
+
+struct QueryOperationSlot {
+    std::shared_ptr<StatementOperation> active;
+    std::shared_ptr<StatementOperation> idle;
+};
+
+template <typename Call>
+SQLRETURN CancellableCallWithoutGIL(StatementOperation* operation, Call&& call,
+                                   bool& admitted) {
+    SQLRETURN result = SQL_ERROR;
+    admitted = !operation || operation->beginCall();
+    if (admitted) {
+        try {
+            result = call();
+        } catch (...) {
+            if (operation)
+                operation->endCall();
+            throw;
+        }
+        if (operation)
+            operation->endCall();
+    }
+    return result;
+}
+
+template <typename Call>
+SQLRETURN CancellableCall(SQLHSTMT handle, Call&& call) {
+    auto* operation = StatementOperation::current(handle);
+    SQLRETURN result;
+    bool admitted;
+    {
+        py::gil_scoped_release release;
+        result = CancellableCallWithoutGIL(operation, std::forward<Call>(call), admitted);
+    }
+    return operation ? operation->checkResult(handle, result, admitted) : result;
+}
 
 // This struct is used to relay error info obtained from SQLDiagRec API to the
 // Python module
 struct ErrorInfo {
-    std::wstring sqlState;
-    std::wstring ddbcErrorMsg;
+    std::string sqlState;
+    std::string ddbcErrorMsg;
+    std::optional<SQLINTEGER> nativeError;
+};
+class NativeDatabaseError : public std::runtime_error {
+  public:
+    explicit NativeDatabaseError(const ErrorInfo& error)
+        : std::runtime_error(error.sqlState.length() == 5
+                                 ? "SQLSTATE:" + error.sqlState + ":" + error.ddbcErrorMsg
+                                 : error.ddbcErrorMsg),
+          diagnostic(error) {}
+    NativeDatabaseError(const ErrorInfo& error, const std::string& message)
+        : std::runtime_error(message), diagnostic(error), mapSqlState(false) {}
+    ErrorInfo diagnostic;
+    // Some connection operations historically use a generic Python exception.
+    bool mapSqlState = true;
 };
 ErrorInfo SQLCheckError_Wrap(SQLSMALLINT handleType, SqlHandlePtr handle, SQLRETURN retcode);
-
-inline std::string WideToUTF8(const std::wstring& wstr) {
-    if (wstr.empty())
-        return {};
-
-#if defined(_WIN32)
-    int size_needed = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()),
-                                          nullptr, 0, nullptr, nullptr);
-    if (size_needed == 0)
-        return {};
-    std::string result(size_needed, 0);
-    int converted = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()),
-                                        result.data(), size_needed, nullptr, nullptr);
-    if (converted == 0)
-        return {};
-    return result;
-#else
-    // Manual UTF-32 to UTF-8 conversion for macOS/Linux
-    std::string utf8_string;
-    // Reserve enough space for worst case (4 bytes per character)
-    utf8_string.reserve(wstr.size() * 4);
-
-    for (wchar_t wc : wstr) {
-        uint32_t code_point = static_cast<uint32_t>(wc);
-
-        if (code_point <= 0x7F) {
-            // 1-byte UTF-8 sequence for ASCII characters
-            utf8_string += static_cast<char>(code_point);
-        } else if (code_point <= 0x7FF) {
-            // 2-byte UTF-8 sequence
-            utf8_string += static_cast<char>(0xC0 | ((code_point >> 6) & 0x1F));
-            utf8_string += static_cast<char>(0x80 | (code_point & 0x3F));
-        } else if (code_point <= 0xFFFF) {
-            // 3-byte UTF-8 sequence
-            utf8_string += static_cast<char>(0xE0 | ((code_point >> 12) & 0x0F));
-            utf8_string += static_cast<char>(0x80 | ((code_point >> 6) & 0x3F));
-            utf8_string += static_cast<char>(0x80 | (code_point & 0x3F));
-        } else if (code_point <= 0x10FFFF) {
-            // 4-byte UTF-8 sequence for characters like emojis (e.g., U+1F604)
-            utf8_string += static_cast<char>(0xF0 | ((code_point >> 18) & 0x07));
-            utf8_string += static_cast<char>(0x80 | ((code_point >> 12) & 0x3F));
-            utf8_string += static_cast<char>(0x80 | ((code_point >> 6) & 0x3F));
-            utf8_string += static_cast<char>(0x80 | (code_point & 0x3F));
-        }
-    }
-    return utf8_string;
-#endif
-}
-
-inline std::wstring Utf8ToWString(const std::string& str) {
-    if (str.empty())
-        return {};
-#if defined(_WIN32)
-    int size_needed =
-        MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), nullptr, 0);
-    if (size_needed == 0) {
-        LOG_ERROR("MultiByteToWideChar failed for UTF8 to wide string conversion");
-        return {};
-    }
-    std::wstring result(size_needed, 0);
-    int converted = MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()),
-                                        result.data(), size_needed);
-    if (converted == 0)
-        return {};
-    return result;
-#else
-    // Optimized UTF-8 to UTF-32 conversion (wstring on Unix)
-
-    // Lambda to decode UTF-8 multi-byte sequences
-    auto decodeUtf8 = [](const unsigned char* data, size_t& i, size_t len) -> wchar_t {
-        unsigned char byte = data[i];
-
-        // 1-byte sequence (ASCII): 0xxxxxxx
-        if (byte <= 0x7F) {
-            ++i;
-            return static_cast<wchar_t>(byte);
-        }
-        // 2-byte sequence: 110xxxxx 10xxxxxx
-        if ((byte & 0xE0) == 0xC0 && i + 1 < len) {
-            // Validate continuation byte has correct bit pattern (10xxxxxx)
-            if ((data[i + 1] & 0xC0) != 0x80) {
-                ++i;
-                return 0xFFFD;  // Invalid continuation byte
-            }
-            uint32_t cp = ((static_cast<uint32_t>(byte & 0x1F) << 6) | (data[i + 1] & 0x3F));
-            // Reject overlong encodings (must be >= 0x80)
-            if (cp >= 0x80) {
-                i += 2;
-                return static_cast<wchar_t>(cp);
-            }
-            // Overlong encoding - invalid
-            ++i;
-            return 0xFFFD;
-        }
-        // 3-byte sequence: 1110xxxx 10xxxxxx 10xxxxxx
-        if ((byte & 0xF0) == 0xE0 && i + 2 < len) {
-            // Validate continuation bytes have correct bit pattern (10xxxxxx)
-            if ((data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80) {
-                ++i;
-                return 0xFFFD;  // Invalid continuation bytes
-            }
-            uint32_t cp = ((static_cast<uint32_t>(byte & 0x0F) << 12) |
-                           ((data[i + 1] & 0x3F) << 6) | (data[i + 2] & 0x3F));
-            // Reject overlong encodings (must be >= 0x800) and surrogates (0xD800-0xDFFF)
-            if (cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF)) {
-                i += 3;
-                return static_cast<wchar_t>(cp);
-            }
-            // Overlong encoding or surrogate - invalid
-            ++i;
-            return 0xFFFD;
-        }
-        // 4-byte sequence: 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx
-        if ((byte & 0xF8) == 0xF0 && i + 3 < len) {
-            // Validate continuation bytes have correct bit pattern (10xxxxxx)
-            if ((data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80 ||
-                (data[i + 3] & 0xC0) != 0x80) {
-                ++i;
-                return 0xFFFD;  // Invalid continuation bytes
-            }
-            uint32_t cp =
-                ((static_cast<uint32_t>(byte & 0x07) << 18) | ((data[i + 1] & 0x3F) << 12) |
-                 ((data[i + 2] & 0x3F) << 6) | (data[i + 3] & 0x3F));
-            // Reject overlong encodings (must be >= 0x10000) and values above max Unicode
-            if (cp >= 0x10000 && cp <= 0x10FFFF) {
-                i += 4;
-                return static_cast<wchar_t>(cp);
-            }
-            // Overlong encoding or out of range - invalid
-            ++i;
-            return 0xFFFD;
-        }
-        // Invalid sequence - skip byte
-        ++i;
-        return 0xFFFD;  // Unicode replacement character
-    };
-
-    std::wstring result;
-    result.reserve(str.size());  // Reserve assuming mostly ASCII
-
-    const unsigned char* data = reinterpret_cast<const unsigned char*>(str.data());
-    const size_t len = str.size();
-    size_t i = 0;
-
-    // Fast path for ASCII-only prefix (most common case)
-    while (i < len && data[i] <= 0x7F) {
-        result.push_back(static_cast<wchar_t>(data[i]));
-        ++i;
-    }
-
-    // Handle remaining multi-byte sequences
-    while (i < len) {
-        wchar_t wc = decodeUtf8(data, i, len);
-        // Always push the decoded character (including 0xFFFD replacement characters)
-        // This correctly handles both legitimate 0xFFFD in input and invalid sequences
-        result.push_back(wc);
-    }
-
-    return result;
-#endif
-}
+// Driver must be initialized; reads diagnostics without Python logging/callbacks.
+ErrorInfo SQLReadError(SQLSMALLINT handleType, SQLHANDLE handle, SQLRETURN retcode,
+                       SQLSMALLINT record = 1);
 
 // Thread-safe decimal separator accessor class
 class ThreadSafeDecimalSeparator {
@@ -641,6 +653,20 @@ struct DateTimeOffset {
 
 // Struct to hold data buffers and indicators for each column
 struct ColumnBuffers {
+    struct ReleasePages {
+        size_t bytes = 0;
+        void operator()(void* address) const noexcept;
+    };
+    using TextPages = std::unique_ptr<void, ReleasePages>;
+    std::vector<TextPages> textPages;
+
+    template <typename T>
+    const T* textData(size_t index, const std::vector<std::vector<T>>& ordinary) const {
+        if (!textPages.empty() && textPages[index])
+            return static_cast<const T*>(textPages[index].get());
+        return ordinary[index].data();
+    }
+
     std::vector<std::vector<SQLCHAR>> charBuffers;
     std::vector<std::vector<SQLWCHAR>> wcharBuffers;
     std::vector<std::vector<SQLINTEGER>> intBuffers;
@@ -663,6 +689,26 @@ struct ColumnBuffers {
           indicators(numCols, std::vector<SQLLEN>(fetchSize)) {}
 };
 
+// No Python objects: cancellation and connection cleanup can release this without the GIL.
+struct PendingArrowRows {
+    ColumnBuffers buffers;
+    int fetchSize;
+    int charCtype;
+    bool hasLobs;
+    SQLULEN count = 0;
+    SQLULEN next = 0;
+    SQLULEN selectedRow = 0;
+    bool hasSelectedRow = false;
+    size_t reservedBytes = 0;
+    SQLUSMALLINT lobColumn = 0;
+    size_t lobStart = 0;
+    size_t lobRequired = 0;
+
+    PendingArrowRows(SQLSMALLINT columns, int fetchSize, int charCtype, bool hasLobs)
+        : buffers(columns, fetchSize), fetchSize(fetchSize), charCtype(charCtype),
+          hasLobs(hasLobs) {}
+};
+
 // Performance: Column processor function type for fast type conversion
 // Using function pointers eliminates switch statement overhead in the hot loop
 typedef void (*ColumnProcessor)(PyObject* row, ColumnBuffers& buffers, const void* colInfo,
@@ -676,13 +722,18 @@ struct ColumnInfoExt {
     uint64_t fetchBufferSize;
     bool isLob;
     bool isUtf8;               // Pre-computed from charEncoding (avoids string compare per cell)
+    bool useWideChar;          // True when charCtype == SQL_C_WCHAR (VARCHAR fetched as UTF-16)
     std::string charEncoding;  // Effective decoding encoding for SQL_C_CHAR data
+    PyObject* messages = nullptr;  // Borrowed from the enclosing native fetch call.
+    bool converterText = false;
+    const void* textData = nullptr;  // Base of this batch's bound text column.
 };
 
 // Forward declare FetchLobColumnData (defined in ddbc_bindings.cpp) - MUST be
 // outside namespace
 py::object FetchLobColumnData(SQLHSTMT hStmt, SQLUSMALLINT col, SQLSMALLINT cType, bool isWideChar,
-                              bool isBinary, const std::string& charEncoding = "utf-8");
+                              bool isBinary, const std::string& charEncoding = "utf-8",
+                              py::handle messages = {}, bool sizeWideConversion = false);
 
 // Specialized column processors for each data type (eliminates switch in hot
 // loop)
@@ -799,10 +850,24 @@ inline void ProcessDouble(PyObject* row, ColumnBuffers& buffers, const void*, SQ
 // Process SQL CHAR/VARCHAR (single-byte string) column into Python str
 // Performance: NULL/NO_TOTAL checks removed - handled centrally before
 // processor is called
+//
+// When useWideChar is true, the column was bound as SQL_C_WCHAR in
+// SQLBindColums and data lives in wcharBuffers (UTF-16). Otherwise,
+// charBuffers contain narrow data decoded with the configured codec.
 inline void ProcessChar(PyObject* row, ColumnBuffers& buffers, const void* colInfoPtr,
                         SQLUSMALLINT col, SQLULEN rowIdx, SQLHSTMT hStmt) {
     const ColumnInfoExt* colInfo = static_cast<const ColumnInfoExt*>(colInfoPtr);
     SQLLEN dataLen = buffers.indicators[col - 1][rowIdx];
+    if (colInfo->converterText && colInfo->useWideChar && !colInfo->isLob && dataLen >= 0 &&
+        static_cast<uint64_t>(dataLen / sizeof(SQLWCHAR)) < colInfo->fetchBufferSize) {
+        const auto* data = static_cast<const SQLWCHAR*>(colInfo->textData) +
+                           rowIdx * colInfo->fetchBufferSize;
+        py::object text = OutputConverters::text(reinterpret_cast<const char*>(data), dataLen);
+        if (text) {
+            PyList_SET_ITEM(row, col - 1, text.release().ptr());
+            return;
+        }
+    }
 
     // Handle empty strings
     if (dataLen == 0) {
@@ -816,13 +881,60 @@ inline void ProcessChar(PyObject* row, ColumnBuffers& buffers, const void* colIn
         return;
     }
 
+    if (colInfo->useWideChar) {
+        if (dataLen % sizeof(SQLWCHAR) != 0) {
+            ThrowStdException("Wide-character data has an invalid byte length");
+        }
+        // Wide-char path: data was bound as SQL_C_WCHAR.
+        uint64_t numCharsInData = dataLen / sizeof(SQLWCHAR);
+        if (!colInfo->isLob && numCharsInData < colInfo->fetchBufferSize) {
+            const auto* wcharData = static_cast<const SQLWCHAR*>(colInfo->textData) +
+                                    rowIdx * colInfo->fetchBufferSize;
+#if defined(__APPLE__) || defined(__linux__)
+            PyObject* pyStr =
+                FetchText::decode_utf16_native(reinterpret_cast<const char*>(wcharData),
+                                              numCharsInData * sizeof(SQLWCHAR));
+#else
+            PyObject* pyStr =
+                PyUnicode_FromWideChar(reinterpret_cast<const wchar_t*>(wcharData), numCharsInData);
+#endif
+            if (!pyStr) {
+                // Decode failed — fall back to returning the raw UTF-16LE bytes
+                // (consistent with the narrow-char path below and with
+                // FetchLobColumnData / SQLGetData_wrap which return raw bytes on
+                // decode failure instead of silently dropping data as None).
+                PyErr_Clear();
+                PyObject* pyBytes = PyBytes_FromStringAndSize(
+                    reinterpret_cast<const char*>(wcharData), numCharsInData * sizeof(SQLWCHAR));
+                if (pyBytes) {
+                    PyList_SET_ITEM(row, col - 1, pyBytes);
+                } else {
+                    PyErr_Clear();
+                    Py_INCREF(Py_None);
+                    PyList_SET_ITEM(row, col - 1, Py_None);
+                }
+            } else {
+                PyList_SET_ITEM(row, col - 1, pyStr);
+            }
+        } else {
+            // LOB / truncated: stream with SQL_C_WCHAR
+            PyList_SET_ITEM(row, col - 1,
+                            FetchLobColumnData(hStmt, col, SQL_C_WCHAR, true, false, "utf-16le",
+                                               py::handle(colInfo->messages), true)
+                                .release()
+                                .ptr());
+        }
+        return;
+    }
+
+    // Original narrow-char path (charCtype == SQL_C_CHAR)
     uint64_t numCharsInData = dataLen / sizeof(SQLCHAR);
     // Fast path: Data fits in buffer (not LOB or truncated)
     // fetchBufferSize includes null-terminator, numCharsInData doesn't. Hence
     // '<'
     if (!colInfo->isLob && numCharsInData < colInfo->fetchBufferSize) {
-        const char* dataPtr = reinterpret_cast<char*>(
-            &buffers.charBuffers[col - 1][rowIdx * colInfo->fetchBufferSize]);
+        const char* dataPtr = static_cast<const char*>(colInfo->textData) +
+                              rowIdx * colInfo->fetchBufferSize;
         PyObject* pyStr = nullptr;
 #if defined(__APPLE__) || defined(__linux__)
         // On Linux/macOS, ODBC driver returns UTF-8 — PyUnicode_FromStringAndSize
@@ -858,11 +970,11 @@ inline void ProcessChar(PyObject* row, ColumnBuffers& buffers, const void* colIn
         }
     } else {
         // Slow path: LOB data requires separate fetch call
-        PyList_SET_ITEM(
-            row, col - 1,
-            FetchLobColumnData(hStmt, col, SQL_C_CHAR, false, false, colInfo->charEncoding)
-                .release()
-                .ptr());
+        PyList_SET_ITEM(row, col - 1,
+                        FetchLobColumnData(hStmt, col, SQL_C_CHAR, false, false,
+                                           colInfo->charEncoding, py::handle(colInfo->messages))
+                            .release()
+                            .ptr());
     }
 }
 
@@ -873,6 +985,16 @@ inline void ProcessWChar(PyObject* row, ColumnBuffers& buffers, const void* colI
                          SQLUSMALLINT col, SQLULEN rowIdx, SQLHSTMT hStmt) {
     const ColumnInfoExt* colInfo = static_cast<const ColumnInfoExt*>(colInfoPtr);
     SQLLEN dataLen = buffers.indicators[col - 1][rowIdx];
+    if (colInfo->converterText && !colInfo->isLob && dataLen >= 0 &&
+        static_cast<uint64_t>(dataLen / sizeof(SQLWCHAR)) < colInfo->fetchBufferSize) {
+        const auto* data = static_cast<const SQLWCHAR*>(colInfo->textData) +
+                           rowIdx * colInfo->fetchBufferSize;
+        py::object text = OutputConverters::text(reinterpret_cast<const char*>(data), dataLen);
+        if (text) {
+            PyList_SET_ITEM(row, col - 1, text.release().ptr());
+            return;
+        }
+    }
 
     // Handle empty strings
     if (dataLen == 0) {
@@ -887,49 +1009,24 @@ inline void ProcessWChar(PyObject* row, ColumnBuffers& buffers, const void* colI
     }
 
     uint64_t numCharsInData = dataLen / sizeof(SQLWCHAR);
+    if (dataLen % sizeof(SQLWCHAR) != 0) {
+        ThrowStdException("Wide-character data has an invalid byte length");
+    }
     // Fast path: Data fits in buffer (not LOB or truncated)
     // fetchBufferSize includes null-terminator, numCharsInData doesn't. Hence
     // '<'
     if (!colInfo->isLob && numCharsInData < colInfo->fetchBufferSize) {
-#if defined(__APPLE__) || defined(__linux__)
-        // Performance: Direct UTF-16 decode (SQLWCHAR is 2 bytes on
-        // Linux/macOS)
-        SQLWCHAR* wcharData = &buffers.wcharBuffers[col - 1][rowIdx * colInfo->fetchBufferSize];
-        PyObject* pyStr = PyUnicode_DecodeUTF16(reinterpret_cast<const char*>(wcharData),
-                                                numCharsInData * sizeof(SQLWCHAR),
-                                                NULL,  // errors (use default strict)
-                                                NULL   // byteorder (auto-detect)
-        );
-        if (pyStr) {
-            PyList_SET_ITEM(row, col - 1, pyStr);
-        } else {
-            PyErr_Clear();  // Ignore decode error, return empty string
-            PyObject* emptyStr = PyUnicode_FromStringAndSize("", 0);
-            if (!emptyStr) {
-                Py_INCREF(Py_None);
-                PyList_SET_ITEM(row, col - 1, Py_None);
-            } else {
-                PyList_SET_ITEM(row, col - 1, emptyStr);
-            }
-        }
-#else
-        // Performance: Direct Python C API call (Windows where SQLWCHAR ==
-        // wchar_t)
-        PyObject* pyStr = PyUnicode_FromWideChar(
-            reinterpret_cast<wchar_t*>(
-                &buffers.wcharBuffers[col - 1][rowIdx * colInfo->fetchBufferSize]),
-            numCharsInData);
-        if (!pyStr) {
-            Py_INCREF(Py_None);
-            PyList_SET_ITEM(row, col - 1, Py_None);
-        } else {
-            PyList_SET_ITEM(row, col - 1, pyStr);
-        }
-#endif
+        const auto* wcharData = static_cast<const SQLWCHAR*>(colInfo->textData) +
+                                rowIdx * colInfo->fetchBufferSize;
+        PyList_SET_ITEM(row, col - 1, FetchText::decode_batch_utf16_native(
+            reinterpret_cast<const char*>(wcharData), numCharsInData * sizeof(SQLWCHAR)));
     } else {
         // Slow path: LOB data requires separate fetch call
         PyList_SET_ITEM(row, col - 1,
-                        FetchLobColumnData(hStmt, col, SQL_C_WCHAR, true, false).release().ptr());
+                        FetchLobColumnData(hStmt, col, SQL_C_WCHAR, true, false, "utf-8",
+                                           py::handle(colInfo->messages))
+                            .release()
+                            .ptr());
     }
 }
 
@@ -968,9 +1065,11 @@ inline void ProcessBinary(PyObject* row, ColumnBuffers& buffers, const void* col
         }
     } else {
         // Slow path: LOB data requires separate fetch call
-        PyList_SET_ITEM(
-            row, col - 1,
-            FetchLobColumnData(hStmt, col, SQL_C_BINARY, false, true, "").release().ptr());
+        PyList_SET_ITEM(row, col - 1,
+                        FetchLobColumnData(hStmt, col, SQL_C_BINARY, false, true, "",
+                                           py::handle(colInfo->messages))
+                            .release()
+                            .ptr());
     }
 }
 

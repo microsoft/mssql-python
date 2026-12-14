@@ -146,15 +146,15 @@ git status
 > ⚠️ **AVOID:** `git add .` stages everything including binary files. Always stage specific files.
 
 **Files to typically EXCLUDE from commits:**
-- `mssql_python/libs/**/*.dylib` - macOS libraries
-- `mssql_python/libs/**/*.so` - Linux libraries  
+- `mssql_python_odbc/libs/**/*.dylib` - macOS libraries
+- `mssql_python_odbc/libs/**/*.so` - Linux libraries  
 - `mssql_python/*.so` or `*.pyd` - Built extensions
 - `*.dll` - Windows libraries
 - Virtual environments (`myvenv/`, `testenv/`, etc.)
 
 **To unstage accidentally added binary files:**
 ```bash
-git restore --staged mssql_python/libs/
+git restore --staged mssql_python_odbc/libs/
 git restore --staged "*.dylib" "*.so" "*.pyd"
 ```
 
@@ -218,6 +218,8 @@ The PR title **MUST** start with one of these prefixes (enforced by CI):
 | `CHORE:` | Maintenance tasks |
 | `STYLE:` | Code style/formatting |
 | `REFACTOR:` | Code refactoring |
+| `PERF:` | Performance improvements |
+| `AI:` | AI tooling, agents, skills, prompts, or AI-assisted development workflows |
 | `RELEASE:` | Release-related changes |
 
 > ⚠️ **CONFIRM #1 - PR Title:** Suggest 3-5 title options to the developer and ask them to pick or modify one.
@@ -414,7 +416,7 @@ Before submitting, verify:
 
 **Cause:** PR title doesn't match required format
 
-**Valid prefixes:** `FEAT:`, `FIX:`, `DOC:`, `CHORE:`, `STYLE:`, `REFACTOR:`, `RELEASE:`
+**Valid prefixes:** `FEAT:`, `FIX:`, `DOC:`, `CHORE:`, `STYLE:`, `REFACTOR:`, `PERF:`, `AI:`, `RELEASE:`
 
 **Fix:** Edit PR title in GitHub to start with a valid prefix
 
@@ -541,6 +543,8 @@ git push --force-with-lease
 | `CHORE:` | Maintenance |
 | `STYLE:` | Formatting |
 | `REFACTOR:` | Refactoring |
+| `PERF:` | Performance improvements |
+| `AI:` | AI tooling, agents, skills, prompts, or AI-assisted development workflows |
 | `RELEASE:` | Releases |
 
 ### Common Git Commands for PRs

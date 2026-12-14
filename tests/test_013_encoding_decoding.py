@@ -105,6 +105,8 @@ Licensed under the MIT license.
 from mssql_python import db_connection
 import pytest
 import sys
+import warnings
+from unittest.mock import patch
 import mssql_python
 from mssql_python import connect, SQL_CHAR, SQL_WCHAR, SQL_WMETADATA
 from mssql_python.exceptions import (
@@ -123,6 +125,79 @@ def test_setencoding_default_settings(db_connection):
     settings = db_connection.getencoding()
     assert settings["encoding"] == "utf-16le", "Default encoding should be utf-16le"
     assert settings["ctype"] == -8, "Default ctype should be SQL_WCHAR (-8)"
+
+
+@pytest.mark.parametrize(
+    "encoding, ctype, expected_encoding, expected_ctype",
+    [
+        ("cp1252", SQL_CHAR, "cp1252", SQL_CHAR),
+        ("cp1252", None, "cp1252", SQL_CHAR),
+        ("ascii", SQL_CHAR, "ascii", SQL_CHAR),
+        ("UTF-8", None, "utf-8", SQL_CHAR),
+        ("shift_jis", SQL_CHAR, "shift_jis", SQL_CHAR),
+        ("utf-16le", SQL_CHAR, "utf-16le", SQL_CHAR),
+        (None, SQL_CHAR, "utf-16le", SQL_CHAR),
+        ("utf-16be", SQL_WCHAR, "utf-16be", SQL_WCHAR),
+        ("utf-16be", None, "utf-16be", SQL_WCHAR),
+    ],
+)
+def test_setencoding_warns_for_unsupported_binding(
+    conn_str, encoding, ctype, expected_encoding, expected_ctype
+):
+    with connect(conn_str) as conn:
+        with pytest.warns(UserWarning, match="UTF-16LE.*SQL_C_WCHAR") as caught:
+            conn.setencoding(encoding, ctype)
+
+        assert len(caught) == 1
+        assert caught[0].filename == __file__
+        assert conn.getencoding() == {
+            "encoding": expected_encoding,
+            "ctype": expected_ctype,
+        }
+
+
+@pytest.mark.parametrize(
+    "encoding, ctype",
+    [(None, None), ("utf-16le", None), ("utf-16le", SQL_WCHAR), ("UTF-16LE", SQL_WCHAR)],
+)
+def test_setencoding_supported_binding_is_silent(conn_str, encoding, ctype):
+    with connect(conn_str) as conn:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            conn.setencoding(encoding, ctype)
+        assert not caught
+        assert conn.getencoding() == {"encoding": "utf-16le", "ctype": SQL_WCHAR}
+
+
+def test_setencoding_warning_as_error_preserves_settings(conn_str):
+    with connect(conn_str) as conn:
+        original = conn.getencoding()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            with pytest.raises(UserWarning, match="UTF-16LE.*SQL_C_WCHAR"):
+                conn.setencoding("ascii", SQL_CHAR)
+        assert conn.getencoding() == original
+
+
+@pytest.mark.parametrize(
+    "encoding, ctype, error",
+    [
+        ("invalid-encoding-name", SQL_CHAR, "Unsupported encoding"),
+        ("utf-8", 999, "Invalid ctype"),
+        ("utf-8", SQL_WCHAR, "SQL_WCHAR only supports UTF-16 encodings"),
+        ("ascii", SQL_WCHAR, "SQL_WCHAR only supports UTF-16 encodings"),
+        ("utf-16", SQL_WCHAR, "Byte Order Mark not supported"),
+    ],
+)
+def test_setencoding_invalid_request_raises_without_warning(conn_str, encoding, ctype, error):
+    with connect(conn_str) as conn:
+        original = conn.getencoding()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ProgrammingError, match=error):
+                conn.setencoding(encoding, ctype)
+        assert not caught
+        assert conn.getencoding() == original
 
 
 def test_setencoding_basic_functionality(db_connection):
@@ -604,12 +679,14 @@ def test_setencoding_cp1252(conn_str):
 def test_setdecoding_default_settings(db_connection):
     """Test that default decoding settings are correct for all SQL types."""
 
-    # Check SQL_CHAR defaults
+    # Check SQL_CHAR defaults (now SQL_WCHAR/utf-16le to avoid CP-1252 decode issues)
     sql_char_settings = db_connection.getdecoding(mssql_python.SQL_CHAR)
-    assert sql_char_settings["encoding"] == "utf-8", "Default SQL_CHAR encoding should be utf-8"
     assert (
-        sql_char_settings["ctype"] == mssql_python.SQL_CHAR
-    ), "Default SQL_CHAR ctype should be SQL_CHAR"
+        sql_char_settings["encoding"] == "utf-16le"
+    ), "Default SQL_CHAR encoding should be utf-16le"
+    assert (
+        sql_char_settings["ctype"] == mssql_python.SQL_WCHAR
+    ), "Default SQL_CHAR ctype should be SQL_WCHAR"
 
     # Check SQL_WCHAR defaults
     sql_wchar_settings = db_connection.getdecoding(mssql_python.SQL_WCHAR)
@@ -702,13 +779,22 @@ def test_setdecoding_explicit_ctype_override(db_connection):
 
 
 def test_setdecoding_none_parameters(db_connection):
-    """Test setdecoding with None parameters uses appropriate defaults."""
+    """Test setdecoding with None parameters uses appropriate defaults.
 
-    # Test SQL_CHAR with encoding=None (should use utf-8 default)
+    All sqltypes default to utf-16le (matching Connection.__init__ defaults), so
+    setdecoding(<sqltype>, encoding=None) acts as a true reset-to-defaults.
+    """
+
+    # Test SQL_CHAR with encoding=None (should use utf-16le default + SQL_WCHAR ctype
+    # to match the connection-level default and avoid CP-1252 decode mismatches)
     db_connection.setdecoding(mssql_python.SQL_CHAR, encoding=None)
     settings = db_connection.getdecoding(mssql_python.SQL_CHAR)
-    assert settings["encoding"] == "utf-8", "SQL_CHAR with encoding=None should use utf-8 default"
-    assert settings["ctype"] == mssql_python.SQL_CHAR, "ctype should be SQL_CHAR for utf-8"
+    assert (
+        settings["encoding"] == "utf-16le"
+    ), "SQL_CHAR with encoding=None should use utf-16le default"
+    assert (
+        settings["ctype"] == mssql_python.SQL_WCHAR
+    ), "ctype should default to SQL_WCHAR for utf-16le"
 
     # Test SQL_WCHAR with encoding=None (should use utf-16le default)
     db_connection.setdecoding(mssql_python.SQL_WCHAR, encoding=None)
@@ -718,11 +804,15 @@ def test_setdecoding_none_parameters(db_connection):
     ), "SQL_WCHAR with encoding=None should use utf-16le default"
     assert settings["ctype"] == mssql_python.SQL_WCHAR, "ctype should be SQL_WCHAR for utf-16le"
 
-    # Test with both parameters None
+    # Test with both parameters None — should still resolve to the connection defaults
     db_connection.setdecoding(mssql_python.SQL_CHAR, encoding=None, ctype=None)
     settings = db_connection.getdecoding(mssql_python.SQL_CHAR)
-    assert settings["encoding"] == "utf-8", "SQL_CHAR with both None should use utf-8 default"
-    assert settings["ctype"] == mssql_python.SQL_CHAR, "ctype should default to SQL_CHAR"
+    assert (
+        settings["encoding"] == "utf-16le"
+    ), "SQL_CHAR with both None should reset to utf-16le default"
+    assert (
+        settings["ctype"] == mssql_python.SQL_WCHAR
+    ), "ctype should default to SQL_WCHAR for utf-16le"
 
 
 def test_setdecoding_invalid_sqltype(db_connection):
@@ -3222,61 +3312,6 @@ def test_big5_encoding_chinese_traditional(db_connection):
         cursor.close()
 
 
-def test_shift_jis_encoding_japanese(db_connection):
-    """Test Shift-JIS encoding for Japanese characters."""
-    db_connection.setencoding(encoding="shift_jis", ctype=SQL_CHAR)
-    db_connection.setdecoding(SQL_CHAR, encoding="shift_jis", ctype=SQL_CHAR)
-
-    cursor = db_connection.cursor()
-    try:
-        cursor.execute("CREATE TABLE #test_sjis (id INT, data VARCHAR(200))")
-
-        japanese_tests = [
-            ("こんにちは", "Hello"),
-            ("東京", "Tokyo"),
-        ]
-
-        for japanese_text, meaning in japanese_tests:
-            if is_encoding_compatible_with_data("shift_jis", japanese_text):
-                cursor.execute("DELETE FROM #test_sjis")
-                cursor.execute("INSERT INTO #test_sjis VALUES (?, ?)", 1, japanese_text)
-                cursor.execute("SELECT data FROM #test_sjis WHERE id = 1")
-                result = cursor.fetchone()
-            else:
-                pass
-
-    finally:
-        cursor.close()
-
-
-def test_euc_kr_encoding_korean(db_connection):
-    """Test EUC-KR encoding for Korean characters."""
-    db_connection.setencoding(encoding="euc-kr", ctype=SQL_CHAR)
-    db_connection.setdecoding(SQL_CHAR, encoding="euc-kr", ctype=SQL_CHAR)
-
-    cursor = db_connection.cursor()
-    try:
-        cursor.execute("CREATE TABLE #test_euckr (id INT, data VARCHAR(200))")
-
-        korean_tests = [
-            ("안녕하세요", "Hello"),
-            ("서울", "Seoul"),
-            ("한글", "Hangul"),
-        ]
-
-        for korean_text, meaning in korean_tests:
-            if is_encoding_compatible_with_data("euc-kr", korean_text):
-                cursor.execute("DELETE FROM #test_euckr")
-                cursor.execute("INSERT INTO #test_euckr VALUES (?, ?)", 1, korean_text)
-                cursor.execute("SELECT data FROM #test_euckr WHERE id = 1")
-                result = cursor.fetchone()
-            else:
-                pass
-
-    finally:
-        cursor.close()
-
-
 # ====================================================================================
 # SINGLE-BYTE ENCODING TESTS (Latin-1, CP1252, ISO-8859-*, etc.)
 # ====================================================================================
@@ -4921,8 +4956,8 @@ def test_pooled_connections_have_independent_encoding_settings(conn_str, reset_p
     dec3 = conn3.getdecoding(mssql_python.SQL_CHAR)
 
     assert dec1["encoding"] == "latin-1"
-    assert dec2["encoding"] == "utf-8"
-    assert dec3["encoding"] == "utf-8"
+    assert dec2["encoding"] == "utf-16le"
+    assert dec3["encoding"] == "utf-16le"
 
     conn1.close()
     conn2.close()
@@ -5648,10 +5683,10 @@ def test_default_encoding_behavior_validation(conn_str):
         sql_char_settings = conn.getdecoding(SQL_CHAR)
         sql_wchar_settings = conn.getdecoding(SQL_WCHAR)
 
-        # SQL_CHAR should default to UTF-8
+        # SQL_CHAR now defaults to UTF-16LE (SQL_C_WCHAR) to avoid CP-1252 decode issues
         assert (
-            sql_char_settings["encoding"] == "utf-8"
-        ), f"SQL_CHAR should default to UTF-8, got {sql_char_settings['encoding']}"
+            sql_char_settings["encoding"] == "utf-16le"
+        ), f"SQL_CHAR should default to utf-16le, got {sql_char_settings['encoding']}"
 
         # SQL_WCHAR should default to UTF-16LE (or UTF-16BE)
         assert sql_wchar_settings["encoding"] in [
@@ -5923,77 +5958,45 @@ def test_encoding_with_special_characters_in_sql_char(db_connection):
         cursor.close()
 
 
-def test_encoding_error_propagation_in_bind_parameters(db_connection):
-    """Test encoding behavior with incompatible characters (strict mode in C++ layer)."""
-    # Set ASCII encoding - in strict mode, C++ layer catches encoding errors
-    db_connection.setencoding(encoding="ascii", ctype=mssql_python.SQL_CHAR)
-
-    cursor = db_connection.cursor()
-    try:
-        cursor.execute("CREATE TABLE #test_encode_fail (id INT, data VARCHAR(100))")
-
-        # With ASCII encoding and non-ASCII characters, the C++ layer will:
-        # 1. Attempt to encode with Python's str.encode('ascii', 'strict')
-        # 2. Raise UnicodeEncodeError which gets caught and re-raised as RuntimeError
-        error_raised = False
-        try:
-            cursor.execute(
-                "INSERT INTO #test_encode_fail (id, data) VALUES (?, ?)", 1, "Unicode: 你好"
-            )
-        except (UnicodeEncodeError, RuntimeError, Exception) as e:
-            error_raised = True
-            # Verify it's an encoding-related error
-            error_str = str(e).lower()
-            assert (
-                "encode" in error_str
-                or "ascii" in error_str
-                or "unicode" in error_str
-                or "codec" in error_str
-                or "failed" in error_str
-            )
-
-        # If no error was raised, that's also acceptable behavior (data may be mangled)
-        # The key is that the C++ code path was exercised
-        if not error_raised:
-            # Verify the operation completed (even if data is mangled)
-            cursor.execute("SELECT COUNT(*) FROM #test_encode_fail")
-            count = cursor.fetchone()[0]
-            assert count >= 0
-
-    finally:
-        cursor.close()
-
-
-def test_sql_c_char_encoding_failure(db_connection):
-    """Test encoding failure handling in C++ layer (lines 337-345)."""
-    # Set an encoding and then try to encode data that can't be represented
-    db_connection.setencoding(encoding="ascii", ctype=mssql_python.SQL_CHAR)
-
-    cursor = db_connection.cursor()
-    try:
-        cursor.execute("CREATE TABLE #test_encode_fail_cpp (id INT, data VARCHAR(100))")
-
-        # Try to insert non-ASCII characters with ASCII encoding
-        # This should trigger the encoding error path (lines 337-345)
-        error_raised = False
-        try:
-            cursor.execute(
-                "INSERT INTO #test_encode_fail_cpp (id, data) VALUES (?, ?)",
-                1,
-                "Non-ASCII: 你好世界",
-            )
-        except (UnicodeEncodeError, RuntimeError, Exception) as e:
-            error_raised = True
-            error_msg = str(e).lower()
-            assert any(word in error_msg for word in ["encode", "ascii", "codec", "failed"])
-
-        # Error should be raised in strict mode
-        if not error_raised:
-            # Some implementations may handle this differently
-            pass
-
-    finally:
-        cursor.close()
+@pytest.mark.parametrize("encoding", ["ascii", "cp1252", "shift_jis"])
+@pytest.mark.parametrize("method", ["execute", "executemany"])
+@pytest.mark.parametrize("use_inputsizes", [False, True])
+@pytest.mark.parametrize("large", [False, True], ids=["inline", "streamed"])
+def test_setencoding_warning_preserves_unicode_binding(
+    conn_str, encoding, method, use_inputsizes, large
+):
+    """Unsupported settings warn, but do not change existing Unicode binding."""
+    text = "caf\u00e9 \u4f60\u597d" * (1000 if large else 1)
+    ddbc = mssql_python.ddbc_bindings
+    with connect(conn_str) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("CREATE TABLE #encoding_warning (data NVARCHAR(MAX))")
+            with pytest.warns(UserWarning, match="UTF-16LE.*SQL_C_WCHAR"):
+                conn.setencoding(encoding, SQL_CHAR)
+            if use_inputsizes:
+                sql_type = mssql_python.SQL_WLONGVARCHAR if large else mssql_python.SQL_WVARCHAR
+                cursor.setinputsizes([(sql_type, len(text), 0)])
+            with (
+                patch.object(ddbc, "DDBCSQLExecute", wraps=ddbc.DDBCSQLExecute) as execute,
+                patch.object(ddbc, "SQLExecuteMany", wraps=ddbc.SQLExecuteMany) as executemany,
+            ):
+                if method == "executemany":
+                    cursor.executemany(
+                        "INSERT INTO #encoding_warning VALUES (?)", [(text,), (text,)]
+                    )
+                    expected = [text, text]
+                    # Streaming batches must use execute()'s UTF-16 DAE path.
+                    assert execute.call_count == (2 if large else 0)
+                    assert executemany.call_count == (0 if large else 1)
+                else:
+                    cursor.execute("INSERT INTO #encoding_warning VALUES (?)", text)
+                    expected = [text]
+                    assert execute.call_count == 1
+                    executemany.assert_not_called()
+            cursor.execute("SELECT data, CONVERT(VARBINARY(MAX), data) FROM #encoding_warning")
+            rows = cursor.fetchall()
+            assert [row[0] for row in rows] == expected
+            assert [row[1] for row in rows] == [value.encode("utf-16le") for value in expected]
 
 
 def test_dae_sql_c_char_with_various_data_types(db_connection):
@@ -6022,33 +6025,6 @@ def test_dae_sql_c_char_with_various_data_types(db_connection):
         assert len(rows) == 2
         assert rows[0][1] == 10000
         assert rows[1][1] == 10000
-
-    finally:
-        cursor.close()
-
-
-def test_dae_encoding_error_handling(db_connection):
-    """Test DAE encoding error handling (lines 1751-1755)."""
-    db_connection.setencoding(encoding="ascii", ctype=mssql_python.SQL_CHAR)
-
-    cursor = db_connection.cursor()
-    try:
-        cursor.execute("CREATE TABLE #test_dae_error (id INT, data VARCHAR(MAX))")
-
-        # Large non-ASCII string to trigger both DAE and encoding error
-        large_unicode = "你好" * 5000
-
-        error_raised = False
-        try:
-            cursor.execute("INSERT INTO #test_dae_error (id, data) VALUES (?, ?)", 1, large_unicode)
-        except (UnicodeEncodeError, RuntimeError, Exception) as e:
-            error_raised = True
-            error_msg = str(e).lower()
-            assert any(word in error_msg for word in ["encode", "ascii", "failed"])
-
-        # Should raise error in strict mode
-        if not error_raised:
-            pass  # Some implementations may handle differently
 
     finally:
         cursor.close()
@@ -6277,20 +6253,68 @@ def test_binary_lob_fetching(db_connection):
         cursor.close()
 
 
-def test_cpp_bind_params_str_encoding(db_connection):
-    """str encoding with SQL_C_CHAR."""
-    db_connection.setencoding(encoding="utf-8", ctype=mssql_python.SQL_CHAR)
-    cursor = db_connection.cursor()
-    try:
-        cursor.execute("CREATE TABLE #test_cpp_str (data VARCHAR(50))")
-        # This hits: py::isinstance<py::str>(param) == true
-        # and: param.attr("encode")(charEncoding, "strict")
-        # Note: VARCHAR stores in DB collation (Latin1), so we use ASCII-compatible chars
-        cursor.execute("INSERT INTO #test_cpp_str VALUES (?)", "Hello UTF-8 Test")
-        cursor.execute("SELECT data FROM #test_cpp_str")
-        assert cursor.fetchone()[0] == "Hello UTF-8 Test"
-    finally:
-        cursor.close()
+@pytest.mark.parametrize("method", ["execute", "executemany"])
+@pytest.mark.parametrize("use_inputsizes", [False, True])
+def test_cp1252_setting_warns_and_preserves_varchar_binding(conn_str, method, use_inputsizes):
+    with connect(conn_str) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "CREATE TABLE #cp1252_warning "
+                "(data VARCHAR(50) COLLATE SQL_Latin1_General_CP1_CI_AS)"
+            )
+            with pytest.warns(UserWarning, match="UTF-16LE.*SQL_C_WCHAR"):
+                conn.setencoding("cp1252", SQL_CHAR)
+            if use_inputsizes:
+                cursor.setinputsizes([(mssql_python.SQL_VARCHAR, 50, 0)])
+            text = "caf\u00e9"
+            if method == "executemany":
+                cursor.executemany("INSERT INTO #cp1252_warning VALUES (?)", [(text,), (text,)])
+                expected = [b"caf\xe9", b"caf\xe9"]
+            else:
+                cursor.execute("INSERT INTO #cp1252_warning VALUES (?)", text)
+                expected = [b"caf\xe9"]
+            cursor.execute("SELECT CONVERT(VARBINARY(50), data) FROM #cp1252_warning")
+            assert [row[0] for row in cursor.fetchall()] == expected
+
+
+@pytest.mark.parametrize("method", ["execute", "executemany"])
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({}, b"AB"),
+        ({"encoding": "utf-16le"}, b"AB"),
+        ({"encoding": "utf-16le", "ctype": SQL_WCHAR}, b"AB"),
+        ({"encoding": "utf-16le", "ctype": SQL_CHAR}, b"A\x00B\x00"),
+    ],
+)
+def test_native_narrow_binding_encoding_gate(conn_str, method, settings, expected):
+    """Both native entry points apply a codec only for a narrow-ctype request."""
+    ddbc = mssql_python.ddbc_bindings
+    with connect(conn_str) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("CREATE TABLE #native_encoding_gate (data VARCHAR(50))")
+            query = "INSERT INTO #native_encoding_gate VALUES (?)"
+            # Bypass public type detection to exercise real ODBC SQL_C_CHAR (1).
+            if method == "execute":
+                result = ddbc.DDBCSQLExecute(
+                    cursor.hstmt,
+                    query,
+                    ["AB"],
+                    [(mssql_python.SQL_VARCHAR, SQL_CHAR, 50, 0)],
+                    [False],
+                    True,
+                    settings,
+                )
+            else:
+                info = ddbc.ParamInfo()
+                info.paramSQLType = mssql_python.SQL_VARCHAR
+                info.paramCType = SQL_CHAR
+                info.columnSize = 50
+                info.inputOutputType = 1
+                result = ddbc.SQLExecuteMany(cursor.hstmt, query, [["AB"]], [info], 1, settings)
+            assert result == 0
+            cursor.execute("SELECT CONVERT(VARBINARY(50), data) FROM #native_encoding_gate")
+            assert cursor.fetchone()[0] == expected
 
 
 def test_cpp_bind_params_bytes_encoding(db_connection):
@@ -6369,25 +6393,6 @@ def test_cpp_dae_bytes_encoding(db_connection):
         cursor.execute("INSERT INTO #test_cpp_dae_bytes VALUES (?)", large_bytes)
         cursor.execute("SELECT LEN(data) FROM #test_cpp_dae_bytes")
         assert cursor.fetchone()[0] == 10000
-    finally:
-        cursor.close()
-
-
-def test_cpp_dae_encoding_error(db_connection):
-    """encoding error in Data-At-Execution."""
-    db_connection.setencoding(encoding="ascii", ctype=mssql_python.SQL_CHAR)
-    cursor = db_connection.cursor()
-    try:
-        cursor.execute("CREATE TABLE #test_cpp_dae_err (data VARCHAR(MAX))")
-        # Large non-ASCII string to trigger DAE + encoding error
-        large_unicode = "你好世界 " * 3000
-        try:
-            cursor.execute("INSERT INTO #test_cpp_dae_err VALUES (?)", large_unicode)
-            # No error is OK - some implementations may handle it
-        except Exception as e:
-            # Expected: catch block lines 1753-1756
-            error_msg = str(e).lower()
-            assert "encode" in error_msg or "ascii" in error_msg
     finally:
         cursor.close()
 
@@ -6799,9 +6804,9 @@ def test_big5_encoding_traditional_chinese(db_connection):
 
 
 def test_shift_jis_encoding_japanese(db_connection):
-    """Test Shift-JIS encoding/decoding round-trip with Japanese characters using NVARCHAR."""
-    # Set encoding for INSERT (Shift-JIS) and decoding for SELECT (UTF-16LE from NVARCHAR)
-    db_connection.setencoding(encoding="shift_jis", ctype=SQL_CHAR)
+    """A Shift-JIS request warns; Japanese text still round-trips through UTF-16LE."""
+    with pytest.warns(UserWarning, match="UTF-16LE.*SQL_C_WCHAR"):
+        db_connection.setencoding(encoding="shift_jis", ctype=SQL_CHAR)
     db_connection.setdecoding(SQL_WCHAR, encoding="utf-16le", ctype=SQL_WCHAR)
 
     cursor = db_connection.cursor()
@@ -6811,7 +6816,6 @@ def test_shift_jis_encoding_japanese(db_connection):
         )
         cursor.execute("CREATE TABLE #test_shift_jis (id INT, data NVARCHAR(200))")
 
-        # Japanese strings (Shift-JIS encoding)
         japanese_strings = [
             "こんにちは",  # Hello (Hiragana)
             "ありがとう",  # Thank you (Hiragana)
@@ -6824,30 +6828,40 @@ def test_shift_jis_encoding_japanese(db_connection):
             "データベース",  # Database (Katakana)
         ]
 
-        inserted_indices = []
         for i, text in enumerate(japanese_strings, 1):
-            try:
-                cursor.execute("INSERT INTO #test_shift_jis (id, data) VALUES (?, ?)", i, text)
-                inserted_indices.append(i - 1)
-            except Exception:
-                # Shift-JIS encoding might fail with VARCHAR
-                pass
-
-        # If any data was inserted, verify round-trip integrity
-        if inserted_indices:
-            cursor.execute("SELECT id, data FROM #test_shift_jis ORDER BY id")
-            results = cursor.fetchall()
-
-            for idx, (row_id, retrieved_text) in enumerate(results):
-                original_idx = inserted_indices[idx]
-                expected_text = japanese_strings[original_idx]
-                assert retrieved_text == expected_text, (
-                    f"Round-trip failed for Japanese Shift-JIS text at index {original_idx}: "
-                    f"expected '{expected_text}', got '{retrieved_text}'"
-                )
+            cursor.execute("INSERT INTO #test_shift_jis (id, data) VALUES (?, ?)", i, text)
+        cursor.execute("SELECT data FROM #test_shift_jis ORDER BY id")
+        assert [row[0] for row in cursor.fetchall()] == japanese_strings
 
     finally:
         cursor.close()
+
+
+def test_euc_kr_encoding_korean_varchar(conn_str):
+    """Preserve Korean VARCHAR storage with the legacy SQL_CHAR/EUC-KR settings."""
+    korean_strings = ["안녕하세요", "서울", "한글"]
+    with connect(conn_str) as conn:
+        with pytest.warns(UserWarning, match="UTF-16LE.*SQL_C_WCHAR"):
+            conn.setencoding(encoding="euc-kr", ctype=SQL_CHAR)
+        conn.setdecoding(SQL_CHAR, encoding="euc-kr", ctype=SQL_CHAR)
+
+        with conn.cursor() as cursor:
+            # CP949 contains the EUC-KR characters used here; avoid the database's default code page.
+            cursor.execute(
+                "CREATE TABLE #test_euc_kr_varchar "
+                "(id INT, data VARCHAR(200) COLLATE Korean_Wansung_CI_AS)"
+            )
+            for index, text in enumerate(korean_strings):
+                cursor.execute("INSERT INTO #test_euc_kr_varchar VALUES (?, ?)", index, text)
+
+            cursor.execute(
+                "SELECT data, CONVERT(VARBINARY(200), data), CONVERT(NVARCHAR(200), data) "
+                "FROM #test_euc_kr_varchar ORDER BY id"
+            )
+            rows = cursor.fetchall()
+            # Keep the narrow fetch, but verify fidelity without Windows ANSI code-page conversion.
+            assert [row[1] for row in rows] == [text.encode("euc-kr") for text in korean_strings]
+            assert [row[2] for row in rows] == korean_strings
 
 
 def test_euc_kr_encoding_korean(db_connection):
@@ -7254,6 +7268,729 @@ def test_dae_encoding_large_string(db_connection):
         except:
             pass
         cursor.close()
+
+
+# ====================================================================================
+# VARCHAR BYTE VALUE DECODING ISSUE TESTS
+# ====================================================================================
+# Validates VARCHAR decoding behavior for byte values that are valid in CP-1252
+# (the default Windows code page) but invalid as single-byte UTF-8 sequences.
+#
+# Fix: The default ctype for SQL_CHAR is now SQL_C_WCHAR, which tells the ODBC driver
+# to convert VARCHAR data to UTF-16 internally. This means all byte values (including
+# those >= 0x80) are consistently returned as Python str regardless of platform.
+#
+# Previously (before fix): Windows + default UTF-8 decoding → bytes (fallback)
+# Now (after fix): Default SQL_C_WCHAR → str on all platforms
+#
+# Users can still explicitly set SQL_C_CHAR via setdecoding() for backward compat.
+# ====================================================================================
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="This test class targets Windows-specific ODBC driver behavior"
+)
+class TestVarcharByteDecodingIssue:
+    """Tests for VARCHAR byte value decoding with the SQL_C_WCHAR default fix."""
+
+    TABLE_NAME = "test_varchar_byte_decoding"
+
+    @pytest.fixture(autouse=True)
+    def setup_table(self, db_connection, cursor):
+        """Create and clean up the test table for each test."""
+        # Reset decoding to the new default (SQL_C_WCHAR + utf-16le) before each test
+        # to avoid leaking settings from previous tests (db_connection is module-scoped).
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-16le", ctype=SQL_WCHAR)
+        cursor.execute(f"DROP TABLE IF EXISTS {self.TABLE_NAME}")
+        cursor.execute(f"CREATE TABLE {self.TABLE_NAME} (id INT PRIMARY KEY, data VARCHAR(256))")
+        db_connection.commit()
+        yield
+        try:
+            cursor.execute(f"DROP TABLE IF EXISTS {self.TABLE_NAME}")
+            db_connection.commit()
+        except Exception:
+            pass
+
+    def test_byte_173_returns_str_with_default_wchar(self, db_connection, cursor):
+        """Byte 173 (0xAD, soft hyphen in CP-1252) returns str with default SQL_C_WCHAR.
+
+        The default ctype for SQL_CHAR is now SQL_C_WCHAR, so the ODBC driver
+        converts the VARCHAR data to UTF-16 internally, avoiding encoding issues.
+        """
+        cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, CHAR(173))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        val = row[0]
+
+        # With the new default SQL_C_WCHAR, byte 0xAD is correctly decoded
+        # by the ODBC driver to U+00AD SOFT HYPHEN.
+        assert isinstance(
+            val, str
+        ), f"Expected str with default SQL_C_WCHAR, got {type(val).__name__}: {repr(val)}"
+        assert val == "\u00ad", f"Expected U+00AD, got {repr(val)}"
+
+    def test_byte_173_returns_bytes_with_explicit_sql_c_char(self, db_connection, cursor):
+        """Byte 173 returns str when using SQL_C_CHAR + utf-8 (issue #531 fix).
+
+        Historically, SQL_C_CHAR + utf-8 on Windows returned raw bytes because
+        the driver pre-converts VARCHAR data to the server's ANSI code page
+        (CP1252) and 0xAD is not a valid single-byte UTF-8 sequence.
+
+        The fix for issue #531 internally upgrades this combination to
+        SQL_C_WCHAR on Windows, so the driver does lossless UTF-16 conversion
+        and we get a correct Python str. On Linux/macOS the driver already
+        returns UTF-8 from SQL_C_CHAR, so the result has always been str.
+        """
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-8")
+
+        cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, CHAR(173))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        val = row[0]
+
+        assert isinstance(
+            val, str
+        ), f"Expected str (issue #531 fix upgrades utf-8 fetch to SQL_C_WCHAR), got {type(val).__name__}: {repr(val)}"
+        assert val == "\u00ad", f"Expected U+00AD SOFT HYPHEN, got {repr(val)}"
+
+    def test_byte_173_returns_str_with_cp1252_decoding(self, db_connection, cursor):
+        """Setting SQL_CHAR decoding to cp1252 correctly decodes byte 173 as str.
+
+        Byte 173 in CP-1252 maps to U+00AD SOFT HYPHEN.
+        """
+        db_connection.setdecoding(SQL_CHAR, encoding="cp1252")
+
+        cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, CHAR(173))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        val = row[0]
+
+        assert isinstance(
+            val, str
+        ), f"Expected str with cp1252 decoding, got {type(val).__name__}: {repr(val)}"
+        assert val == "\u00ad", f"Expected U+00AD SOFT HYPHEN, got {repr(val)}"
+
+    def test_byte_173_returns_str_with_latin1_decoding(self, db_connection, cursor):
+        """Setting SQL_CHAR decoding to latin-1 also correctly decodes byte 173.
+
+        Latin-1 (ISO 8859-1) maps every byte 0x00-0xFF to the same Unicode
+        code point, so byte 173 → U+00AD.
+        """
+        db_connection.setdecoding(SQL_CHAR, encoding="latin-1")
+
+        cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, CHAR(173))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        val = row[0]
+
+        assert isinstance(
+            val, str
+        ), f"Expected str with latin-1 decoding, got {type(val).__name__}: {repr(val)}"
+        assert val == "\u00ad"
+
+    def test_all_high_bytes_return_str_with_default_wchar(self, db_connection, cursor):
+        """With the default SQL_C_WCHAR ctype, all high bytes return str.
+
+        The ODBC driver converts VARCHAR data to UTF-16 internally, so even
+        bytes >= 128 that are invalid in UTF-8 are correctly handled.
+        """
+        # Verify we are using the new default SQL_C_WCHAR
+        settings = db_connection.getdecoding(SQL_CHAR)
+        assert settings["ctype"] == SQL_WCHAR
+
+        # Insert a selection of high-byte values that are valid in CP-1252
+        test_bytes = [128, 142, 150, 160, 173, 192, 224, 255]
+        for b in test_bytes:
+            cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES ({b}, CHAR({b}))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT id, data FROM {self.TABLE_NAME} ORDER BY id")
+        rows = cursor.fetchall()
+
+        str_ids = [r[0] for r in rows if isinstance(r[1], str)]
+        bytes_ids = [r[0] for r in rows if isinstance(r[1], bytes)]
+
+        assert len(str_ids) == len(test_bytes), (
+            f"Expected all {len(test_bytes)} high bytes to return str with default SQL_C_WCHAR, "
+            f"but {len(bytes_ids)} returned bytes: {bytes_ids}"
+        )
+
+    def test_all_high_bytes_decode_with_cp1252(self, db_connection, cursor):
+        """With cp1252 decoding, all high-byte values decode to str.
+
+        CP-1252 defines mappings for all byte values 0-255 (except 5 undefined
+        positions: 0x81, 0x8D, 0x8F, 0x90, 0x9D which Python's cp1252 codec
+        will raise on).
+        """
+        db_connection.setdecoding(SQL_CHAR, encoding="cp1252")
+
+        # CP-1252 defined high bytes (excluding 0x81, 0x8D, 0x8F, 0x90, 0x9D)
+        defined_bytes = [b for b in range(128, 256) if b not in (0x81, 0x8D, 0x8F, 0x90, 0x9D)]
+        # Batch insert via a single multi-row INSERT to avoid 123 separate
+        # round-trips on Windows CI. CHAR(n) is computed server-side from the
+        # parameterized id, keeping the test data identical to the per-row
+        # version while collapsing the work into one statement.
+        values_clause = ", ".join(f"({b}, CHAR({b}))" for b in defined_bytes)
+        cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES {values_clause}")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT id, data FROM {self.TABLE_NAME} ORDER BY id")
+        rows = cursor.fetchall()
+
+        assert len(rows) == len(
+            defined_bytes
+        ), f"Expected {len(defined_bytes)} rows, got {len(rows)}"
+        for row in rows:
+            byte_val, data = row[0], row[1]
+            assert isinstance(data, str), (
+                f"Byte {byte_val} (0x{byte_val:02X}): expected str with cp1252 decoding, "
+                f"got {type(data).__name__}: {repr(data)}"
+            )
+
+    def test_ascii_bytes_unaffected_by_encoding_choice(self, db_connection, cursor):
+        """ASCII bytes (0-127) are valid in all encodings and always return str."""
+        # Test a selection of printable ASCII characters
+        test_chars = [32, 65, 90, 97, 122, 48, 57, 33, 126]
+        for c in test_chars:
+            cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES ({c}, CHAR({c}))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT id, data FROM {self.TABLE_NAME} ORDER BY id")
+        rows = cursor.fetchall()
+
+        for row in rows:
+            char_val, data = row[0], row[1]
+            assert isinstance(
+                data, str
+            ), f"ASCII char {char_val} should always return str, got {type(data).__name__}"
+
+    def test_mixed_ascii_and_high_bytes_returns_str_with_default_wchar(self, db_connection, cursor):
+        """A VARCHAR value mixing ASCII and high bytes returns str with default SQL_C_WCHAR.
+
+        E.g. 'hello' + CHAR(173) + 'world' — the ODBC driver converts everything
+        to UTF-16 so the entire value is correctly decoded to str.
+        """
+        cursor.execute(
+            f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, 'hello' + CHAR(173) + 'world')"
+        )
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        val = row[0]
+
+        assert isinstance(
+            val, str
+        ), f"Expected str with default SQL_C_WCHAR, got {type(val).__name__}: {repr(val)}"
+        assert val == "hello\u00adworld"
+
+    def test_mixed_ascii_and_high_bytes_with_cp1252(self, db_connection, cursor):
+        """With cp1252 decoding, mixed ASCII + high bytes returns str correctly."""
+        db_connection.setdecoding(SQL_CHAR, encoding="cp1252")
+
+        cursor.execute(
+            f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, 'hello' + CHAR(173) + 'world')"
+        )
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        val = row[0]
+
+        assert isinstance(
+            val, str
+        ), f"Expected str with cp1252 decoding, got {type(val).__name__}: {repr(val)}"
+        assert val == "hello\u00adworld"
+
+    def test_fetchmany_returns_str_for_high_byte_values(self, db_connection, cursor):
+        """fetchmany() returns str for high bytes with default SQL_C_WCHAR."""
+        for i in range(5):
+            cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES ({i}, CHAR(173))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME}")
+        rows = cursor.fetchmany(5)
+
+        for row in rows:
+            assert isinstance(
+                row[0], str
+            ), f"Expected str from fetchmany with default SQL_C_WCHAR: {repr(row[0])}"
+            assert row[0] == "\u00ad"
+
+    def test_fetchall_returns_str_for_high_byte_values(self, db_connection, cursor):
+        """fetchall() returns str for high bytes with default SQL_C_WCHAR."""
+        for i in range(5):
+            cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES ({i}, CHAR(173))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME}")
+        rows = cursor.fetchall()
+
+        for row in rows:
+            assert isinstance(
+                row[0], str
+            ), f"Expected str from fetchall with default SQL_C_WCHAR: {repr(row[0])}"
+            assert row[0] == "\u00ad"
+
+    def test_nvarchar_unaffected_by_varchar_decoding_issue(self, db_connection, cursor):
+        """NVARCHAR columns use SQL_WCHAR (UTF-16LE) and are not affected.
+
+        The issue only affects VARCHAR (SQL_CHAR) columns where the server's
+        native encoding (CP-1252) doesn't match the default UTF-8 decoding.
+        """
+        cursor.execute(f"DROP TABLE IF EXISTS {self.TABLE_NAME}")
+        cursor.execute(f"CREATE TABLE {self.TABLE_NAME} (id INT PRIMARY KEY, data NVARCHAR(256))")
+        # NCHAR(173) = U+00AD SOFT HYPHEN, stored as UTF-16 natively
+        cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, NCHAR(173))")
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        val = row[0]
+
+        assert isinstance(
+            val, str
+        ), f"NVARCHAR should always return str, got {type(val).__name__}: {repr(val)}"
+        assert val == "\u00ad"
+
+    def test_cp1252_specific_characters_round_trip(self, db_connection, cursor):
+        """CP-1252 has characters not in Latin-1: smart quotes, euro sign, etc.
+
+        Byte values like 0x80 (€), 0x93 (\u201c), 0x94 (\u201d), 0x96 (\u2013) are
+        Windows-specific and have no Latin-1 equivalent.
+        """
+        db_connection.setdecoding(SQL_CHAR, encoding="cp1252")
+
+        # CP-1252 specific mappings: byte -> Unicode codepoint
+        cp1252_specials = {
+            0x80: "\u20ac",  # € Euro sign
+            0x85: "\u2026",  # … Horizontal ellipsis
+            0x93: "\u201c",  # " Left double quotation mark
+            0x94: "\u201d",  # " Right double quotation mark
+            0x96: "\u2013",  # – En dash
+            0x97: "\u2014",  # — Em dash
+            0x99: "\u2122",  # ™ Trade mark sign
+        }
+
+        for byte_val, expected_char in cp1252_specials.items():
+            cursor.execute(
+                f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES ({byte_val}, CHAR({byte_val}))"
+            )
+        db_connection.commit()
+
+        cursor.execute(f"SELECT id, data FROM {self.TABLE_NAME} ORDER BY id")
+        rows = cursor.fetchall()
+
+        for row in rows:
+            byte_val, data = row[0], row[1]
+            expected = cp1252_specials[byte_val]
+            assert isinstance(
+                data, str
+            ), f"Byte 0x{byte_val:02X}: expected str, got {type(data).__name__}"
+            assert (
+                data == expected
+            ), f"Byte 0x{byte_val:02X}: expected {repr(expected)}, got {repr(data)}"
+
+    def test_switching_decoding_mid_session(self, db_connection, cursor):
+        """Demonstrates switching between SQL_C_WCHAR (default) and SQL_C_CHAR + cp1252/utf-8.
+
+        First fetch with default SQL_C_WCHAR returns str, then we switch to
+        explicit SQL_C_CHAR + cp1252 and the same data still returns str.
+        Finally we switch to SQL_C_CHAR + utf-8: with the issue #531 fix this
+        also returns str on Windows (the SQL_C_CHAR fetch is internally
+        upgraded to SQL_C_WCHAR for lossless UTF-16 conversion).
+        """
+        cursor.execute(f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, CHAR(173))")
+        db_connection.commit()
+
+        # First fetch: default SQL_C_WCHAR → str
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        assert isinstance(row[0], str), "Expected str with default SQL_C_WCHAR"
+        assert row[0] == "\u00ad"
+
+        # Switch to cp1252 (auto-detects SQL_C_CHAR)
+        db_connection.setdecoding(SQL_CHAR, encoding="cp1252")
+
+        # Second fetch: cp1252 + SQL_C_CHAR → str (cp1252 can decode byte 0xAD)
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        assert isinstance(row[0], str), "Expected str with cp1252"
+        assert row[0] == "\u00ad"
+
+        # Switch to explicit utf-8 (auto-detects SQL_C_CHAR)
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-8")
+
+        # Third fetch: utf-8 + SQL_C_CHAR → str (issue #531 fix upgrades to
+        # SQL_C_WCHAR internally on Windows; on Linux/macOS the driver already
+        # returns UTF-8). Either way, the user gets a correct Python str.
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        assert isinstance(
+            row[0], str
+        ), "Expected str with explicit SQL_C_CHAR + utf-8 (issue #531 fix)"
+        assert row[0] == "\u00ad"
+
+    def test_multiple_cp1252_bytes_in_single_row(self, db_connection, cursor):
+        """A VARCHAR value with multiple CP-1252 high bytes all decode correctly."""
+        db_connection.setdecoding(SQL_CHAR, encoding="cp1252")
+
+        # Build a string with euro sign + en dash + smart quotes: €–""
+        cursor.execute(
+            f"INSERT INTO {self.TABLE_NAME} (id, data) VALUES (1, "
+            f"CHAR(128) + CHAR(150) + CHAR(147) + CHAR(148))"
+        )
+        db_connection.commit()
+
+        cursor.execute(f"SELECT data FROM {self.TABLE_NAME} WHERE id = 1")
+        row = cursor.fetchone()
+        val = row[0]
+
+        assert isinstance(val, str)
+        assert val == "\u20ac\u2013\u201c\u201d", f"Expected €–\u201c\u201d, got {repr(val)}"
+
+
+# ====================================================================================
+# ISSUE #531 — VARCHAR with UTF-8 COLLATION DECODING TESTS
+# ====================================================================================
+# Validates the fix for https://github.com/microsoft/mssql-python/issues/531
+# ("Decoding VARCHAR with UTF-8 collations fails").
+#
+# Background:
+#   On Windows, when the user requests setdecoding(SQL_CHAR, "utf-8", SQL_C_CHAR),
+#   the SQL Server ODBC driver pre-converts VARCHAR data to the server's ANSI
+#   code page (CP1252) before returning bytes. UTF-8 collation columns and any
+#   non-ASCII data become '?' substitutions — unrecoverable on the Python side.
+#
+# Fix:
+#   Two complementary changes:
+#     1. Default ctype for SQL_CHAR is now SQL_C_WCHAR (utf-16le) — the driver
+#        does lossless UTF-16 conversion regardless of column collation.
+#     2. On Windows, when the user explicitly requests SQL_C_CHAR + utf-8, the
+#        fetch is internally upgraded to SQL_C_WCHAR so the user's intent
+#        ("give me UTF-8-decodable data") is honored without lossy ACP
+#        conversion. Linux/macOS unchanged (driver already returns UTF-8).
+#
+# Requires SQL Server 2019+ for the Latin1_General_100_CI_AS_SC_UTF8 collation.
+# ====================================================================================
+
+
+class TestIssue531Utf8CollationVarchar:
+    """Round-trip Unicode strings through a VARCHAR column with UTF-8 collation."""
+
+    TABLE_NAME = "test_issue_531_utf8_collation"
+    UTF8_COLLATION = "Latin1_General_100_CI_AS_SC_UTF8"
+
+    UNICODE_TEST_CASES = [
+        ("ASCII", "Hello World"),
+        ("German", "Gr\u00fc\u00dfe"),  # Grüße
+        ("Chinese", "\u4f60\u597d\u4e16\u754c"),  # 你好世界
+        ("Japanese", "\u3053\u3093\u306b\u3061\u306f"),  # こんにちは
+        ("Russian", "\u041f\u0440\u0438\u0432\u0435\u0442"),  # Привет
+        ("Mixed", "Hello \u4e16\u754c"),  # Hello 世界
+        ("Emoji", "\U0001f600\U0001f603\U0001f604\U0001f601"),  # 😀😃😄😁
+    ]
+
+    @pytest.fixture(autouse=True)
+    def setup_table(self, db_connection, cursor):
+        """Create a VARCHAR column with UTF-8 collation; skip if unsupported."""
+        # Reset decoding to defaults before each test (db_connection is module-scoped).
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-16le", ctype=SQL_WCHAR)
+        db_connection.setdecoding(SQL_WCHAR, encoding="utf-16le", ctype=SQL_WCHAR)
+        db_connection.setencoding(encoding="utf-16le", ctype=SQL_WCHAR)
+
+        cursor.execute(f"DROP TABLE IF EXISTS {self.TABLE_NAME}")
+        try:
+            cursor.execute(f"""
+                CREATE TABLE {self.TABLE_NAME} (
+                    id INT PRIMARY KEY,
+                    varchar_data  VARCHAR(100) COLLATE {self.UTF8_COLLATION},
+                    nvarchar_data NVARCHAR(100)
+                )
+                """)
+            db_connection.commit()
+        except Exception as exc:
+            pytest.skip(f"UTF-8 collation '{self.UTF8_COLLATION}' not supported: {exc}")
+
+        # Pre-populate test data once per test (cheap, simplifies assertions).
+        for i, (_, txt) in enumerate(self.UNICODE_TEST_CASES):
+            cursor.execute(
+                f"INSERT INTO {self.TABLE_NAME} (id, varchar_data, nvarchar_data) "
+                f"VALUES (?, ?, ?)",
+                i + 1,
+                txt,
+                txt,
+            )
+        db_connection.commit()
+
+        yield
+
+        try:
+            cursor.execute(f"DROP TABLE IF EXISTS {self.TABLE_NAME}")
+            db_connection.commit()
+        except Exception:
+            pass
+
+    def _fetch_all_rows(self, cursor):
+        cursor.execute(f"SELECT id, varchar_data, nvarchar_data FROM {self.TABLE_NAME} ORDER BY id")
+        return cursor.fetchall()
+
+    def test_default_settings_round_trip_unicode(self, db_connection, cursor):
+        """With default decoding, VARCHAR(UTF-8 collation) returns correct str
+        for every Unicode test case (ASCII, German, Chinese, Japanese, Russian,
+        Mixed, Emoji). This is the primary repro from issue #531.
+        """
+        rows = self._fetch_all_rows(cursor)
+        assert len(rows) == len(self.UNICODE_TEST_CASES)
+
+        failures = []
+        for (name, original), row in zip(self.UNICODE_TEST_CASES, rows):
+            varchar_val = row[1]
+            nvarchar_val = row[2]
+            if not isinstance(varchar_val, str) or varchar_val != original:
+                failures.append(f"{name}: VARCHAR expected {original!r}, got {varchar_val!r}")
+            if not isinstance(nvarchar_val, str) or nvarchar_val != original:
+                failures.append(f"{name}: NVARCHAR expected {original!r}, got {nvarchar_val!r}")
+
+        assert not failures, "Default-settings round-trip failed:\n" + "\n".join(failures)
+
+    def test_user_override_utf8_sql_c_char_round_trip(self, db_connection, cursor):
+        """The exact reproducer from issue #531: user calls
+        setdecoding(SQL_CHAR, encoding='utf-8', ctype=SQL_CHAR).
+
+        On Windows the fix internally upgrades this to SQL_C_WCHAR so the
+        driver does lossless UTF-16 conversion. On Linux/macOS the driver
+        already returns UTF-8 from SQL_C_CHAR. Either way the user gets a
+        correct Python str — no '?' substitution, no raw bytes.
+        """
+        db_connection.setencoding(encoding="utf-8", ctype=SQL_CHAR)
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-8", ctype=SQL_CHAR)
+        # Keep SQL_WCHAR/encoding defaults for NVARCHAR.
+        db_connection.setencoding(encoding="utf-16le", ctype=SQL_WCHAR)
+        db_connection.setdecoding(SQL_WCHAR, encoding="utf-16le", ctype=SQL_WCHAR)
+
+        rows = self._fetch_all_rows(cursor)
+        assert len(rows) == len(self.UNICODE_TEST_CASES)
+
+        failures = []
+        for (name, original), row in zip(self.UNICODE_TEST_CASES, rows):
+            varchar_val = row[1]
+            nvarchar_val = row[2]
+            if not isinstance(varchar_val, str) or varchar_val != original:
+                failures.append(f"{name}: VARCHAR expected {original!r}, got {varchar_val!r}")
+            if not isinstance(nvarchar_val, str) or nvarchar_val != original:
+                failures.append(f"{name}: NVARCHAR expected {original!r}, got {nvarchar_val!r}")
+
+        assert (
+            not failures
+        ), "Issue #531 user-override (SQL_C_CHAR + utf-8) round-trip failed:\n" + "\n".join(
+            failures
+        )
+
+    def test_fetchone_utf8_sql_c_char_chinese(self, db_connection, cursor):
+        """Spot-check fetchone() path (uses SQLGetData) returns correct
+        Unicode for SQL_C_CHAR + utf-8 on a UTF-8 collation column.
+        """
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-8", ctype=SQL_CHAR)
+
+        cursor.execute(f"SELECT varchar_data FROM {self.TABLE_NAME} WHERE id = 3")  # Chinese
+        row = cursor.fetchone()
+        assert row is not None
+        assert isinstance(row[0], str)
+        assert row[0] == "\u4f60\u597d\u4e16\u754c"
+
+    def test_fetchmany_utf8_sql_c_char_emoji(self, db_connection, cursor):
+        """Spot-check fetchmany() path (uses bound columns / batch fetch)
+        returns correct Unicode for SQL_C_CHAR + utf-8.
+        """
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-8", ctype=SQL_CHAR)
+
+        cursor.execute(
+            f"SELECT id, varchar_data FROM {self.TABLE_NAME} " f"WHERE id IN (1, 7) ORDER BY id"
+        )
+        rows = cursor.fetchmany(10)
+        assert len(rows) == 2
+        assert rows[0][1] == "Hello World"
+        assert isinstance(rows[1][1], str)
+        assert rows[1][1] == "\U0001f600\U0001f603\U0001f604\U0001f601"
+
+    def test_fetchall_utf8_sql_c_char_all_cases(self, db_connection, cursor):
+        """Spot-check fetchall() path (uses bound columns / batch fetch)
+        returns correct Unicode for SQL_C_CHAR + utf-8 across all cases.
+        """
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-8", ctype=SQL_CHAR)
+
+        cursor.execute(f"SELECT id, varchar_data FROM {self.TABLE_NAME} ORDER BY id")
+        rows = cursor.fetchall()
+        assert len(rows) == len(self.UNICODE_TEST_CASES)
+        for (_, original), row in zip(self.UNICODE_TEST_CASES, rows):
+            assert isinstance(row[1], str)
+            assert row[1] == original
+
+
+@pytest.mark.parametrize("fetch_method", ["fetchone", "fetchmany", "fetchall"])
+@pytest.mark.parametrize(
+    "sql_type, ctype, encoding",
+    [
+        ("NVARCHAR(MAX)", SQL_WCHAR, "utf-16le"),
+        ("VARCHAR(MAX)", SQL_WCHAR, "utf-16le"),
+        ("VARCHAR(MAX)", SQL_CHAR, "utf-8"),
+    ],
+    ids=["nvarchar-wide", "varchar-wide", "varchar-narrow"],
+)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        "",
+        "\x00",
+        "\x00\x00",
+        "\x00A",
+        "A\x00",
+        "A\x00B",
+        "A" * 4094 + "\x00B",
+        "\U0001f600" * 4096 + "\x00",
+        "A" * 4094 + "\U0001f600\x00" + "B" * 4096,
+        "A" * 4093 + "\U0001f600\x00" + "B" * 4097,
+        "A" * 4095 + "\U0001f600\x00" + "B" * 4095,
+        ("\x00" * 4094 + "\U0001f600") * 3 + "\x00\x00",
+    ],
+    ids=[
+        "null",
+        "empty",
+        "nul",
+        "two-nuls",
+        "leading",
+        "trailing",
+        "embedded",
+        "chunk-nul",
+        "multi-chunk",
+        "surrogate-boundary",
+        "surrogate-before-boundary",
+        "surrogate-after-boundary",
+        "nul-surrogate-boundaries",
+    ],
+)
+def test_lob_preserves_payload_nuls(
+    db_connection, fetch_method, sql_type, ctype, encoding, payload
+):
+    """ODBC's terminator is not part of the reported payload byte length."""
+    char_settings = db_connection.getdecoding(SQL_CHAR)
+    wide_settings = db_connection.getdecoding(SQL_WCHAR)
+    try:
+        db_connection.setdecoding(SQL_CHAR, encoding=encoding, ctype=ctype)
+        db_connection.setdecoding(SQL_WCHAR, encoding="utf-16le", ctype=SQL_WCHAR)
+        with db_connection.cursor() as cur:
+            cur.execute(
+                f"SELECT CAST(? COLLATE Latin1_General_100_CI_AS_SC_UTF8 AS {sql_type})",
+                payload,
+            )
+            if fetch_method == "fetchone":
+                actual = cur.fetchone()[0]
+            elif fetch_method == "fetchmany":
+                actual = cur.fetchmany(1)[0][0]
+            else:
+                actual = cur.fetchall()[0][0]
+            assert actual == payload
+    finally:
+        db_connection.setdecoding(SQL_CHAR, **char_settings)
+        db_connection.setdecoding(SQL_WCHAR, **wide_settings)
+
+
+class TestIssue531CoverageGaps:
+    """Targeted coverage for the new CHAR-via-WCHAR / LOB / boundary branches
+    introduced for issue #531 (review feedback)."""
+
+    UTF8_COLLATION = "Latin1_General_100_CI_AS_SC_UTF8"
+
+    @pytest.fixture(autouse=True)
+    def reset_decoding(self, db_connection):
+        """Ensure default decoding settings before each test (db_connection
+        is module-scoped and other classes mutate it)."""
+        db_connection.setdecoding(SQL_CHAR, encoding="utf-16le", ctype=SQL_WCHAR)
+        db_connection.setdecoding(SQL_WCHAR, encoding="utf-16le", ctype=SQL_WCHAR)
+        db_connection.setencoding(encoding="utf-16le", ctype=SQL_WCHAR)
+        yield
+
+    def test_fetchone_null_and_empty_varchar(self, cursor):
+        """Covers null/empty arms in the new CHAR-via-WCHAR block."""
+        cursor.execute("SELECT CAST(NULL AS VARCHAR(10)), CAST('' AS VARCHAR(10))")
+        row = cursor.fetchone()
+        assert row is not None
+        assert row[0] is None
+        assert row[1] == ""
+
+    def test_fetchone_varchar_max_and_nvarchar_max_50k_unicode(self, db_connection, cursor):
+        """Exercises wide-char LOB streaming in ProcessChar / SQLGetData_wrap.
+        Large LOBs deterministically surface SQL_NO_TOTAL on the first chunk."""
+        payload = "caf\u00e9 \u00ad " * 6250  # ~50k chars, includes non-ASCII (é, soft hyphen)
+        table = "#t_issue531_lob_max"
+        try:
+            cursor.execute(
+                f"CREATE TABLE {table} ("
+                f"  v VARCHAR(MAX) COLLATE {self.UTF8_COLLATION},"
+                f"  n NVARCHAR(MAX))"
+            )
+        except Exception as exc:
+            pytest.skip(f"UTF-8 collation '{self.UTF8_COLLATION}' not supported: {exc}")
+        try:
+            cursor.execute(f"INSERT INTO {table} VALUES (?, ?)", payload, payload)
+            cursor.execute(f"SELECT v, n FROM {table}")
+            row = cursor.fetchone()
+            assert row is not None
+            assert row[0] == payload
+            assert row[1] == payload
+        finally:
+            try:
+                cursor.execute(f"DROP TABLE {table}")
+            except Exception:
+                pass
+
+    def test_fetchone_text_column_sql_no_total(self, cursor):
+        """Legacy TEXT LOB deterministically returns SQL_NO_TOTAL on the first
+        chunk — cheapest way to actually exercise that branch."""
+        table = "#t_issue531_text"
+        cursor.execute(f"CREATE TABLE {table} (v TEXT)")
+        try:
+            payload = "A" * 100_000
+            cursor.execute(f"INSERT INTO {table} VALUES (?)", payload)
+            cursor.execute(f"SELECT v FROM {table}")
+            row = cursor.fetchone()
+            assert row is not None
+            assert row[0] == payload
+        finally:
+            try:
+                cursor.execute(f"DROP TABLE {table}")
+            except Exception:
+                pass
+
+    def test_fetchall_varchar_n_utf8_collation_non_bmp_boundary(self, cursor):
+        """Catches off-by-one in the wide-char path with a non-BMP character
+        on a VARCHAR(N) column at the size boundary."""
+        table = "#t_issue531_boundary"
+        try:
+            cursor.execute(f"CREATE TABLE {table} (v VARCHAR(4) COLLATE {self.UTF8_COLLATION})")
+        except Exception as exc:
+            pytest.skip(f"UTF-8 collation '{self.UTF8_COLLATION}' not supported: {exc}")
+        try:
+            cursor.execute(f"INSERT INTO {table} VALUES (N'\U0001f600')")
+            cursor.execute(f"SELECT v FROM {table}")
+            rows = cursor.fetchall()
+            assert len(rows) == 1
+            assert rows[0][0] == "\U0001f600"
+        finally:
+            try:
+                cursor.execute(f"DROP TABLE {table}")
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

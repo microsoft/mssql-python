@@ -9,12 +9,13 @@ import sys
 import threading
 import types
 import weakref
+from typing import Optional, TYPE_CHECKING
 
 # Import settings from helpers module
 from .helpers import Settings, get_settings, _settings, _settings_lock
 
 # Driver version
-__version__ = "1.5.0"
+__version__ = "1.19.0"
 
 # Exceptions
 # https://www.python.org/dev/peps/pep-0249/#exceptions
@@ -53,6 +54,12 @@ from .type import (
 # Connection Objects
 from .db_connection import connect, Connection
 
+# Token provider protocol (structural type for the token_provider= parameter)
+from .connection import TokenProvider
+
+# Retry policy for transient failures at connect() time (the retry_policy= parameter)
+from .retry import RetryPolicy
+
 # Connection String Handling
 from .connection_string_parser import _ConnectionStringParser
 from .connection_string_builder import _ConnectionStringBuilder
@@ -61,7 +68,12 @@ from .connection_string_builder import _ConnectionStringBuilder
 from .cursor import Cursor
 
 # Row Objects
-from .row import Row
+from .row import Row, RowMapping
+from .table_valued_parameter import TableValuedParameter
+
+if TYPE_CHECKING:
+    from .json import Json
+    from .vector import Vector, OutputParameter, InputOutputParameter
 
 # Logging Configuration (Simplified single-level DEBUG system)
 from .logging import logger, setup_logging, driver_logger
@@ -72,18 +84,32 @@ from .constants import ConstantsDDBC, GetInfoConstants, get_info_constants
 # Pooling
 from .pooling import PoolingManager
 
+# ODBC provider selection
+from .odbc_provider import ProviderManager
+
+
+def get_native_provider_info() -> dict[str, object]:
+    """Return the selected native provider for diagnostics.
+
+    Reports the provider ``id``, package ``version``, resolved ``driver_path``,
+    the ``package`` that ships its native binaries, selection ``source``, and
+    whether the choice is ``frozen`` (loaded and no longer changeable).
+    """
+    return ProviderManager.get_info()
+
+
 # Global registry for tracking active connections (using weak references)
-_active_connections = weakref.WeakSet()
+_active_connections: weakref.WeakSet[Connection] = weakref.WeakSet()
 _connections_lock = threading.Lock()
 
 
-def _register_connection(conn):
+def _register_connection(conn: Connection) -> None:
     """Register a connection for cleanup before shutdown."""
     with _connections_lock:
         _active_connections.add(conn)
 
 
-def _cleanup_connections():
+def _cleanup_connections() -> None:
     """
     Cleanup function called by atexit to close all active connections.
 
@@ -161,6 +187,13 @@ from .constants import (  # noqa: F401
     SQL_TYPE_TIMESTAMP,
     SQL_GUID,
     SQL_XML,
+    # SQL Server-specific type constants (pyodbc parity)
+    SQL_SS_TIME2,
+    SQL_SS_XML,
+    SQL_SS_JSON,
+    SQL_JSON,
+    SQL_SS_VARIANT,
+    SQL_SS_VECTOR,
     # Connection attribute constants
     SQL_ATTR_ACCESS_MODE,
     SQL_ATTR_CONNECTION_TIMEOUT,
@@ -168,6 +201,16 @@ from .constants import (  # noqa: F401
     SQL_ATTR_LOGIN_TIMEOUT,
     SQL_ATTR_PACKET_SIZE,
     SQL_ATTR_TXN_ISOLATION,
+    SQL_TXN_ISOLATION_LEVEL,
+    SQL_COPT_SS_REGISTERED_APPLICATION,
+    SQL_REGISTERED_APPLICATION_UNKNOWN,
+    SQL_REGISTERED_APPLICATION_PYTHON,
+    SQL_REGISTERED_APPLICATION_PYTHON_DJANGO,
+    SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY,
+    # Legacy statement options
+    SQL_ROWSET_SIZE,
+    SQL_CONCURRENCY,
+    SQL_ROW_NUMBER,
     # Transaction isolation levels
     SQL_TXN_READ_UNCOMMITTED,
     SQL_TXN_READ_COMMITTED,
@@ -194,9 +237,6 @@ from .constants import (  # noqa: F401
     SQL_IDENTIFIER_CASE,
     SQL_IDENTIFIER_QUOTE_CHAR,
     SQL_SPECIAL_CHARACTERS,
-    SQL_SQL92_ENTRY_SQL,
-    SQL_SQL92_INTERMEDIATE_SQL,
-    SQL_SQL92_FULL_SQL,
     SQL_SUBQUERIES,
     SQL_EXPRESSIONS_IN_ORDERBY,
     SQL_CORRELATION_NAME,
@@ -217,10 +257,10 @@ from .constants import (  # noqa: F401
     SQL_TXN_ISOLATION_OPTION,
     SQL_DEFAULT_TXN_ISOLATION,
     SQL_MULTIPLE_ACTIVE_TXN,
-    SQL_TXN_ISOLATION_LEVEL,
     SQL_NUMERIC_FUNCTIONS,
     SQL_STRING_FUNCTIONS,
     SQL_DATETIME_FUNCTIONS,
+    SQL_TIMEDATE_FUNCTIONS,
     SQL_SYSTEM_FUNCTIONS,
     SQL_CONVERT_FUNCTIONS,
     SQL_LIKE_ESCAPE_CLAUSE,
@@ -262,9 +302,6 @@ from .constants import (  # noqa: F401
     SQL_SCROLL_OPTIONS,
     SQL_SCROLL_CONCURRENCY,
     SQL_FETCH_DIRECTION,
-    SQL_ROWSET_SIZE,
-    SQL_CONCURRENCY,
-    SQL_ROW_NUMBER,
     SQL_STATIC_SENSITIVITY,
     SQL_BATCH_SUPPORT,
     SQL_BATCH_ROW_COUNT,
@@ -287,13 +324,27 @@ from .constants import (  # noqa: F401
     SQL_QUALIFIER_USAGE,
     SQL_TIMEDATE_ADD_INTERVALS,
     SQL_TIMEDATE_DIFF_INTERVALS,
+    # SQLGetInfo return values (not information types)
     SQL_IC_UPPER,
     SQL_IC_LOWER,
     SQL_IC_SENSITIVE,
     SQL_IC_MIXED,
+    SQL_SC_SQL92_ENTRY,
+    SQL_SC_FIPS127_2_TRANSITIONAL,
+    SQL_SC_SQL92_INTERMEDIATE,
+    SQL_SC_SQL92_FULL,
+    # Deprecated legacy values, not SQL conformance flags
+    SQL_SQL92_ENTRY_SQL,
+    SQL_SQL92_INTERMEDIATE_SQL,
+    SQL_SQL92_FULL_SQL,
 )
 
 __all__ = [
+    "Vector",
+    "OutputParameter",
+    "InputOutputParameter",
+    "SQL_SS_VECTOR",
+    "TableValuedParameter",
     # Exception classes
     "Warning",
     "Error",
@@ -322,8 +373,12 @@ __all__ = [
     # Connection and cursor classes
     "connect",
     "Connection",
+    "TokenProvider",
     "Cursor",
     "Row",
+    "RowMapping",
+    # Retry policy
+    "RetryPolicy",
     # Settings
     "Settings",
     "get_settings",
@@ -369,6 +424,13 @@ __all__ = [
     "SQL_TYPE_TIMESTAMP",
     "SQL_GUID",
     "SQL_XML",
+    # SQL Server-specific type constants (pyodbc parity)
+    "SQL_SS_TIME2",
+    "SQL_SS_XML",
+    "SQL_SS_JSON",
+    "SQL_JSON",
+    "Json",
+    "SQL_SS_VARIANT",
     # Connection attribute constants
     "SQL_ATTR_ACCESS_MODE",
     "SQL_ATTR_CONNECTION_TIMEOUT",
@@ -376,6 +438,16 @@ __all__ = [
     "SQL_ATTR_LOGIN_TIMEOUT",
     "SQL_ATTR_PACKET_SIZE",
     "SQL_ATTR_TXN_ISOLATION",
+    "SQL_TXN_ISOLATION_LEVEL",
+    "SQL_COPT_SS_REGISTERED_APPLICATION",
+    "SQL_REGISTERED_APPLICATION_UNKNOWN",
+    "SQL_REGISTERED_APPLICATION_PYTHON",
+    "SQL_REGISTERED_APPLICATION_PYTHON_DJANGO",
+    "SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY",
+    # Legacy statement options
+    "SQL_ROWSET_SIZE",
+    "SQL_CONCURRENCY",
+    "SQL_ROW_NUMBER",
     # Transaction isolation levels
     "SQL_TXN_READ_UNCOMMITTED",
     "SQL_TXN_READ_COMMITTED",
@@ -402,9 +474,6 @@ __all__ = [
     "SQL_IDENTIFIER_CASE",
     "SQL_IDENTIFIER_QUOTE_CHAR",
     "SQL_SPECIAL_CHARACTERS",
-    "SQL_SQL92_ENTRY_SQL",
-    "SQL_SQL92_INTERMEDIATE_SQL",
-    "SQL_SQL92_FULL_SQL",
     "SQL_SUBQUERIES",
     "SQL_EXPRESSIONS_IN_ORDERBY",
     "SQL_CORRELATION_NAME",
@@ -425,10 +494,10 @@ __all__ = [
     "SQL_TXN_ISOLATION_OPTION",
     "SQL_DEFAULT_TXN_ISOLATION",
     "SQL_MULTIPLE_ACTIVE_TXN",
-    "SQL_TXN_ISOLATION_LEVEL",
     "SQL_NUMERIC_FUNCTIONS",
     "SQL_STRING_FUNCTIONS",
     "SQL_DATETIME_FUNCTIONS",
+    "SQL_TIMEDATE_FUNCTIONS",
     "SQL_SYSTEM_FUNCTIONS",
     "SQL_CONVERT_FUNCTIONS",
     "SQL_LIKE_ESCAPE_CLAUSE",
@@ -470,9 +539,6 @@ __all__ = [
     "SQL_SCROLL_OPTIONS",
     "SQL_SCROLL_CONCURRENCY",
     "SQL_FETCH_DIRECTION",
-    "SQL_ROWSET_SIZE",
-    "SQL_CONCURRENCY",
-    "SQL_ROW_NUMBER",
     "SQL_STATIC_SENSITIVITY",
     "SQL_BATCH_SUPPORT",
     "SQL_BATCH_ROW_COUNT",
@@ -495,10 +561,19 @@ __all__ = [
     "SQL_QUALIFIER_USAGE",
     "SQL_TIMEDATE_ADD_INTERVALS",
     "SQL_TIMEDATE_DIFF_INTERVALS",
+    # SQLGetInfo return values (not information types)
     "SQL_IC_UPPER",
     "SQL_IC_LOWER",
     "SQL_IC_SENSITIVE",
     "SQL_IC_MIXED",
+    "SQL_SC_SQL92_ENTRY",
+    "SQL_SC_FIPS127_2_TRANSITIONAL",
+    "SQL_SC_SQL92_INTERMEDIATE",
+    "SQL_SC_SQL92_FULL",
+    # Deprecated legacy values, not SQL conformance flags
+    "SQL_SQL92_ENTRY_SQL",
+    "SQL_SQL92_INTERMEDIATE_SQL",
+    "SQL_SQL92_FULL_SQL",
     # API level globals
     "apilevel",
     "paramstyle",
@@ -506,6 +581,9 @@ __all__ = [
     # Module properties
     "lowercase",
     "native_uuid",
+    "native_provider",
+    # Native provider diagnostics
+    "get_native_provider_info",
 ]
 
 
@@ -532,7 +610,7 @@ def pooling(max_size: int = 100, idle_timeout: int = 600, enabled: bool = True) 
 _original_module_setattr = sys.modules[__name__].__setattr__
 
 
-def _custom_setattr(name, value):
+def _custom_setattr(name: str, value: object) -> None:
     if name == "lowercase":
         with _settings_lock:
             _settings.lowercase = bool(value)
@@ -543,11 +621,34 @@ def _custom_setattr(name, value):
 
 
 # Replace the module's __setattr__ with our custom version
-sys.modules[__name__].__setattr__ = _custom_setattr
+setattr(sys.modules[__name__], "__setattr__", _custom_setattr)
 
 
-# Create a custom module class that uses properties instead of __setattr__
+_VALUE_EXPORTS = {
+    "json": "json",
+    "Json": "json",
+    "vector": "vector",
+    "Vector": "vector",
+    "OutputParameter": "vector",
+    "InputOutputParameter": "vector",
+}
+
+
 class _MSSQLModule(types.ModuleType):
+    def __getattr__(self, name: str) -> object:
+        module_name = _VALUE_EXPORTS.get(name)
+        if module_name is None:
+            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+        from importlib import import_module
+
+        module = import_module(f".{module_name}", self.__name__)
+        value = module if name == module_name else getattr(module, name)
+        setattr(self, name, value)
+        return value
+
+    def __dir__(self) -> list[str]:
+        return sorted(set(super().__dir__()).union(_VALUE_EXPORTS))
+
     @property
     def lowercase(self) -> bool:
         """Get the lowercase setting."""
@@ -579,6 +680,21 @@ class _MSSQLModule(types.ModuleType):
         with _settings_lock:
             _settings.native_uuid = value
 
+    @property
+    def native_provider(self) -> str:
+        """Get the native ODBC provider that will be (or was) loaded.
+
+        Honored only when set before the first connection; a later change is
+        ignored with a warning. The ``MSSQL_PYTHON_NATIVE_PROVIDER`` environment
+        variable takes precedence over this property.
+        """
+        return ProviderManager.effective()
+
+    @native_provider.setter
+    def native_provider(self, value: Optional[str]) -> None:
+        """Set the native ODBC provider selection (or None to clear)."""
+        ProviderManager.set_property(value)
+
 
 # Replace the current module with our custom module class
 old_module: types.ModuleType = sys.modules[__name__]
@@ -598,3 +714,7 @@ sys.modules[__name__] = new_module
 # Initialize property values
 lowercase: bool = _settings.lowercase
 native_uuid: bool = _settings.native_uuid
+
+from ._query_operation import _initialize_native_runtime
+
+_initialize_native_runtime()

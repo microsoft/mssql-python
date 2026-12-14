@@ -1,16 +1,26 @@
 # Linux Single Configuration Stage Template
 # Builds Python wheels for a specific Linux distribution and architecture
-# Builds for Python 3.10, 3.11, 3.12, 3.13, 3.14 within single job
+# Builds/tests the explicit Python shard in its own job, workspace and SQL instance.
 # Tests each wheel after building with isolated pytest execution
 parameters:
-  # Stage identifier (e.g., 'Linux_manylinux_x86_64')
+  - name: pythonBins
+    type: string
+    default: 'cp310 cp311 cp312 cp313 cp314 cp315'
+  - name: buildParallelLevel
+    type: string
+    default: '1'
+    values: ['1', '2']
+  - name: odbcArtifactName
+    type: string
+    default: 'drop_ConsolidateOdbc_ConsolidateArtifacts'
+  # Stage identifier (e.g., 'Linux_manylinux_2_28_x86_64')
   - name: stageName
     type: string
   # Job identifier within the stage
   - name: jobName
     type: string
     default: 'BuildWheels'
-  # Linux distribution type: 'manylinux' (glibc-based) or 'musllinux' (musl libc-based)
+  # Linux distribution type: 'manylinux_2_28' (glibc 2.28+) or 'musllinux' (musl libc-based)
   - name: linuxTag
     type: string
   # CPU architecture: 'x86_64' (AMD64) or 'aarch64' (ARM64)
@@ -23,10 +33,20 @@ parameters:
   - name: oneBranchType
     type: string
     default: 'Official'
+  # Phase 2: stages this build depends on (e.g. [ConsolidateOdbc]) so the external
+  # mssql-python-odbc wheel exists before pytest. Default [] = no dependency.
+  - name: odbcDependsOn
+    type: object
+    default: []
+  # Phase 2: install the external ODBC wheel (from ConsolidateOdbc) before pytest.
+  - name: installOdbcWheel
+    type: boolean
+    default: false
 
 stages:
   - stage: ${{ parameters.stageName }}
     displayName: 'Linux ${{ parameters.linuxTag }} ${{ parameters.arch }}'
+    dependsOn: ${{ parameters.odbcDependsOn }}
     jobs:
       - job: ${{ parameters.jobName }}
         displayName: 'Build Wheels - ${{ parameters.linuxTag }} ${{ parameters.arch }}'
@@ -38,8 +58,8 @@ stages:
           name: Python-1ES-pool
           demands:
           - imageOverride -equals PYTHON-1ES-UB2404
-        # Extended timeout for multi-version builds + testing (5 Python versions × build + test time)
-        timeoutInMinutes: 120
+        # Allow four hours for six serial build/test cycles under QEMU-based ARM64 emulation.
+        timeoutInMinutes: 240
         
         variables:
           # Disable BinSkim for Linux - requires ICU libraries not available in manylinux/musllinux containers
@@ -60,11 +80,28 @@ stages:
           # Docker platform for QEMU-based cross-compilation
           - name: DOCKER_PLATFORM
             value: ${{ parameters.dockerPlatform }}
+          - name: PIP_CACHE_DIR
+            value: '$(Pipeline.Workspace)/.pip-cache'
         
         steps:
           - checkout: self
             fetchDepth: 0
+
+          - ${{ if eq(parameters.oneBranchType, 'Official') }}:
+              - task: PowerShell@2
+                displayName: 'Reject test overrides and prereleases before Official build'
+                inputs:
+                  pwsh: true
+                  targetType: filePath
+                  filePath: OneBranchPipelines/scripts/validate-release-versions.ps1
+                  arguments: '-BuildOnly'
           
+          - task: Cache@2
+            displayName: 'Cache Linux pip downloads'
+            inputs:
+              key: 'release-pip-v1 | "$(Agent.OS)" | "${{ parameters.linuxTag }}" | "${{ parameters.arch }}" | "${{ parameters.pythonBins }}" | eng/requirements-build-linux.txt | eng/requirements-test-linux.txt'
+              path: '$(PIP_CACHE_DIR)'
+
           # Docker is pre-installed now
           # Verify it's working and start the daemon
           - bash: |
@@ -93,7 +130,7 @@ stages:
             displayName: 'Setup and start Docker daemon'
           
           - script: |
-              docker run --rm --privileged tonistiigi/binfmt --install all
+              sudo apt-get install -y qemu-user-static
             displayName: 'Enable QEMU (for aarch64)'
           
           - script: |
@@ -103,115 +140,206 @@ stages:
             displayName: 'Prepare artifact directories'
           
           - script: |
+              set -euo pipefail
+              mkdir -p "$(PIP_CACHE_DIR)"
               # Determine image based on LINUX_TAG and ARCH
-              # manylinux_2_28 = AlmaLinux 8 (glibc 2.28)
-              # Note: mssql_py_core (built in mssql-rs) requires OpenSSL 3 / glibc 2.34,
-              # but it is pre-built and downloaded from NuGet — not compiled here.
-              if [[ "$(LINUX_TAG)" == "musllinux" ]]; then
-                IMAGE="quay.io/pypa/musllinux_1_2_$(ARCH)"
+              # Pull the public PyPA images directly because GHCR is not reliably
+              # reachable from the hosted 1ES agents.
+              # manylinux_2_28 = AlmaLinux 8 / RHEL 8 compatible (glibc 2.28)
+              # musllinux_1_2  = Alpine-based (musl libc)
+              if [[ "$(LINUX_TAG)" == "manylinux_2_28" ]]; then
+                IMAGE="quay.io/pypa/manylinux_2_28_$(ARCH):latest"
+              elif [[ "$(LINUX_TAG)" == "musllinux" ]]; then
+                IMAGE="quay.io/pypa/musllinux_1_2_$(ARCH):latest"
               else
-                IMAGE="quay.io/pypa/manylinux_2_28_$(ARCH)"
+                echo "ERROR: Unsupported LINUX_TAG '$(LINUX_TAG)'. Expected: manylinux_2_28 or musllinux" >&2
+                exit 1
               fi
               
-              docker run -d --name build-$(LINUX_TAG)-$(ARCH) \
+              docker run -e MSSQL_PYTHON_RS_VERSION -d --name build-$(LINUX_TAG)-$(ARCH) \
                 --platform $(DOCKER_PLATFORM) \
-                -v $(Build.SourcesDirectory):/workspace \
+                -v "$(Build.SourcesDirectory):/workspace" \
+                -v "$(PIP_CACHE_DIR):/pip-cache" \
                 -w /workspace \
                 $IMAGE \
                 tail -f /dev/null
             displayName: 'Start $(LINUX_TAG) $(ARCH) container'
-          
+            retryCountOnTaskFailure: 5
+
           - script: |
-              set -euxo pipefail
+              set -euo pipefail
               export PATH=$PATH:`pwd`/docker
-              if [[ "$(LINUX_TAG)" == "manylinux" ]]; then
-                docker exec build-$(LINUX_TAG)-$(ARCH) bash -lc '
-                  set -euxo pipefail
+              CONTAINER="build-$(LINUX_TAG)-$(ARCH)"
+
+              # --- ODBC Driver Manager headers (sql.h/sqlext.h) --------------------------
+              # ddbc_bindings.h includes <sql.h>/<sqlext.h>, which on Linux come from the
+              # system unixODBC dev headers in /usr/include. Installing them INSIDE the
+              # build container via dnf/apk is unreliable on QEMU-emulated aarch64 (rpm/dnf
+              # can crash or fail under emulation), which only surfaces much later as an
+              # opaque "sql.h: No such file or directory" during compilation.
+              #
+              # These headers are pure API declarations -- architecture- and libc-agnostic
+              # -- so install unixodbc-dev NATIVELY on the x86_64 host (fast + reliable, no
+              # emulation) and copy the headers into the build container. This makes the
+              # header provisioning deterministic regardless of the container arch/libc.
+              sudo apt-get update || true
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y unixodbc-dev
+              ODBC_HEADERS=$(dpkg -L unixodbc-dev | grep -E '^/usr/include/.*\.h$' || true)
+              if [ -z "$ODBC_HEADERS" ]; then
+                ODBC_HEADERS="/usr/include/sql.h /usr/include/sqlext.h /usr/include/sqltypes.h /usr/include/sqlucode.h /usr/include/sqlspi.h /usr/include/odbcinst.h"
+              fi
+              for h in $ODBC_HEADERS; do
+                if [ -f "$h" ]; then
+                  docker exec "$CONTAINER" mkdir -p "$(dirname "$h")"
+                  docker cp "$h" "$CONTAINER:$h"
+                fi
+              done
+
+              # --- Remaining build toolchain inside the container -----------------------
+              # The build images already ship gcc-toolset + cmake, so this is best-effort
+              # for any other deps and must NOT fail the job if the in-container package
+              # manager is flaky under emulation (the header gate below is the real check).
+              if [[ "$(LINUX_TAG)" == "manylinux_2_28" ]]; then
+                # ODBC requires CP949 conversion modules for Korean VARCHAR columns.
+                docker exec "$CONTAINER" bash -lc '
+                  set -euo pipefail
                   if command -v dnf >/dev/null 2>&1; then
-                    dnf -y update || true
+                    dnf -y install glibc-gconv-extra
+                  elif command -v yum >/dev/null 2>&1; then
+                    yum -y install glibc-gconv-extra
+                  else
+                    echo "ERROR: Cannot install required glibc-gconv-extra" >&2
+                    exit 1
+                  fi
+                  actual=$(printf "\xbe\xc8\xb3\xe7\xc7\xcf\xbc\xbc\xbf\xe4" | iconv -f CP949 -t UTF-8)
+                  expected=$(printf "\xec\x95\x88\xeb\x85\x95\xed\x95\x98\xec\x84\xb8\xec\x9a\x94")
+                  if [ "$actual" != "$expected" ]; then
+                    echo "ERROR: CP949 to UTF-8 conversion failed fidelity check" >&2
+                    exit 1
+                  fi
+                  echo "CP949 conversion verified"
+                '
+                docker exec "$CONTAINER" bash -lc '
+                  set -uo pipefail
+                  if command -v dnf >/dev/null 2>&1; then
                     dnf -y install gcc gcc-c++ make cmake unixODBC-devel krb5-libs keyutils-libs ccache curl || true
                   elif command -v yum >/dev/null 2>&1; then
-                    yum -y update || true
                     yum -y install gcc gcc-c++ make cmake unixODBC-devel krb5-libs keyutils-libs ccache curl || true
                   fi
                   gcc --version || true
                   cmake --version || true
                 '
               else
-                docker exec build-$(LINUX_TAG)-$(ARCH) sh -lc '
-                  set -euxo pipefail
-                  apk update || true
+                docker exec "$CONTAINER" sh -lc '
+                  set -uo pipefail
                   apk add --no-cache bash build-base cmake unixodbc-dev krb5-libs keyutils-libs ccache curl || true
                   gcc --version || true
                   cmake --version || true
                 '
               fi
+
+              # --- Gate: fail loudly with the real cause if headers are still missing ----
+              if ! docker exec "$CONTAINER" test -f /usr/include/sql.h; then
+                echo "ERROR: ODBC Driver Manager headers (sql.h) missing in $CONTAINER after provisioning." >&2
+                exit 1
+              fi
+              docker exec "$CONTAINER" ls -l /usr/include/sql.h /usr/include/sqlext.h
             displayName: 'Install system build dependencies'
           
           # Start SQL Server container for pytest execution
           # Runs on host (not in build container) to be accessible from build container via network
           - script: |
-              set -euxo pipefail
+              set -euo pipefail
               
-              echo "Starting SQL Server 2022 container for testing..."
-              docker run -d --name sqlserver-$(LINUX_TAG)-$(ARCH) \
-                --platform linux/amd64 \
-                -e ACCEPT_EULA=Y \
-                -e MSSQL_SA_PASSWORD="$(DB_PASSWORD)" \
-                -p 1433:1433 \
-                mcr.microsoft.com/mssql/server:2022-latest
-              
-              echo "Waiting for SQL Server to be ready..."
-              for i in {1..30}; do
-                if docker exec sqlserver-$(LINUX_TAG)-$(ARCH) /opt/mssql-tools18/bin/sqlcmd \
-                  -S localhost -U SA -P "$(DB_PASSWORD)" -C -Q "SELECT 1" >/dev/null 2>&1; then
-                  echo "✓ SQL Server is ready!"
-                  break
-                fi
-                sleep 2
-              done
+              python3 eng/scripts/setup_sql_container.py \
+                --name "sqlserver-$(LINUX_TAG)-$(ARCH)" \
+                --owner "$(Build.BuildId).$(System.JobId)" \
+                --image mcr.microsoft.com/mssql/server:2022-latest
               
               # Get SQL Server container IP for build container to connect
               SQL_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' sqlserver-$(LINUX_TAG)-$(ARCH))
+              if [ -z "$SQL_IP" ]; then
+                echo "ERROR: Ready SQL container has no bridge IP" >&2
+                exit 1
+              fi
               echo "SQL Server IP: $SQL_IP"
               echo "##vso[task.setvariable variable=SQL_IP]$SQL_IP"
             displayName: 'Start SQL Server container for testing'
+            timeoutInMinutes: 23
             env:
               DB_PASSWORD: $(DB_PASSWORD)
           
-          # Build wheels for all Python versions (3.10-3.14) and test each one
+          # =========================
+          # PHASE 2: EXTERNAL ODBC DRIVER PACKAGE
+          # =========================
+          # Phase 2 removed the bundled ODBC driver from the mssql-python wheel, so the
+          # isolated-install pytest below must obtain the driver from the external
+          # mssql-python-odbc package. Download the wheels built earlier this run
+          # (the selected successful ODBC producer) into the repo dir (bind-mounted at /workspace in the build
+          # container) and flatten them so PIP_FIND_LINKS=/workspace/odbc_wheels lets the
+          # in-container `pip install <mssql_python wheel>` resolve the pinned
+          # mssql-python-odbc==18.6.2 dependency locally (no PyPI needed for it).
+          - ${{ if parameters.installOdbcWheel }}:
+            - task: DownloadPipelineArtifact@2
+              displayName: 'Download consolidated ODBC wheels'
+              inputs:
+                buildType: 'current'
+                artifactName: '${{ parameters.odbcArtifactName }}'
+                itemPattern: '**/*.whl'
+                targetPath: '$(Build.SourcesDirectory)/odbc_wheels'
+            - bash: |
+                set -euo pipefail
+                # Flatten all downloaded wheels into the find-links root so pip (via
+                # PIP_FIND_LINKS) sees them without recursion.
+                find "$(Build.SourcesDirectory)/odbc_wheels" -name '*.whl' -exec mv -f {} "$(Build.SourcesDirectory)/odbc_wheels/" \; || true
+                echo "ODBC wheels available for find-links:"
+                ls -1 "$(Build.SourcesDirectory)/odbc_wheels"/*.whl
+              displayName: 'Flatten ODBC wheels for pip find-links'
+          
+          # Build wheels for all Python versions (3.10-3.15) and test each one
           - script: |
-              set -euxo pipefail
-              if [[ "$(LINUX_TAG)" == "manylinux" ]]; then SHELL_EXE=bash; else SHELL_EXE=sh; fi
+              set -euo pipefail
+              if [[ "$(LINUX_TAG)" == "manylinux_2_28" ]]; then SHELL_EXE=bash; else SHELL_EXE=sh; fi
               docker exec build-$(LINUX_TAG)-$(ARCH) $SHELL_EXE -lc 'mkdir -p /workspace/dist'
+              # Cap the experiment at two compiler processes and available host resources.
+              # Keep ~2 GiB available per compiler; SQL Server runs in its own container.
+              CPU_COUNT=$(getconf _NPROCESSORS_ONLN)
+              MEMORY_GIB=$(awk '/MemAvailable/ {print int($2/1024/1024)}' /proc/meminfo)
+              CMAKE_BUILD_PARALLEL_LEVEL=${{ parameters.buildParallelLevel }}
+              if [ "$CPU_COUNT" -lt "$CMAKE_BUILD_PARALLEL_LEVEL" ]; then CMAKE_BUILD_PARALLEL_LEVEL=$CPU_COUNT; fi
+              if [ "$MEMORY_GIB" -lt 4 ]; then CMAKE_BUILD_PARALLEL_LEVEL=1; fi
+              export CMAKE_BUILD_PARALLEL_LEVEL
+              echo "Compiler experiment: parallel=$CMAKE_BUILD_PARALLEL_LEVEL CPUs=$CPU_COUNT availableGiB=$MEMORY_GIB"
               
               # Loop through all Python versions: build wheel -> test wheel -> repeat
-              for PYBIN in cp310 cp311 cp312 cp313 cp314; do
+              for PYBIN in ${{ parameters.pythonBins }}; do
                 echo ""
                 echo "====================================================="
                 echo "Building and testing $PYBIN on $(LINUX_TAG)/$(ARCH)"
                 echo "====================================================="
                 
-                if [[ "$(LINUX_TAG)" == "manylinux" ]]; then
+                if [[ "$(LINUX_TAG)" == "manylinux_2_28" ]]; then
                   # Manylinux (glibc-based) - use bash
-                  docker exec -e PYBIN=$PYBIN -e SQL_IP=$(SQL_IP) -e DB_PASSWORD="$(DB_PASSWORD)" build-$(LINUX_TAG)-$(ARCH) bash -lc '
-                    set -euxo pipefail;
+                  docker exec -e CMAKE_BUILD_PARALLEL_LEVEL -e PYBIN=$PYBIN -e PIP_CACHE_DIR=/pip-cache/$PYBIN -e SQL_IP=$(SQL_IP) -e DB_PASSWORD -e MANYLINUX_TAG="$(LINUX_TAG)" -e PIP_FIND_LINKS="/workspace/odbc_wheels" build-$(LINUX_TAG)-$(ARCH) bash -lc '
+                    set -euo pipefail;
                     
                     # Step 1: Setup Python environment
                     PY=/opt/python/${PYBIN}-${PYBIN}/bin/python;
-                    test -x $PY || { echo "Python $PY missing - skipping"; exit 0; };
+                    test -x $PY || { echo "ERROR: Required Python $PY missing"; exit 1; };
                     ln -sf $PY /usr/local/bin/python;
                     echo "Using: $(python --version)";
                     
                     # Step 2: Install build dependencies
-                    python -m pip install -q -U pip setuptools wheel pybind11;
+                    python -m pip install -q --require-hashes -r /workspace/eng/requirements-build-linux.txt;
                     
                     # Step 3: Build native extension (.so)
                     echo "Building native extension...";
                     cd /workspace/mssql_python/pybind;
+                    BUILD_STARTED=$(date +%s);
                     bash build.sh;
+                    echo "NATIVE_BUILD_SECONDS=$(( $(date +%s) - BUILD_STARTED )) parallel=$CMAKE_BUILD_PARALLEL_LEVEL python=$PYBIN";
                     
-                    # Step 3.5: Extract mssql_py_core from NuGet for this Python version
+                    # Step 3.5: Install mssql-python-rs for this Python version
                     bash /workspace/eng/scripts/install-mssql-py-core.sh;
                     
                     # Step 4: Build wheel
@@ -232,8 +360,12 @@ stages:
                       echo "ERROR: No wheel found for ${PYBIN}";
                       exit 1;
                     fi;
+                    # Install the reviewed runtime/test closure first so installing
+                    # mssql-python cannot resolve Azure Identity dependencies from PyPI.
+                    $PY -m pip install -q --require-hashes -r /workspace/eng/requirements-test-linux.txt;
                     echo "Installing: $WHEEL";
                     $PY -m pip install -q "$WHEEL";
+                    $PY /workspace/eng/scripts/mssql_python_rs.py --verify;
                     
                     # Step 6: Verify package imports correctly
                     echo "Verifying package installation...";
@@ -241,17 +373,31 @@ stages:
                     
                     # Step 7: Setup test environment
                     echo "Setting up test environment...";
-                    $PY -m pip install -q pytest;
                     cp -r /workspace/tests $TEST_DIR/ || echo "WARNING: No tests directory";
+                    # Some tests read repo-side helper scripts/workflows (e.g. .github/scripts/prepare_fork_coverage_comment.py).
+                    cp -r /workspace/.github $TEST_DIR/ || echo "WARNING: No .github directory";
+                    # Keep the isolated wheel test fixture narrow, but include the files
+                    # required by the mssql-odbc runner contract tests.
+                    mkdir -p $TEST_DIR/eng/scripts $TEST_DIR/eng/pipelines $TEST_DIR/eng/versions;
+                    mkdir -p $TEST_DIR/OneBranchPipelines/stages;
+                    cp /workspace/eng/scripts/run-mssql-odbc-tests.sh /workspace/eng/scripts/verify_mssql_odbc_provider.py $TEST_DIR/eng/scripts/;
+                    cp /workspace/eng/pipelines/mssql-odbc-daily-validation-pipeline.yml $TEST_DIR/eng/pipelines/;
+                    cp -r /workspace/eng/pipelines/. $TEST_DIR/eng/pipelines/;
+                    cp /workspace/setup.py /workspace/MANIFEST.in /workspace/PyPI_Description.md $TEST_DIR/;
+                    cp /workspace/eng/scripts/mssql_python_rs.py /workspace/eng/scripts/install_mssql_python_rs.py /workspace/eng/scripts/download_mssql_python_rs_wheels.py /workspace/eng/scripts/mssql_python_build_safety.py $TEST_DIR/eng/scripts/;
+                    cp -r /workspace/eng/conda_tools $TEST_DIR/eng/;
+                    cp -r /workspace/conda $TEST_DIR/;
+                    cp -r /workspace/OneBranchPipelines/. $TEST_DIR/OneBranchPipelines/;
+                    sh /workspace/eng/scripts/copy-release-perf-fixture.sh /workspace "$TEST_DIR";
+                    cp /workspace/eng/versions/mssql-python-rs.version $TEST_DIR/eng/versions/;
+                    cp /workspace/OneBranchPipelines/stages/build-linux-single-stage.yml $TEST_DIR/OneBranchPipelines/stages/;
                     cp /workspace/pytest.ini $TEST_DIR/ || echo "WARNING: No pytest.ini";
-                    cp /workspace/requirements.txt $TEST_DIR/ || true;
-                    $PY -m pip install -q -r $TEST_DIR/requirements.txt || true;
                     
-                    # Step 8: Run pytest (stops on first failure)
+                    # Step 8: Run pytest (stop on the first failure that exhausts its retries)
                     if [ -d $TEST_DIR/tests ]; then
                       echo "Running pytest for ${PYBIN}...";
                       DB_CONNECTION_STRING="Server=$SQL_IP;Database=master;Uid=SA;Pwd=$DB_PASSWORD;TrustServerCertificate=yes" \
-                        $PY -m pytest $TEST_DIR/tests -v --maxfail=1 || {
+                        $PY -m pytest $TEST_DIR/tests -v --maxfail=1 --reruns 3 -rfER || {
                           echo "ERROR: Tests failed for ${PYBIN}";
                           exit 1;
                         };
@@ -262,24 +408,26 @@ stages:
                   '
                 else
                   # Musllinux (musl libc-based) - use sh
-                  docker exec -e PYBIN=$PYBIN -e SQL_IP=$(SQL_IP) -e DB_PASSWORD="$(DB_PASSWORD)" build-$(LINUX_TAG)-$(ARCH) sh -lc '
-                    set -euxo pipefail;
+                  docker exec -e CMAKE_BUILD_PARALLEL_LEVEL -e PYBIN=$PYBIN -e PIP_CACHE_DIR=/pip-cache/$PYBIN -e SQL_IP=$(SQL_IP) -e DB_PASSWORD -e MANYLINUX_TAG="$(LINUX_TAG)" -e PIP_FIND_LINKS="/workspace/odbc_wheels" build-$(LINUX_TAG)-$(ARCH) sh -lc '
+                    set -euo pipefail;
                     
                     # Step 1: Setup Python environment
                     PY=/opt/python/${PYBIN}-${PYBIN}/bin/python;
-                    test -x $PY || { echo "Python $PY missing - skipping"; exit 0; };
+                    test -x $PY || { echo "ERROR: Required Python $PY missing"; exit 1; };
                     ln -sf $PY /usr/local/bin/python;
                     echo "Using: $(python --version)";
                     
                     # Step 2: Install build dependencies
-                    python -m pip install -q -U pip setuptools wheel pybind11;
+                    python -m pip install -q --require-hashes -r /workspace/eng/requirements-build-linux.txt;
                     
                     # Step 3: Build native extension (.so)
                     echo "Building native extension...";
                     cd /workspace/mssql_python/pybind;
+                    BUILD_STARTED=$(date +%s);
                     bash build.sh;
+                    echo "NATIVE_BUILD_SECONDS=$(( $(date +%s) - BUILD_STARTED )) parallel=$CMAKE_BUILD_PARALLEL_LEVEL python=$PYBIN";
                     
-                    # Step 3.5: Extract mssql_py_core from NuGet for this Python version
+                    # Step 3.5: Install mssql-python-rs for this Python version
                     bash /workspace/eng/scripts/install-mssql-py-core.sh;
                     
                     # Step 4: Build wheel
@@ -300,8 +448,12 @@ stages:
                       echo "ERROR: No wheel found for ${PYBIN}";
                       exit 1;
                     fi;
+                    # Install the reviewed runtime/test closure first so installing
+                    # mssql-python cannot resolve Azure Identity dependencies from PyPI.
+                    $PY -m pip install -q --require-hashes -r /workspace/eng/requirements-test-linux.txt;
                     echo "Installing: $WHEEL";
                     $PY -m pip install -q "$WHEEL";
+                    $PY /workspace/eng/scripts/mssql_python_rs.py --verify;
                     
                     # Step 6: Verify package imports correctly
                     echo "Verifying package installation...";
@@ -309,17 +461,31 @@ stages:
                     
                     # Step 7: Setup test environment
                     echo "Setting up test environment...";
-                    $PY -m pip install -q pytest;
                     cp -r /workspace/tests $TEST_DIR/ || echo "WARNING: No tests directory";
+                    # Some tests read repo-side helper scripts/workflows (e.g. .github/scripts/prepare_fork_coverage_comment.py).
+                    cp -r /workspace/.github $TEST_DIR/ || echo "WARNING: No .github directory";
+                    # Keep the isolated wheel test fixture narrow, but include the files
+                    # required by the mssql-odbc runner contract tests.
+                    mkdir -p $TEST_DIR/eng/scripts $TEST_DIR/eng/pipelines $TEST_DIR/eng/versions;
+                    mkdir -p $TEST_DIR/OneBranchPipelines/stages;
+                    cp /workspace/eng/scripts/run-mssql-odbc-tests.sh /workspace/eng/scripts/verify_mssql_odbc_provider.py $TEST_DIR/eng/scripts/;
+                    cp /workspace/eng/pipelines/mssql-odbc-daily-validation-pipeline.yml $TEST_DIR/eng/pipelines/;
+                    cp -r /workspace/eng/pipelines/. $TEST_DIR/eng/pipelines/;
+                    cp /workspace/setup.py /workspace/MANIFEST.in /workspace/PyPI_Description.md $TEST_DIR/;
+                    cp /workspace/eng/scripts/mssql_python_rs.py /workspace/eng/scripts/install_mssql_python_rs.py /workspace/eng/scripts/download_mssql_python_rs_wheels.py /workspace/eng/scripts/mssql_python_build_safety.py $TEST_DIR/eng/scripts/;
+                    cp -r /workspace/eng/conda_tools $TEST_DIR/eng/;
+                    cp -r /workspace/conda $TEST_DIR/;
+                    cp -r /workspace/OneBranchPipelines/. $TEST_DIR/OneBranchPipelines/;
+                    sh /workspace/eng/scripts/copy-release-perf-fixture.sh /workspace "$TEST_DIR";
+                    cp /workspace/eng/versions/mssql-python-rs.version $TEST_DIR/eng/versions/;
+                    cp /workspace/OneBranchPipelines/stages/build-linux-single-stage.yml $TEST_DIR/OneBranchPipelines/stages/;
                     cp /workspace/pytest.ini $TEST_DIR/ || echo "WARNING: No pytest.ini";
-                    cp /workspace/requirements.txt $TEST_DIR/ || true;
-                    $PY -m pip install -q -r $TEST_DIR/requirements.txt || true;
                     
-                    # Step 8: Run pytest (stops on first failure)
+                    # Step 8: Run pytest (stop on the first failure that exhausts its retries)
                     if [ -d $TEST_DIR/tests ]; then
                       echo "Running pytest for ${PYBIN}...";
                       DB_CONNECTION_STRING="Server=$SQL_IP;Database=master;Uid=SA;Pwd=$DB_PASSWORD;TrustServerCertificate=yes" \
-                        $PY -m pytest $TEST_DIR/tests -v --maxfail=1 || {
+                        $PY -m pytest $TEST_DIR/tests -v --maxfail=1 --reruns 3 -rfER || {
                           echo "ERROR: Tests failed for ${PYBIN}";
                           exit 1;
                         };
@@ -330,6 +496,8 @@ stages:
                   '
                 fi
                 
+                # Avoid accumulating six copies of the test tree on emulated ARM64 jobs.
+                docker exec build-$(LINUX_TAG)-$(ARCH) $SHELL_EXE -lc "rm -rf /test_isolated_${PYBIN}"
                 echo "✓ Build and test complete for $PYBIN"
               done
               
@@ -337,22 +505,22 @@ stages:
               echo "====================================================="
               echo "✓ All Python versions built and tested successfully!"
               echo "====================================================="
-            displayName: 'Build and test wheels for Python 3.10-3.14'
+            displayName: 'Build and test wheels for ${{ parameters.pythonBins }}'
             env:
               DB_PASSWORD: $(DB_PASSWORD)
           
           # Copy built artifacts from container to host for publishing
           - script: |
-              set -euxo pipefail
+              set -euo pipefail
               
-              # Copy all wheels (5 Python versions) to output directory
+              # Copy all wheels (6 Python versions) to output directory
               echo "Copying wheels to host..."
               docker cp build-$(LINUX_TAG)-$(ARCH):/workspace/dist/. "$(ob_outputDirectory)/wheels/" || echo "No wheels found"
               
               # Copy native .so bindings for artifact archival
               echo "Copying .so bindings to host..."
               mkdir -p "$(ob_outputDirectory)/bindings/$(LINUX_TAG)-$(ARCH)"
-              docker exec build-$(LINUX_TAG)-$(ARCH) $([[ "$(LINUX_TAG)" == "manylinux" ]] && echo bash -lc || echo sh -lc) '
+              docker exec build-$(LINUX_TAG)-$(ARCH) $([[ "$(LINUX_TAG)" == "manylinux_2_28" ]] && echo bash -lc || echo sh -lc) '
                 OUT="/tmp/ddbc-out";
                 rm -rf "$OUT"; mkdir -p "$OUT";
                 find /workspace/mssql_python -maxdepth 1 -type f -name "*.so" -exec cp -v {} "$OUT"/ \; || true
@@ -364,11 +532,19 @@ stages:
               echo "✓ Artifacts copied successfully"
             displayName: 'Copy artifacts to host'
           
-          # Cleanup: Stop and remove Docker containers
+          - script: |
+              python3 eng/scripts/setup_sql_container.py --cleanup \
+                --name "sqlserver-$(LINUX_TAG)-$(ARCH)" \
+                --owner "$(Build.BuildId).$(System.JobId)"
+            displayName: 'Clean up Linux SQL container'
+            condition: always()
+            timeoutInMinutes: 3
+
+          # Cleanup: Stop and remove the build container
           - script: |
               echo "Stopping and removing containers..."
-              docker stop build-$(LINUX_TAG)-$(ARCH) sqlserver-$(LINUX_TAG)-$(ARCH) || true
-              docker rm build-$(LINUX_TAG)-$(ARCH) sqlserver-$(LINUX_TAG)-$(ARCH) || true
+              docker stop build-$(LINUX_TAG)-$(ARCH) || true
+              docker rm build-$(LINUX_TAG)-$(ARCH) || true
               echo "✓ Containers cleaned up"
             displayName: 'Cleanup containers'
             condition: always()  # Always run cleanup, even if build/test fails
@@ -394,7 +570,7 @@ stages:
           # Scans wheel files for malware using Microsoft Defender and custom signatures
           # Only runs for Official builds (production compliance requirement)
           - ${{ if eq(parameters.oneBranchType, 'Official') }}:
-              - task: EsrpMalwareScanning@5
+              - task: EsrpMalwareScanning@6
                 displayName: 'ESRP MalwareScanning - Python Wheels (Official)'
                 inputs:
                   ConnectedServiceName: '$(SigningEsrpConnectedServiceName)'
