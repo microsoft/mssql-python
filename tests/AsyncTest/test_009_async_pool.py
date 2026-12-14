@@ -671,8 +671,9 @@ async def test_concurrent_close_returns_one_reusable_lease(async_connection_stri
 class GatedNativeOperation:
     """Native awaitable whose cancellation settlement blocks until released."""
 
-    def __init__(self, cursor):
+    def __init__(self, cursor, failure=None):
         self.cursor = cursor
+        self.failure = failure
         self.started = asyncio.Event()
         self.settling = asyncio.Event()
         self.release = asyncio.Event()
@@ -686,9 +687,16 @@ class GatedNativeOperation:
         self.started.set()
         await asyncio.Event().wait()
 
-    async def _cancel_and_settle(self):
+    def _cancel_and_settle(self):
+        if self.failure == "hook":
+            raise RuntimeError("native recovery could not start")
+        return self._settle()
+
+    async def _settle(self):
         self.settling.set()
         await self.release.wait()
+        if self.failure is not None:
+            raise RuntimeError("native recovery failed")
         self.settled = True
 
 
@@ -696,8 +704,8 @@ class SettlingNativeCursor:
     description = [("old_value", int, None, None, None, None, True)]
     rowcount = -1
 
-    def __init__(self):
-        self.operation = GatedNativeOperation(self)
+    def __init__(self, failure=None):
+        self.operation = GatedNativeOperation(self, failure)
 
     def execute(self, *_args, **_kwargs):
         return self.operation
@@ -732,19 +740,7 @@ class SettlingNativeCursor:
 )
 async def test_repeated_cancellation_waits_for_native_settlement(operation, expected_description):
     native = SettlingNativeCursor()
-    cursor = _AsyncCursor(native)
-    cursor._initialize_result_metadata()
-    cursor._record_fetch(cursor._result_generation, 3, False)
-    calls = {
-        "execute": lambda: cursor.execute("SELECT 1"),
-        "executemany": lambda: cursor.executemany("SELECT ?", [(1,)]),
-        "fetchone": cursor.fetchone,
-        "fetchmany": lambda: cursor.fetchmany(2),
-        "fetchall": cursor.fetchall,
-        "nextset": cursor.nextset,
-    }
-    task = asyncio.create_task(calls[operation]())
-    await asyncio.wait_for(native.operation.started.wait(), 1)
+    cursor, task = await _start_settling_operation(native, operation)
 
     task.cancel()
     await asyncio.wait_for(native.operation.settling.wait(), 1)
@@ -758,6 +754,60 @@ async def test_repeated_cancellation_waits_for_native_settlement(operation, expe
         await task
 
     assert native.operation.settled
+    _assert_reconciled(cursor, expected_description)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ("hook", "awaited", "after-second-cancel"))
+@pytest.mark.parametrize(
+    ("operation", "expected_description"),
+    (
+        ("execute", "new_value"),
+        ("executemany", "new_value"),
+        ("fetchone", None),
+        ("fetchmany", None),
+        ("fetchall", None),
+        ("nextset", "new_value"),
+    ),
+)
+async def test_failed_settlement_preserves_cancellation_and_reconciles(
+    operation, expected_description, failure
+):
+    native = SettlingNativeCursor("hook" if failure == "hook" else "settle")
+    cursor, task = await _start_settling_operation(native, operation)
+
+    task.cancel()
+    if failure != "hook":
+        await asyncio.wait_for(native.operation.settling.wait(), 1)
+        native.operation.release.set()
+        if failure == "after-second-cancel":
+            # Settlement fails first, then the caller is cancelled again before resuming.
+            task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not native.operation.settled
+    _assert_reconciled(cursor, expected_description)
+
+
+async def _start_settling_operation(native, operation):
+    cursor = _AsyncCursor(native)
+    cursor._initialize_result_metadata()
+    cursor._record_fetch(cursor._result_generation, 3, False)
+    calls = {
+        "execute": lambda: cursor.execute("SELECT 1"),
+        "executemany": lambda: cursor.executemany("SELECT ?", [(1,)]),
+        "fetchone": cursor.fetchone,
+        "fetchmany": lambda: cursor.fetchmany(2),
+        "fetchall": cursor.fetchall,
+        "nextset": cursor.nextset,
+    }
+    task = asyncio.create_task(calls[operation]())
+    await asyncio.wait_for(native.operation.started.wait(), 1)
+    return cursor, task
+
+
+def _assert_reconciled(cursor, expected_description):
     assert cursor.rowcount == -1
     description = cursor.description
     assert (description[0][0] if description else None) == expected_description
@@ -1020,10 +1070,17 @@ async def test_delayed_error_while_draining_prevents_clean_exit_commit(async_con
 async def test_cancelled_close_stays_closed_and_restores_capacity(async_connection_string):
     pool = _AsyncPool(acquire_timeout=5, cleanup_timeout=5, shutdown_timeout=5, max_size=1)
     connection = await _AsyncConnection.connect(async_connection_string, pool=pool)
+    # An unread result gives close real drain work in flight when it is cancelled.
+    cursor = connection.cursor()
+    await cursor.execute(
+        "SELECT TOP 100000 a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b",
+        use_prepare=False,
+    )
     closing = asyncio.create_task(connection.close())
     await asyncio.sleep(0)
-    closing.cancel()
-    with suppress(asyncio.CancelledError):
+    assert not closing.done()
+    assert closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
         await closing
 
     assert connection.closed

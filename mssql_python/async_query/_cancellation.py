@@ -3,23 +3,37 @@
 import asyncio
 from typing import Any
 
-from .exception_translator import translate_py_core_exceptions
+from ..logging import logger
 
 
 async def settle_cancelled_operation(awaitable: Any) -> None:
-    """Wait for native protocol recovery without letting later cancellation interrupt it."""
+    """Wait for native protocol recovery without letting later cancellation interrupt it.
+
+    Recovery failures are logged rather than raised so the caller's cancellation
+    stays primary; native code retires a session it could not settle.
+    """
     hook = getattr(awaitable, "_cancel_and_settle", None)
     if hook is None:
         return
-    with translate_py_core_exceptions():
+    try:
         settlement = asyncio.ensure_future(hook())
+    except Exception as error:
+        _log_failed_settlement(error)
+        return
     while True:
         try:
-            with translate_py_core_exceptions():
-                await asyncio.shield(settlement)
+            await asyncio.shield(settlement)
             return
         except asyncio.CancelledError:
-            if settlement.done():
-                with translate_py_core_exceptions():
-                    settlement.result()
-                return
+            if not settlement.done():
+                continue
+            if not settlement.cancelled() and settlement.exception() is not None:
+                _log_failed_settlement(settlement.exception())
+            return
+        except Exception as error:
+            _log_failed_settlement(error)
+            return
+
+
+def _log_failed_settlement(error: BaseException | None) -> None:
+    logger.debug("Async cancellation settlement failed: %s", type(error).__name__)
