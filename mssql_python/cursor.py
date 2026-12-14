@@ -639,11 +639,11 @@ class Cursor:
 
     @property
     def json_output(self) -> Literal["text", "objects"]:
-        """JSON result representation; changes take effect on the next execution.
+        """JSON result/output-parameter representation, captured for each execution.
 
         Registered converters (including str and SQL_WVARCHAR fallbacks) take
-        precedence. Object decoding uses json.loads and is not lossless for
-        arbitrary JSON numbers; use text mode when preserving numeric text.
+        precedence for result columns only. Object decoding uses json.loads and
+        is not lossless for arbitrary numbers; use text mode to preserve numeric text.
         """
         return self._json_output
 
@@ -3911,6 +3911,8 @@ class Cursor:
 
         Returns:
             A pyarrow RecordBatch object containing up to batch_size rows.
+            Vector columns use fixed-size float32 lists with
+            ``mssql.vector.base_type`` field metadata preserving SQL storage.
             Native JSON columns contain large_string text, independent of
             json_output; SQL NULL remains Arrow null.
         """
@@ -3924,12 +3926,10 @@ class Cursor:
     ) -> Optional["pyarrow.RecordBatch"]:
         self._check_closed()  # Check if the cursor is closed
         batch_size = self._validate_native_row_count(batch_size, "batch_size", allow_zero=True)
-        if getattr(self, "_procedure_rows", None) is not None or any(
-            column[1] is _optional_types.vector_type for column in (self.description or ())
-        ):
+        if getattr(self, "_procedure_rows", None) is not None:
             raise NotSupportedError(
-                driver_error="Use row fetch methods for vectors and buffered callproc results",
-                ddbc_error="Arrow vector conversion is not implemented",
+                driver_error="Use row fetch methods for buffered callproc results",
+                ddbc_error="Arrow conversion of buffered procedure results is not supported",
             )
         pa = self._ensure_pyarrow()
 
@@ -4455,6 +4455,8 @@ class Cursor:
                 Row objects from fetchone/fetchmany/fetchall are automatically
                 converted to tuples. Lists and other types are not accepted.
                 Rows must use the same representation throughout the iterable.
+                Vector dimensions must match the destination. Pycore preserves and
+                encodes the source base type; SQL Server handles supported conversions.
 
                 Data Format Requirements:
                 - Each element in the iterable represents one row
@@ -4550,7 +4552,7 @@ class Cursor:
 
         pycore_connection = None
         pycore_cursor = None
-        vector_validation_error: NotSupportedError | None = None
+        vector_validation_error: NotSupportedError | TypeError | ValueError | None = None
 
         def _validated_vector_rows(
             rows: Iterable[tuple[Any, ...]],
@@ -4561,8 +4563,8 @@ class Cursor:
                     from mssql_python.json import _bulkcopy_json_rows
 
                     rows = _bulkcopy_json_rows(rows, mssql_py_core.BulkCopyJson, column_mappings)
-                yield from self._validate_bulkcopy_vectors(rows)
-            except NotSupportedError as error:
+                yield from self._adapt_bulkcopy_vectors(rows, mssql_py_core)
+            except (NotSupportedError, TypeError, ValueError) as error:
                 vector_validation_error = error
                 raise
 
@@ -5158,16 +5160,28 @@ class Cursor:
             raise
 
     @staticmethod
-    def _validate_bulkcopy_vectors(
-        rows: Iterable[tuple[Any, ...]],
+    def _adapt_bulkcopy_vectors(
+        rows: Iterable[tuple[Any, ...]], core: PyCoreModule
     ) -> Iterator[tuple[Any, ...]]:
+        carrier = getattr(core, "BulkCopyVector", None)
         for row in rows:
-            if any(type(value) is _optional_types.vector_type for value in row):
-                raise NotSupportedError(
-                    driver_error="Vector bulk copy requires the developing pycore vector contract",
-                    ddbc_error="No vector serialization is performed by the Python wrapper",
+            vector_type = _optional_types.vector_type
+            if isinstance(row, tuple) and any(type(value) is vector_type for value in row):
+                if carrier is None:
+                    raise NotSupportedError(
+                        driver_error="Vector bulk copy requires a vector-capable pycore build",
+                        ddbc_error="The installed pycore does not expose BulkCopyVector",
+                    )
+                yield tuple(
+                    (
+                        carrier(value.values, value.base_type)
+                        if type(value) is vector_type
+                        else value
+                    )
+                    for value in row
                 )
-            yield row
+            else:
+                yield row
 
     def _next_procedure_result(self) -> bool:
         self._json_decode_indices = ()
@@ -5208,7 +5222,11 @@ class Cursor:
             output parameters with their new values)
 
         Vector outputs use OutputParameter(SQL_SS_VECTOR, dimensions, subtype) or
-        InputOutputParameter(Vector(...)). Results are buffered so output values
+        InputOutputParameter(Vector(...)). JSON outputs use OutputParameter(SQL_JSON,
+        size) or InputOutputParameter(Json(...) or None, size=size), with size in
+        UTF-16 code units. JSON values follow json_output; registered converters
+        apply only to result-set columns. Overflow raises DataError after execution,
+        without retrying the procedure. Results are buffered so output values
         are available on return; fetch methods and nextset() expose those results.
         procname may be 1-3 parts; parts may already be bracket-quoted.
         Use execute() to pass table-valued parameters.
@@ -5223,6 +5241,18 @@ class Cursor:
             if isinstance(parameters, (str, bytes, bytearray)):
                 raise TypeError("parameters must be a sequence of parameter values")
             values = list(parameters) if parameters is not None else []
+            from .vector import OutputParameter
+
+            json_outputs = [
+                (index, value)
+                for index, value in enumerate(values)
+                if isinstance(value, OutputParameter)
+                and value.sql_type == ddbc_sql_const.SQL_SS_JSON.value
+            ]
+            if json_outputs or any(
+                isinstance(value, _optional_types.json_type) for value in values
+            ):
+                self._require_json_provider()
             if any(isinstance(value, TableValuedParameter) for value in values):
                 raise NotSupportedError(
                     "callproc() does not support table-valued parameters",
@@ -5246,6 +5276,20 @@ class Cursor:
                 self._cached_char_ctype,
             )
             self._reset_inputsizes()
+            if json_outputs:
+                if self._execution_json_output == "objects":
+                    from .json import _decode_json
+
+                    for index, _ in json_outputs:
+                        if outputs[index] is not None:
+                            try:
+                                outputs[index] = _decode_json(outputs[index])
+                            except DataError as error:
+                                raise DataError(
+                                    f"{error.driver_error} in output parameter {index + 1}", ""
+                                ) from error
+                for index, parameter in json_outputs:
+                    parameter.value = outputs[index]
             self._procedure_results = deque(results)
             self._next_procedure_result()
             return outputs

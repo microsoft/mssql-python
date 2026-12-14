@@ -77,7 +77,7 @@ def test_dir_lists_lazy_exports_without_loading_them(monkeypatch):
     assert exports.isdisjoint(vars(mssql_python))
 
 
-@pytest.mark.parametrize("first", ["Json", "Vector"])
+@pytest.mark.parametrize("first", ["Json", "Vector", "JsonTVP"])
 def test_optional_value_types_load_independently_on_first_use(first):
     program = """
 import sys
@@ -89,6 +89,8 @@ from mssql_python import ddbc_bindings as bindings
 features = {"mssql_python.json", "mssql_python.vector"}
 assert {"Json", "Vector", "OutputParameter", "InputOutputParameter"} <= set(dir(db))
 bindings._detect_param_types([None, 42, "plain", b"data"])
+plain_table = db.TableValuedParameter("Items", [("id", db.SQL_INTEGER)], [(1,)])
+assert plain_table._validate_row((1,), 0) == (1,)
 assert features.isdisjoint(sys.modules)
 cursor = db.Cursor.__new__(db.Cursor)
 cursor.closed = True
@@ -104,6 +106,17 @@ if sys.argv[2] == "Json":
     Json = db.json.Json
     assert bindings._detect_param_types([Json("{}")])[0].paramSQLType == db.SQL_JSON
     assert "mssql_python.vector" not in sys.modules
+elif sys.argv[2] == "JsonTVP":
+    table = db.TableValuedParameter("Documents", [("doc", db.SQL_JSON)], [(None,)])
+    assert "mssql_python.json" in sys.modules
+    assert "mssql_python.vector" not in sys.modules
+    assert table._validate_row((None,), 0) == (None,)
+    Json = db.json.Json
+    snapshot = Json("{}")
+    assert table._validate_row((snapshot,), 1)[0] is snapshot
+    another = db.TableValuedParameter("Documents", [("doc", db.SQL_JSON)], [(snapshot,)])
+    assert another._validate_row((snapshot,), 0)[0] is snapshot
+    assert bindings._detect_param_types([snapshot])[0].paramSQLType == db.SQL_JSON
 else:
     Vector = cursor._map_data_type(db.SQL_SS_VECTOR)
     assert Vector is db.vector.Vector

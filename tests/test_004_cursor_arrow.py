@@ -1855,6 +1855,157 @@ def _arrow_odbc_pointers():
     return {name: ctypes.c_void_p.from_address(addresses[name]) for name in names}
 
 
+@pytest.mark.parametrize("subtype,limit", [(0, 1998), (1, 3996)], ids=["float32", "float16"])
+@pytest.mark.parametrize(
+    "mode,case",
+    [
+        ("row", "values"),
+        ("row", "null"),
+        ("row", "dimensions"),
+        ("row", "metadata"),
+        ("row", "subtype"),
+        ("row", "length"),
+        ("arrow", "values"),
+        ("arrow", "null"),
+        ("arrow", "dimensions"),
+        ("arrow", "metadata"),
+        ("arrow", "subtype"),
+        ("arrow", "length"),
+        ("pending", "values"),
+        ("pending", "null"),
+    ],
+)
+def test_vector_native_conversion_without_server_vector(conn_str, subtype, limit, mode, case):
+    if not conn_str:
+        pytest.skip("DB_CONNECTION_STRING is not configured")
+    _require_arrow_interposition()
+    _run_arrow_probe(
+        "_vector_native_conversion_probe", str(subtype), str(limit), mode, case, timeout=90
+    )
+
+
+def _vector_native_conversion_probe(subtype, limit, mode, case):
+    import ctypes as c
+    import gc
+
+    from mssql_python import ddbc_bindings
+
+    subtype, limit = int(subtype), int(limit)
+    base_type = ("float32", "float16")[subtype]
+    values = (1.25, -2.5, 0.0) * (limit // 3)
+    assert len(values) == limit
+
+    class VectorResult(c.Structure):
+        _fields_ = [("dimensions", c.c_short), ("subtype", c.c_int), ("data", c.POINTER(c.c_float))]
+
+    callback = c.WINFUNCTYPE if os.name == "nt" else c.CFUNCTYPE
+    ptr, short, ushort = c.c_void_p, c.c_short, c.c_ushort
+    length, size = c.c_ssize_t, c.c_size_t
+    pshort = c.POINTER(short)
+    describe_fn = callback(
+        short, ptr, ushort, ptr, short, pshort, pshort, c.POINTER(size), pshort, pshort
+    )
+    attribute_fn = callback(short, ptr, ushort, ushort, ptr, short, pshort, c.POINTER(length))
+    get_data_fn = callback(short, ptr, ushort, short, ptr, length, c.POINTER(length))
+    payload = (c.c_float * limit)(*values)
+    byte_count = c.sizeof(VectorResult) + c.sizeof(payload)
+    reads = []
+
+    with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn, conn.cursor() as cur:
+        addresses = ddbc_bindings.module._arrow_test_pointer_addresses
+        names = ("SQLDescribeCol_ptr", "SQLColAttribute_ptr", "SQLGetData_ptr")
+        pointers = [ptr.from_address(addresses[name]) for name in names]
+        originals = [pointer.value for pointer in pointers]
+        real_describe, real_attribute, real_get_data = (
+            signature(address)
+            for signature, address in zip((describe_fn, attribute_fn, get_data_fn), originals)
+        )
+
+        @describe_fn
+        def describe(stmt, col, name, capacity, name_len, dtype, width, scale, nullable):
+            rc = real_describe(stmt, col, name, capacity, name_len, dtype, width, scale, nullable)
+            if col == 1 and rc in (0, 1):
+                dtype[0] = -156  # SQL_SS_VECTOR
+                width[0] = byte_count + (1 if case == "metadata" else 0)
+                scale[0] = 2 if case == "subtype" else subtype
+            return rc
+
+        @attribute_fn
+        def attribute(stmt, col, field, chars, capacity, chars_len, numeric):
+            if col == 1 and field == 1006:  # SQL_DESC_SCALE
+                numeric[0] = 2 if case == "subtype" else subtype
+                return 0
+            return real_attribute(stmt, col, field, chars, capacity, chars_len, numeric)
+
+        @get_data_fn
+        def get_data(stmt, col, ctype, target, capacity, indicator):
+            if col != 1 or ctype != 0x4002:  # SQL_C_SS_VECTOR
+                return real_get_data(stmt, col, ctype, target, capacity, indicator)
+            reads.append(capacity)
+            if capacity != byte_count:
+                return -1
+            if case == "null":
+                indicator[0] = -1
+                return 0
+            result = VectorResult.from_address(target)
+            c.memmove(result.data, payload, c.sizeof(payload))
+            if case == "dimensions":
+                result.dimensions += 1
+            indicator[0] = byte_count - 4 if case == "length" else byte_count
+            return 0
+
+        callbacks = (describe, attribute, get_data)
+        try:
+            for pointer, hook in zip(pointers, callbacks):
+                pointer.value = c.cast(hook, ptr).value
+            # Use three-byte UTF-8 characters so the source fits but the Arrow copy does not.
+            cur.execute(
+                "SELECT CAST(0 AS INT) AS embedding, "
+                "REPLICATE(CAST(NCHAR(20013) AS NVARCHAR(MAX)), 56 * 1024 * 1024) AS payload"
+                if mode == "pending"
+                else "SELECT CAST(0 AS INT) AS embedding"
+            )
+            if case in ("metadata", "subtype", "dimensions", "length"):
+                error = {
+                    "metadata": "invalid vector column metadata",
+                    "subtype": "Invalid vector subtype",
+                    "dimensions": "Invalid vector dimensions|inconsistent vector metadata",
+                    "length": "invalid vector length|inconsistent vector metadata",
+                }[case]
+                with pytest.raises(ValueError, match=error):
+                    cur.fetchone() if mode == "row" else cur.arrow_batch(1)
+                assert reads == ([byte_count] if case in ("dimensions", "length") else [])
+            elif mode == "arrow":
+                batch = cur.arrow_batch(1)
+                assert (
+                    batch.schema.field(0).metadata[b"mssql.vector.base_type"] == base_type.encode()
+                )
+                parent = batch.column(0)
+                assert parent.is_null().to_pylist() == [case == "null"]
+                child = parent.values
+                del parent, batch
+                gc.collect()
+                assert child.type == pa.float32() and len(child) == limit
+                if case == "values":
+                    assert tuple(child.to_pylist()) == values
+                assert reads == [byte_count]
+            else:
+                if mode == "pending":
+                    with pytest.raises(RuntimeError, match="row remains pending"):
+                        cur.arrow_batch(8192)
+                    assert reads == [byte_count]
+                row = cur.fetchone()
+                assert cur.fetchone() is None
+                if case == "null":
+                    assert row[0] is None
+                else:
+                    assert (row[0].base_type, row[0].values) == (base_type, values)
+                assert reads == [byte_count]
+        finally:
+            for pointer, original in zip(pointers, originals):
+                pointer.value = original
+
+
 @pytest.mark.parametrize("cancel_result", ["driver", "success_with_info"])
 def test_arrow_reader_cancels_blocked_driver_fetch(cancel_result):
     _require_arrow_interposition()

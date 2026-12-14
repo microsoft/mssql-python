@@ -28,13 +28,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   connection disconnect, including partially rebound batches.
 
 ### Added
+- Preview JSON OUTPUT and INPUT/OUTPUT parameters for synchronous `callproc()`,
+  using explicit UTF-16 output capacities and the execution's `json_output`
+  setting. SQL NULL and wrapper reuse are supported; oversized initial values
+  fail before execution, and output overflow raises `DataError` without retrying
+  or publishing partial JSON values. Requires a qualified JSON-capable
+  `msodbcsql18` preview; vector behavior is unchanged.
 - Preview synchronous native JSON support with immutable `Json(dict | list | str)`
   inputs, `SQL_JSON` / `SQL_SS_JSON` binding, typed NULLs and large-value streaming.
   Text results remain the default; execution-scoped `cursor.json_output="objects"`
   decodes native JSON result metadata, including buffered procedure results.
   Custom converters retain precedence. Requires a qualified JSON-capable classic
-  ODBC provider; shipped binaries are unchanged. Async, bulk, TVP and Arrow JSON
-  support remains deferred.
+  ODBC provider; shipped binaries are unchanged. Synchronous table-valued parameters
+  now accept `Json` or `None` in `SQL_JSON` columns. This preview requires a
+  JSON-TVP-capable `msodbcsql18` provider and a server with native JSON support;
+  the bundled provider does not support this binding. Async execution does not accept `Json`.
 - **AB#50711:** DB-API exceptions now expose optional `native_error` metadata
   alongside `sqlstate` for synchronous ODBC errors. Native numbers come from the
   same diagnostic record as SQLSTATE; zero is retained and unavailable metadata
@@ -47,14 +55,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   validation; unhinted lists keep their existing meanings. Added buffered
   `callproc()` (1-3 part names, optionally bracket-quoted) with
   `OutputParameter(sql_type, size, scale)` / `InputOutputParameter` wrappers;
-  output parameters currently support `SQL_SS_VECTOR`. Buffered `fetchmany()` and
+  output parameters support `SQL_SS_VECTOR` and `SQL_JSON`. Buffered `fetchmany()` and
   `fetchall()` calls use one output-converter snapshot per batch. Procedure calls invalidate
   the previous prepared-query cache even when the procedure fails; overwritten
   non-vector INPUT_OUTPUT values are rejected before binding. FLOAT16 requires
   Microsoft ODBC Driver 18.7.1.1+ (not supplied by the current bundled driver); ODBC
   encodes/decodes FLOAT16 elements and SQL Server converts between base types.
-  Vector bulk copy remains pending pycore's contract,
-  and Arrow vector fetches are not supported.
+
+- FLOAT32/FLOAT16 Arrow fetch using fixed-size float32 lists with SQL base-type
+  metadata. Vector row and Arrow bulk copy require a vector-capable pycore
+  runtime; SQL Server performs any supported conversion to the destination type.
 
 - **AB#48177:** Added explicit `TableValuedParameter(type_name, columns, rows,
   schema=...)` input values. Sync `execute()` streams lists, tuples and iterators
