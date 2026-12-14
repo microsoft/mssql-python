@@ -52,8 +52,7 @@ python benchmarks/bench_async_pool.py --iterations 200 --concurrency 100 \
 
 This is a live SQL workload, so waits include checkout reset and return cleanup.
 It does not isolate the native queue bookkeeping; use the Rust pool tests for
-that. PR validation runs a small configuration on Ubuntu as a smoke check; its
-numbers come from shared hosted agents and are not qualification evidence.
+that.
 
 ## Why Benchmarks?
 - To measure the efficiency of `pyodbc` and `mssql_python` in handling database operations.
