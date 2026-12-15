@@ -1984,7 +1984,7 @@ class Connection:
                 self._conn.clear_output_converters()
         logger.info("Cleared all output converters")
 
-    def execute(self, sql: str, *args: Any) -> Cursor:
+    def execute(self, sql: str, *args: Any, skip_non_query_results: bool = False) -> Cursor:
         """
         Creates a new Cursor object, calls its execute method, and returns the new cursor.
 
@@ -2001,6 +2001,8 @@ class Connection:
         Args:
             sql (str): The SQL query to execute.
             *args: Parameters to be passed to the query.
+            skip_non_query_results: Skip leading zero-column results, preserving their
+                counts in the returned cursor's skipped_rowcounts. Defaults to False.
 
         Returns:
             Cursor: A new cursor with the executed query.
@@ -2021,6 +2023,8 @@ class Connection:
             finally:
                 cursor.close()  # Explicitly release resources
         """
+        if not isinstance(skip_non_query_results, bool):
+            raise TypeError("skip_non_query_results must be a bool")
         cursor = self.cursor()
         try:
             # Add the cursor to our tracking set BEFORE execution
@@ -2028,7 +2032,10 @@ class Connection:
             self._cursors.add(cursor)
 
             # Now execute the query
-            cursor.execute(sql, *args)
+            if skip_non_query_results:
+                cursor.execute(sql, *args, skip_non_query_results=True)
+            else:
+                cursor.execute(sql, *args)
             return cursor
         except Exception:
             # If execution fails, close the cursor to avoid leaking resources
