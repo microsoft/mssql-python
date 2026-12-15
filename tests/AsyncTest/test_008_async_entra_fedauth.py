@@ -504,7 +504,7 @@ async def test_pooled_system_assigned_identity_hit_reuses_session_without_client
     assert len(credentials.instances) == 1
     credential = credentials.instances[0]
     assert credential.name == "ManagedIdentityCredential"
-    assert credential.options == {}
+    assert credential.options == {"_exclude_workload_identity_credential": True}
     assert credential.scopes == ["https://database.windows.net/.default"]
     assert credential.close_calls == 1
 
