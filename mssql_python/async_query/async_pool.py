@@ -6,14 +6,14 @@ cleanup and the canonical pool key; this module only binds that pool to the
 Python connection-string API.
 
 Scope:
-    SQL-password authentication and explicit user-assigned managed identity are
-    pooled. Managed identity needs ``Authentication=ActiveDirectoryMSI``, the
-    identity's client ID in ``UID`` and the trusted tenant passed as
-    ``managed_identity_tenant``; the server's authority must match that tenant
-    before any credential is used, and each physical login acquires its own
-    token. Trusted_Connection=Yes, other Entra modes (including system-assigned
-    managed identity), ``token_provider`` and a nonzero ConnectRetryCount are
-    rejected with ``InterfaceError`` before any I/O. Pooled connections have
+    SQL-password authentication and managed identity are pooled. Managed
+    identity needs ``Authentication=ActiveDirectoryMSI`` and the trusted tenant
+    passed as ``managed_identity_tenant``; omit ``UID`` for system-assigned
+    identity or set it to the client ID for user-assigned identity. The server's
+    authority must match that tenant before any credential is used, and each
+    physical login acquires its own token. Trusted_Connection=Yes, other Entra
+    modes, ``token_provider`` and a nonzero ConnectRetryCount are rejected with
+    ``InterfaceError`` before any I/O. Pooled connections have
     transparent session recovery disabled; an omitted ConnectRetryCount is
     treated as zero. ``mssql_python.pooling(...)`` controls only the sync pool,
     and this pool does not change sync behavior.
@@ -38,9 +38,9 @@ Configuration:
 Keys:
     Connections are reused only between requests whose effective settings
     match: endpoint, database, SQL login and password or managed identity
-    client ID and tenant, application name and intent, TLS and certificate
-    settings, packet size, keep-alive, IP preference, login timeout and
-    recovery settings. Autocommit and
+    assignment mode, client ID when present, and tenant, application name and
+    intent, TLS and certificate settings, packet size, keep-alive, IP
+    preference, login timeout and recovery settings. Autocommit and
     ``isolation_level`` are reapplied to each checkout and do not partition.
 
 Connect:

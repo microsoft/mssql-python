@@ -411,6 +411,20 @@ requires_pooled_identity = pytest.mark.skipif(
     reason="installed mssql-python-rs predates pooled managed identity",
 )
 
+
+def _native_pools_system_identity():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_AUTH_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
+requires_pooled_system_identity = pytest.mark.skipif(
+    not _native_pools_system_identity(),
+    reason="installed mssql-python-rs predates pooled system-assigned managed identity",
+)
+
 MI_CLIENT_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_MI_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
 MI_TENANT = "test-tenant"
@@ -431,6 +445,10 @@ def pooled_identity(fedauth_server, credentials):
 
 def _identity(connection_string, client_id=MI_CLIENT_ID):
     return connection_string + ";Authentication=ActiveDirectoryMSI;UID=" + client_id
+
+
+def _system_identity(connection_string):
+    return connection_string + ";Authentication=ActiveDirectoryMSI"
 
 
 def _identity_pool():
@@ -460,6 +478,33 @@ async def test_pooled_managed_identity_hit_reuses_session_without_a_token(
     credential = credentials.instances[0]
     assert credential.name == "ManagedIdentityCredential"
     assert credential.options == {"client_id": MI_CLIENT_ID}
+    assert credential.scopes == ["https://database.windows.net/.default"]
+    assert credential.close_calls == 1
+
+
+@requires_pooled_system_identity
+async def test_pooled_system_assigned_identity_hit_reuses_session_without_client_id(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        for _ in range(2):
+            connection = await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _system_identity(connection_string),
+                    autocommit=True,
+                    pool=pool,
+                    managed_identity_tenant=MI_TENANT,
+                ),
+                10,
+            )
+            await asyncio.wait_for(assert_query(connection), 5)
+            await connection.close()
+
+    assert pooled_identity.connection_count() == 1
+    assert len(credentials.instances) == 1
+    credential = credentials.instances[0]
+    assert credential.name == "ManagedIdentityCredential"
+    assert credential.options == {}
     assert credential.scopes == ["https://database.windows.net/.default"]
     assert credential.close_calls == 1
 
@@ -508,27 +553,11 @@ async def test_pooled_managed_identity_rejects_untrusted_server_tenant(
 
 
 @requires_pooled_identity
-@pytest.mark.parametrize(
-    ("authentication", "pooled"),
-    (
-        (";Authentication=ActiveDirectoryMSI;UID=" + MI_CLIENT_ID, False),
-        (";Authentication=ActiveDirectoryMSI", True),
-    ),
-    ids=("without-pool", "system-assigned"),
-)
-async def test_managed_identity_tenant_is_rejected_outside_pooled_user_assigned_identity(
-    connection_string, credentials, authentication, pooled
-):
-    pool = _identity_pool() if pooled else None
-    try:
-        with pytest.raises(InterfaceError):
-            await _AsyncConnection.connect(
-                connection_string + authentication,
-                pool=pool,
-                managed_identity_tenant=MI_TENANT,
-            )
-    finally:
-        if pool is not None:
-            await pool.aclose()
+async def test_managed_identity_tenant_is_rejected_without_pool(connection_string, credentials):
+    with pytest.raises(InterfaceError):
+        await _AsyncConnection.connect(
+            _identity(connection_string),
+            managed_identity_tenant=MI_TENANT,
+        )
 
     assert not credentials.instances
