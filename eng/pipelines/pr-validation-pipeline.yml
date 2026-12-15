@@ -273,6 +273,9 @@ jobs:
       python -m pip install --upgrade pip
       pip install -r requirements.txt
     displayName: 'Install dependencies'
+    env:
+      # Supply libxml2/libxslt when lxml has no wheel for a new Python version.
+      STATIC_DEPS: 'true'
 
   # Start LocalDB instance (for LocalDB matrix)
   - powershell: |
@@ -2015,6 +2018,8 @@ jobs:
           libffi-dev \
           openssl-dev \
           zlib-dev \
+          libxml2-dev \
+          libxslt-dev \
           py3-pip \
           python3-dev \
           patchelf
@@ -2261,6 +2266,8 @@ jobs:
           libffi-dev \
           openssl-dev \
           zlib-dev \
+          libxml2-dev \
+          libxslt-dev \
           py3-pip \
           python3-dev \
           patchelf
