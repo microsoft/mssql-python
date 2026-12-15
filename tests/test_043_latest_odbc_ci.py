@@ -157,7 +157,8 @@ def test_issue_probe_stops_repeated_timeouts_and_retains_failure_evidence(
     assert report["cases"]["fetchall"][0]["stdout"] == '{"event":"driver"}\n***'
     assert report["cases"]["fetchall"][0]["stderr"] == "Thread waiting in SQLFetchScroll"
     assert report["cases"]["fetchall"][0]["elapsed_seconds"] >= 0
-    assert calls[0][-2:] == ["--timeout", "1"]
+    assert calls[0][calls[0].index("--timeout") + 1] == "1"
+    assert Path(calls[0][-1]).parent == args.output.parent
     assert report["complete"] is baseline
 
 

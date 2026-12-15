@@ -117,9 +117,10 @@ def child(case, expected_version, openssl_major):
                                 f"Corrupt data: worker={index}, iteration={iteration}, row={seen}"
                             )
                         seen += 1
+                    if case == "active-exit":
+                        ready[index].set()
                 if seen != count:
                     raise AssertionError(f"Wrong row count: {seen}, expected {count}")
-                ready[index].set()
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [executor.submit(worker, index) for index in range(workers)]
@@ -171,6 +172,8 @@ def run(args):
         "machine": platform.machine(),
         "python": platform.python_version(),
         "revision": os.getenv("GITHUB_SHA"),
+        "timeout_seconds": args.timeout,
+        "repetitions": args.repetitions,
         "cases": {},
         "complete": False,
     }
@@ -193,6 +196,8 @@ def run(args):
                 args.openssl_major or "",
                 "--timeout",
                 str(args.timeout),
+                "--output",
+                str(args.output.parent / f"{args.label}-{case}-{repetition + 1}.sample.txt"),
             ]
             started = time.monotonic()
             try:
@@ -253,6 +258,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.child:
         faulthandler.dump_traceback_later(max(1, args.timeout * 0.8))
+        if sys.platform == "darwin" and args.child == "active-exit" and args.output:
+            sampler = threading.Timer(
+                max(1, args.timeout * 0.6),
+                subprocess.run,
+                args=(["/usr/bin/sample", str(os.getpid()), "3", "1", "-file", str(args.output)],),
+                kwargs={"check": True, "timeout": 15},
+            )
+            sampler.daemon = True
+            sampler.start()
         child(args.child, args.expected_version, args.openssl_major)
     else:
         if args.output is None or args.repetitions < 1 or args.timeout < 1:

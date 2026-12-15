@@ -415,8 +415,9 @@ It compares old/new drivers in fresh subprocesses, records
 driver versions/hashes, checks the server reports encryption, and verifies the
 loaded OpenSSL major. It tests encrypted LOB `fetchall`, scalar `fetchmany`, pooled
 shutdown under SNAPSHOT isolation, and active process exit with bounded timeouts.
-Active-exit workers keep reading until libc exit, instead of potentially completing
-before the teardown stimulus. Baseline failures are
+Active-exit workers signal readiness after validating their first fetched batch
+and keep reading until libc exit, instead of potentially completing before the
+teardown stimulus. Baseline failures are
 recorded; a baseline timeout ends that case, and the first candidate failure fails
 the job so repeated hangs cannot exhaust the runner time budget. A clean teardown control on both
 versions does not establish that #685 is fixed. No retry is applied to these probes.
@@ -426,6 +427,10 @@ and a separately specified longer timeout only to diagnose VM throughput or a
 hang, not as a substitute for the full repeated qualification. Evidence retains
 elapsed time and redacted partial stdout/stderr, including child thread stacks
 dumped before the subprocess deadline.
+On macOS, an active-exit probe also schedules a bounded native `sample` before
+its deadline, retaining the native stack report alongside the JSON evidence.
+Select individual cases through `probe_cases` for diagnosis without redoing the
+other workloads; this does not establish full repeated qualification.
 The ARM64 Debian PR legs also repeat the previously retried scalar-fetchone
 cancellation case 20 times with `--reruns 0`; investigate a failure before changing
 driver code or relaxing the assertion. A server-side lock wait alone does not
