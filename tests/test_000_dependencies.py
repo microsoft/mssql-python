@@ -4,6 +4,7 @@ This file tests that all required dependencies are present for the current platf
 """
 
 import pytest
+import ast
 import platform
 import os
 import re
@@ -18,6 +19,140 @@ from mssql_python.ddbc_bindings import (
     get_module_architecture,
     normalize_architecture,
 )
+
+
+def test_default_import_does_not_load_optional_feature_dependencies():
+    program = """
+import builtins
+import sys
+
+sys.path.insert(0, sys.argv[1])
+original_import = builtins.__import__
+optional = {"logging.handlers", "hashlib", "random"}
+if sys.platform == "win32":
+    optional.add("platform")
+requests = []
+
+def observe(name, globals=None, *args, **kwargs):
+    if name in optional and globals and globals.get("__name__", "").startswith("mssql_python."):
+        requests.append(name)
+    return original_import(name, globals, *args, **kwargs)
+
+builtins.__import__ = observe
+try:
+    import mssql_python
+finally:
+    builtins.__import__ = original_import
+assert not requests, requests
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", program, str(Path(__file__).resolve().parents[1])],
+        check=True,
+    )
+
+
+def test_native_typing_exports_match_extension() -> None:
+    from mssql_python import ddbc_bindings
+
+    declarations = Path(ddbc_bindings.__file__).with_name("_ddbc_types.pyi")
+    tree = ast.parse(declarations.read_text(encoding="utf-8"))
+    exports = next(
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets)
+    )
+    names = ast.literal_eval(exports) + ["_set_odbc_provider", "_get_odbc_driver_path"]
+    missing = [name for name in names if not hasattr(ddbc_bindings, name)]
+    assert not missing, f"Native declarations missing at runtime: {missing}"
+
+
+def test_dir_lists_lazy_exports_without_loading_them(monkeypatch):
+    import mssql_python
+
+    exports = {"Json", "Vector", "OutputParameter", "InputOutputParameter"}
+    for name in exports:
+        monkeypatch.delitem(vars(mssql_python), name, raising=False)
+    assert exports <= set(dir(mssql_python))
+    assert exports.isdisjoint(vars(mssql_python))
+
+
+@pytest.mark.parametrize("first", ["Json", "Vector", "JsonTVP"])
+def test_optional_value_types_load_independently_on_first_use(first):
+    program = """
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import mssql_python as db
+from mssql_python import ddbc_bindings as bindings
+
+features = {"mssql_python.json", "mssql_python.vector"}
+assert {"Json", "Vector", "OutputParameter", "InputOutputParameter"} <= set(dir(db))
+bindings._detect_param_types([None, 42, "plain", b"data"])
+plain_table = db.TableValuedParameter("Items", [("id", db.SQL_INTEGER)], [(1,)])
+assert plain_table._validate_row((1,), 0) == (1,)
+assert features.isdisjoint(sys.modules)
+cursor = db.Cursor.__new__(db.Cursor)
+cursor.closed = True
+if sys.argv[2] == "Json":
+    cursor._connection = SimpleNamespace(_converters_generation=0, get_output_converter={}.get)
+    cursor._execution_json_output = "objects"
+    cursor._column_sql_types = [db.SQL_JSON]
+    cursor.description = [("doc", str, None, None, None, None, True)]
+    cursor._build_converter_map()
+    values = ['{"cold": true}']
+    cursor._decode_json_row(values)
+    assert values == [{"cold": True}]
+    Json = db.json.Json
+    assert bindings._detect_param_types([Json("{}")])[0].paramSQLType == db.SQL_JSON
+    assert "mssql_python.vector" not in sys.modules
+elif sys.argv[2] == "JsonTVP":
+    table = db.TableValuedParameter("Documents", [("doc", db.SQL_JSON)], [(None,)])
+    assert "mssql_python.json" in sys.modules
+    assert "mssql_python.vector" not in sys.modules
+    assert table._validate_row((None,), 0) == (None,)
+    Json = db.json.Json
+    snapshot = Json("{}")
+    assert table._validate_row((snapshot,), 1)[0] is snapshot
+    another = db.TableValuedParameter("Documents", [("doc", db.SQL_JSON)], [(snapshot,)])
+    assert another._validate_row((snapshot,), 0)[0] is snapshot
+    assert bindings._detect_param_types([snapshot])[0].paramSQLType == db.SQL_JSON
+else:
+    Vector = cursor._map_data_type(db.SQL_SS_VECTOR)
+    assert Vector is db.vector.Vector
+    assert bindings._detect_param_types([Vector([1, 2])])[0].paramSQLType == db.SQL_SS_VECTOR
+    assert "mssql_python.json" not in sys.modules
+from mssql_python import *
+from mssql_python.json import Json as json_type
+from mssql_python.vector import Vector as vector_type
+assert Json is db.Json is json_type and Vector is db.Vector is vector_type
+assert InputOutputParameter(Vector([1])).dimensions == 1
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", program, str(Path(__file__).resolve().parents[1]), first],
+        check=True,
+    )
+
+
+def test_constant_typing_exports_match_runtime() -> None:
+    from mssql_python import constants
+
+    tree = ast.parse(Path(constants.__file__).read_text(encoding="utf-8"))
+    declarations = {
+        node.target.id
+        for block in tree.body
+        if isinstance(block, ast.If)
+        and isinstance(block.test, ast.Name)
+        and block.test.id == "TYPE_CHECKING"
+        for node in block.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    expected = {
+        name
+        for name in constants.__all__
+        if isinstance(getattr(constants, name), int) and name != "SQL_WMETADATA"
+    }
+    assert declarations == expected
 
 
 class DependencyTester:
@@ -807,6 +942,20 @@ def test_ddbc_bindings_import_error_scenarios():
             normalize_architecture(platform_name, arch)
 
 
+@pytest.mark.parametrize("missing_spec", [True, False])
+def test_ddbc_bindings_missing_loader(monkeypatch: pytest.MonkeyPatch, missing_spec: bool) -> None:
+    import importlib.machinery
+    import importlib.util
+    import runpy
+    import mssql_python
+
+    spec = None if missing_spec else importlib.machinery.ModuleSpec("ddbc_bindings", None)
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", lambda *args, **kwargs: spec)
+    loader_path = Path(mssql_python.__file__).with_name("ddbc_bindings.py")
+    with pytest.raises(ImportError, match="Cannot create a loader for ddbc_bindings"):
+        runpy.run_path(str(loader_path))
+
+
 def test_ddbc_bindings_exact_module_match_is_silent(tmp_path, capsys):
     """find_module_path returns the exact match without any warning or stdout output."""
 
@@ -950,7 +1099,19 @@ def test_non_windows_architecture_uses_platform_machine(monkeypatch):
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     assert get_interpreter_architecture("linux") == "x86_64"
     assert get_module_architecture("linux") == "x86_64"
+    assert normalize_architecture("darwin", "universal2") == "x86_64"
     assert get_module_architecture("darwin") == "universal2"
+
+
+def test_loader_platform_does_not_probe_windows_host(monkeypatch):
+    from mssql_python.ddbc_bindings import _get_platform_name
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(platform, "system", lambda: pytest.fail("unexpected Windows host probe"))
+    assert _get_platform_name() == "windows"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    assert _get_platform_name() == "darwin"
 
 
 class TestOdbcPackageSplit:

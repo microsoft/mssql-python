@@ -6,8 +6,10 @@ Tests for the auth module.
 
 import pytest
 import collections
-import platform
+import os
+import subprocess
 import sys
+import textwrap
 import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -39,6 +41,272 @@ from mssql_python.exceptions import InterfaceError, OperationalError
 import secrets
 
 SAMPLE_TOKEN = secrets.token_hex(44)
+
+
+@pytest.mark.parametrize("route", ["public", "native", "native_factory", "native_legacy_factory"])
+@pytest.mark.parametrize(
+    "token, malformed",
+    [
+        pytest.param(b"", True, id="empty-bytes"),
+        pytest.param(bytearray(), True, id="empty-bytearray"),
+        pytest.param(b"a" * 3, True, id="truncated-header"),
+        pytest.param(b"a" * 16, True, id="reported-16-bytes"),
+        pytest.param(b"x" * 64, True, id="reported-64-bytes"),
+        pytest.param(bytearray(b"a" * 16), True, id="malformed-bytearray"),
+        pytest.param(b"\x00\x00\x00\x00", True, id="empty-payload"),
+        pytest.param(b"\x06\x00\x00\x00a\x00", True, id="overclaimed-payload"),
+        pytest.param(b"\x01\x00\x00\x00a", True, id="odd-payload"),
+        pytest.param(b"\x02\x00\x00\x00a\x00b\x00", True, id="trailing-payload"),
+        pytest.param(AADAuth.get_token_struct("opaque-not-a-jwt"), False, id="packed-opaque"),
+        pytest.param(AADAuth.get_token_struct("a"), False, id="packed-one-character"),
+        pytest.param(
+            bytearray(AADAuth.get_token_struct("opaque-not-a-jwt")), False, id="packed-bytearray"
+        ),
+    ],
+)
+def test_access_token_structure_in_subprocess(conn_str, route, token, malformed):
+    """Exercise the real native boundary without letting a regression crash pytest."""
+    _run_access_token_probe(conn_str, route, token, malformed)
+
+
+@pytest.mark.parametrize("route", ["public", "native"])
+@pytest.mark.parametrize("token", [b"", bytearray()], ids=["bytes", "bytearray"])
+def test_empty_access_token_rejected_before_pool_checkout(conn_str, route, token):
+    """An explicitly empty token must not reuse a token-free pooled connection."""
+    _run_access_token_probe(conn_str, "pooled_" + route, token, True)
+
+
+@pytest.mark.parametrize("route", ["native", "pooled_native"])
+def test_access_token_validation_converts_attribute_keys(conn_str, route):
+    """Attribute IDs use native integer conversion, not dictionary equality."""
+    _run_access_token_probe(conn_str, route, b"", True, nonstandard_key=True)
+
+
+@pytest.mark.parametrize(
+    "route", ["native", "pooled_native", "native_factory", "native_legacy_factory"]
+)
+@pytest.mark.parametrize("token", ["not-binary", 1256, None], ids=["str", "int", "none"])
+def test_native_non_binary_access_token_rejected_before_checkout(conn_str, route, token):
+    """Bypass Python's type guard and exercise native rejection before acquisition."""
+    _run_access_token_probe(
+        conn_str,
+        route,
+        token,
+        True,
+        expected_error="SQL_COPT_SS_ACCESS_TOKEN must be supplied as bytes or bytearray.",
+    )
+
+
+@pytest.mark.parametrize("token_type", ["str", "bytes", "bytearray"])
+@pytest.mark.parametrize("return_format", ["tuple", "dict"])
+def test_near_expiry_factory_token_validation(conn_str, token_type, return_format):
+    """Validate refreshes before same-token reuse, with a binary reuse control."""
+    from mssql_python import ddbc_bindings
+
+    addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
+    if "SQLSetConnectAttr_ptr" not in addresses:
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested token attribute interposition is unavailable")
+        pytest.skip("Requires a test-interposition build")
+    if not conn_str:
+        pytest.skip("DB_CONNECTION_STRING is required for native token probes")
+    body = textwrap.dedent(f"""
+        import ctypes as ct
+        import logging
+        import os
+        import time
+        import mssql_python as ms
+        from mssql_python import ddbc_bindings as ddbc
+        from mssql_python.auth import AADAuth
+        from mssql_python.logging import logger
+
+        logging.disable(logging.CRITICAL)
+        logger.disabled = True
+        ms.pooling(max_size=1, idle_timeout=30)
+        connection_string = os.environ["DB_CONNECTION_STRING"]
+        # Initialize driver pointers using the endpoint's normal authentication.
+        with ms.connect(connection_string, timeout=5):
+            pass
+        pointer = ct.c_void_p.from_address(
+            ddbc.module._arrow_test_pointer_addresses["SQLSetConnectAttr_ptr"]
+        )
+        original_address = pointer.value
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        set_attr_type = callback(ct.c_short, ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int)
+        original_set_attr = set_attr_type(original_address)
+        token = AADAuth.get_token_struct("opaque")
+        token_handles = []
+        calls = 0
+        refreshing = False
+
+        @set_attr_type
+        def set_attr(handle, attribute, value, length):
+            if attribute == 1256:
+                # Retain native token bookkeeping but authenticate normally:
+                # the test checks pool validation, not Entra credential validity.
+                token_handles.append(handle)
+                return 0
+            return original_set_attr(handle, attribute, value, length)
+
+        def factory():
+            global calls
+            calls += 1
+            attrs = {{1256: token, ms.SQL_ATTR_LOGIN_TIMEOUT: 5}}
+            expiry = int(time.time()) + 60
+            if refreshing:
+                attrs[1256] = {{
+                    "str": lambda: token.decode("utf-8"),
+                    "bytes": lambda: token,
+                    "bytearray": lambda: bytearray(token),
+                }}[{token_type!r}]()
+                expiry += 3600
+            if {return_format!r} == "dict":
+                return attrs
+            return attrs, expiry
+
+        key = connection_string + "\\x00token_validation_refresh"
+        try:
+            pointer.value = ct.cast(set_attr, ct.c_void_p).value
+            first = ddbc.Connection(connection_string, True, {{}}, key, factory)
+            first.close()
+            assert calls == 1
+            assert len(token_handles) == 1
+            refreshing = True
+            if {token_type!r} == "str":
+                try:
+                    refreshed = ddbc.Connection(connection_string, True, {{}}, key, factory)
+                except RuntimeError as exc:
+                    assert (
+                        "SQL_COPT_SS_ACCESS_TOKEN must be supplied as bytes or bytearray."
+                        in str(exc)
+                    ), str(exc)
+                else:
+                    refreshed.close()
+                    raise AssertionError("Non-binary factory token was accepted")
+                assert len(token_handles) == 1, "Invalid refresh reached ODBC"
+                refreshing = False
+                recovered = ddbc.Connection(connection_string, True, {{}}, key, factory)
+                recovered.close()
+            else:
+                refreshed = ddbc.Connection(connection_string, True, {{}}, key, factory)
+                assert calls == 2, "Near-expiry checkout must invoke the factory"
+                if {return_format!r} == "tuple":
+                    assert len(token_handles) == 1, "Same binary token was not reused"
+                else:
+                    assert len(token_handles) == 2, "Unknown expiry must force a reconnect"
+                refreshed.close()
+        finally:
+            ms.pooling(enabled=False)
+            pointer.value = original_address
+        """)
+    _run_token_subprocess(conn_str, body)
+
+
+def _run_access_token_probe(
+    conn_str,
+    route,
+    token,
+    malformed,
+    expected_error="Invalid SQL_COPT_SS_ACCESS_TOKEN structure",
+    nonstandard_key=False,
+):
+    if not conn_str:
+        pytest.skip("DB_CONNECTION_STRING is required for native token probes")
+    pooled = route.startswith("pooled_")
+    route = route.removeprefix("pooled_")
+    body = textwrap.dedent(f"""
+        import logging
+        import os
+        import mssql_python as ms
+        from mssql_python import ddbc_bindings
+        from mssql_python.connection import Connection
+        from mssql_python.connection_string_parser import _ConnectionStringParser
+        from mssql_python.connection_string_builder import _ConnectionStringBuilder
+        from mssql_python.logging import logger
+        from mssql_python.odbc_provider import ProviderManager
+
+        logging.disable(logging.CRITICAL)
+        logger.disabled = True
+        pooled = {pooled!r}
+        if pooled:
+            ms.pooling(max_size=1, idle_timeout=30)
+        else:
+            ms.pooling = False
+        parser = _ConnectionStringParser(validate_keywords=True)
+        params = parser._normalize_params(parser._parse(os.environ["DB_CONNECTION_STRING"]))
+        # The token-free pool must warm with the endpoint's normal authentication.
+        removed_keys = ("Driver",) if pooled else (
+            "Driver", "UID", "PWD", "Authentication", "Trusted_Connection"
+        )
+        for key in removed_keys:
+            params.pop(key, None)
+        connection_string = _ConnectionStringBuilder(params).build()
+        assert parser._normalize_params(parser._parse(connection_string)) == params
+        if pooled:
+            with ms.connect(connection_string, timeout=5) as warm:
+                with warm.cursor() as cursor:
+                    cursor.execute("SELECT 1")
+                    assert cursor.fetchone()[0] == 1
+        attrs = {{1256: {token!r}, ms.SQL_ATTR_LOGIN_TIMEOUT: 5}}
+        if {nonstandard_key!r}:
+            class TokenAttribute(int):
+                def __eq__(self, other):
+                    return False
+                __hash__ = int.__hash__
+            attrs = {{TokenAttribute(1256): {token!r}, ms.SQL_ATTR_LOGIN_TIMEOUT: 5}}
+        route = {route!r}
+        malformed = {malformed!r}
+        try:
+            if route == "public":
+                conn = ms.connect(connection_string, attrs_before=attrs, timeout=5)
+            else:
+                ddbc_bindings._set_odbc_provider(ProviderManager.ensure_available())
+                native_string, _ = Connection.__new__(Connection)._construct_connection_string(
+                    connection_string
+                )
+                factory = None
+                if route == "native_factory":
+                    factory = lambda: (attrs, None)
+                elif route == "native_legacy_factory":
+                    factory = lambda: attrs
+                conn = ddbc_bindings.Connection(
+                    native_string, pooled, {{}} if factory else attrs, "", factory
+                )
+        except (ms.Error, ms.Warning, RuntimeError) as exc:
+            validation_error = {expected_error!r} in str(exc)
+            assert validation_error == malformed, type(exc).__name__
+            if malformed:
+                expected = ms.OperationalError if route == "public" else RuntimeError
+                assert isinstance(exc, expected), type(exc).__name__
+            else:
+                # A correctly packed opaque credential can be rejected by the endpoint.
+                assert getattr(exc, "sqlstate", None) or "SQLSTATE:" in str(exc)
+        else:
+            conn.close()
+            assert not malformed, "Malformed access token was accepted"
+        if pooled:
+            with ms.connect(connection_string, timeout=5) as healthy:
+                with healthy.cursor() as cursor:
+                    cursor.execute("SELECT 1")
+                    assert cursor.fetchone()[0] == 1
+            ms.pooling(enabled=False)
+        """)
+    _run_token_subprocess(conn_str, body)
+
+
+def _run_token_subprocess(conn_str, body):
+    env = os.environ.copy()
+    env["DB_CONNECTION_STRING"] = str(conn_str)
+    proc = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", body],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert (
+        proc.returncode == 0
+    ), f"Token probe failed with exit code {proc.returncode}\n{proc.stdout}\n{proc.stderr}"
 
 
 @pytest.fixture(autouse=True)
@@ -611,13 +879,13 @@ class TestProcessAuthParameters:
         assert auth_type is None
 
     def test_interactive_auth_windows(self, monkeypatch):
-        monkeypatch.setattr(platform, "system", lambda: "Windows")
+        monkeypatch.setattr(sys, "platform", "win32")
         params = {"Authentication": "ActiveDirectoryInteractive", "Server": "test"}
         auth_type = process_auth_parameters(params)
         assert auth_type is None
 
     def test_interactive_auth_non_windows(self, monkeypatch):
-        monkeypatch.setattr(platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(sys, "platform", "darwin")
         params = {"Authentication": "ActiveDirectoryInteractive", "Server": "test"}
         auth_type = process_auth_parameters(params)
         assert auth_type == "interactive"
@@ -838,6 +1106,7 @@ class TestManagedIdentity:
         self.connection.connection_str, OR if Connection stops persisting
         _credential_kwargs."""
         from mssql_python.cursor import Cursor
+        from mssql_python._query_operation import QueryConnectionState, QuerySlot
 
         client_id = "11111111-2222-3333-4444-555555555555"
 
@@ -851,8 +1120,11 @@ class TestManagedIdentity:
         mock_conn._credential_kwargs = {"client_id": client_id}
         mock_conn._token_provider = None
         mock_conn._is_connected = True
+        mock_conn.closed = False
+        mock_conn._query_state = QueryConnectionState()
 
         cursor = Cursor.__new__(Cursor)
+        cursor._query_slot = QuerySlot()
         cursor._connection = mock_conn
         cursor._timeout = 0
         cursor.closed = False
@@ -1417,6 +1689,76 @@ class TestCustomTokenProviderConnect:
         assert conn._auth_type is None
         conn.close()
 
+    @pytest.mark.parametrize("application_id", [None, 0, 3, 6])
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_registered_application_reaches_deferred_token_factory(
+        self, native, application_id, registered_application_enabled
+    ):
+        from mssql_python import connect, SQL_COPT_SS_REGISTERED_APPLICATION
+        from mssql_python.auth import TokenInfo
+
+        attribute = SQL_COPT_SS_REGISTERED_APPLICATION
+        attrs = {} if application_id is None else {attribute: application_id}
+        expected = 1 if application_id is None else application_id
+        with (
+            patch("mssql_python.connection.ProviderManager.effective", return_value="msodbcsql18"),
+            patch(
+                "mssql_python.connection.ProviderManager.ensure_available",
+                return_value="msodbcsql18",
+            ),
+            patch(
+                "mssql_python.connection.get_auth_token_info",
+                return_value=TokenInfo(b"test-token", 1893456000),
+            ) as acquire,
+        ):
+            with connect(
+                "Server=test;Authentication=ActiveDirectoryMSI", attrs_before=attrs
+            ) as conn:
+                acquire.assert_not_called()
+                factory = native.call_args.args[4]
+                assert callable(factory)
+                for _ in range(2):
+                    refreshed_attrs, expiry = factory()
+                    assert refreshed_attrs[attribute] == expected
+                    assert expiry == 1893456000
+                    refreshed_attrs[attribute] = 65535
+                assert conn._attrs_before[attribute] == expected
+                assert "\x00msi:" in conn._pool_key
+                assert conn._pool_key.endswith(f"\x00ua_app:{expected}")
+                assert attrs == ({} if application_id is None else {attribute: application_id})
+
+    @pytest.mark.parametrize("application_id", [0, 3, 6])
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_registered_application_preserves_token_pool_identity(
+        self, native, application_id, registered_application_enabled
+    ):
+        from mssql_python import connect, SQL_COPT_SS_REGISTERED_APPLICATION
+
+        with (
+            patch("mssql_python.connection.ProviderManager.effective", return_value="msodbcsql18"),
+            patch(
+                "mssql_python.connection.ProviderManager.ensure_available",
+                return_value="msodbcsql18",
+            ),
+        ):
+            keys = []
+            for token in (SAMPLE_TOKEN, SAMPLE_TOKEN + "other"):
+                credential = MagicMock()
+                credential.get_token.return_value = MagicMock(token=token, expires_on=1893456000)
+                with connect(
+                    "Server=test;Database=testdb",
+                    token_provider=credential,
+                    attrs_before={SQL_COPT_SS_REGISTERED_APPLICATION: application_id},
+                ) as conn:
+                    assert "\x00tok:" in conn._pool_key
+                    assert conn._pool_key.endswith(f"\x00ua_app:{application_id}")
+                    assert (
+                        native.call_args.args[2][SQL_COPT_SS_REGISTERED_APPLICATION]
+                        == application_id
+                    )
+                    keys.append(conn._pool_key)
+            assert keys[0] != keys[1]
+
     @patch("mssql_python.connection.ddbc_bindings.Connection")
     def test_token_provider_plus_authentication_raises_interface_error(self, mock_ddbc_conn):
         """token_provider= + Authentication= raises InterfaceError."""
@@ -1554,8 +1896,13 @@ class TestCustomTokenProviderConnect:
     @patch("mssql_python.connection.ddbc_bindings.Connection")
     def test_concurrent_connections_with_same_token_provider(self, mock_ddbc_conn):
         """Concurrent connect() calls with one token provider should succeed."""
-        # Real connections do not share one lazily initialized native mock.
-        mock_ddbc_conn.side_effect = lambda *args, **kwargs: MagicMock()
+
+        def create_native_connection(*_args, **_kwargs):
+            native_connection = MagicMock()
+            native_connection.get_autocommit.return_value = True
+            return native_connection
+
+        mock_ddbc_conn.side_effect = create_native_connection
         token_calls = []
         token_lock = threading.Lock()
 
@@ -2738,7 +3085,7 @@ class TestTokenExpiryCapture:
     def test_get_auth_token_info_windows_interactive_returns_none(self):
         # Windows Interactive auth is handled natively by the driver, so the
         # Python layer must not acquire a token (auth.py line 478).
-        with patch("mssql_python.auth.platform.system", return_value="Windows"):
+        with patch.object(sys, "platform", "win32"):
             assert get_auth_token_info("interactive") is None
 
     def test_get_auth_token_info_raises_on_runtime_error(self):
@@ -2927,20 +3274,17 @@ class TestConnectionPoolKey:
     """Part B: Connection.__init__ must build an identity-aware pool key and
     forward it to the native Connection so distinct Entra identities never
     share a pooled connection, while non-token auth keeps the legacy
-    bare-connection-string key (backward compatible)."""
+    bare-connection-string key until application identity is release-enabled."""
 
     @patch("mssql_python.connection.ddbc_bindings.Connection")
     def test_no_pool_key_for_non_token_auth(self, mock_ddbc_conn):
-        # Plain SQL auth (no Authentication=) => identity key None => pool key
-        # stays empty so the native layer keys on the connection string.
         mock_ddbc_conn.return_value = MagicMock()
         from mssql_python import connect
 
         conn = connect("Server=localhost;Database=testdb;UID=sa;PWD=secret")
         assert conn._pool_key == ""
-        # Native Connection received the empty pool key as the 4th positional arg.
         args, _ = mock_ddbc_conn.call_args
-        assert args[3] == ""
+        assert args[3] == conn._pool_key
         conn.close()
 
     @patch("mssql_python.connection.ddbc_bindings.Connection")
@@ -3310,9 +3654,7 @@ class TestRawAccessTokenPoolKey:
             conn.close()
 
     @patch("mssql_python.connection.ddbc_bindings.Connection")
-    def test_no_token_leaves_pool_key_empty(self, mock_ddbc_conn):
-        # Plain SQL auth with no token: pool key stays empty (legacy connStr
-        # keying), so the raw-token guard does not disturb existing behavior.
+    def test_no_token_keeps_application_pool_key(self, mock_ddbc_conn):
         mock_ddbc_conn.return_value = MagicMock()
         from mssql_python import connect
 

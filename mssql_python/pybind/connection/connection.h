@@ -4,6 +4,7 @@
 #pragma once
 #include "../ddbc_bindings.h"
 #include <memory>
+#include <optional>
 #include <string>
 #include <mutex>
 #include <unordered_map>
@@ -94,7 +95,7 @@ class Connection {
     // Get information about the driver and data source
     py::object getInfo(SQLUSMALLINT infoType) const;
 
-    SQLRETURN setAttribute(SQLINTEGER attribute, py::object value);
+    SQLRETURN setAttribute(SQLINTEGER attribute, py::object value, bool& odbcCalled);
 
     // Add getter for DBC handle for error reporting
     const SqlHandlePtr& getDbcHandle() const { return _dbcHandle; }
@@ -103,7 +104,8 @@ class Connection {
     void allocateDbcHandle();
     void checkError(SQLRETURN ret) const;
     void applyAttrsBefore(const py::dict& attrs_before);
-    void clearResultMetadata();
+    void clearResultMetadata(bool discardPendingRows = false,
+                             std::optional<int64_t> requestedAutocommit = std::nullopt);
 
     std::u16string _connStr;
     bool _fromPool = false;
@@ -111,8 +113,8 @@ class Connection {
     // Only successful rollback + AUTOCOMMIT_ON establishes this proof. A new
     // login or deferred SQL_ATTR_RESET_CONNECTION alone does not establish it.
     mutable bool _poolClean = false;
-    // True only after check-in has triggered the driver reset and restored the
-    // default isolation level. This permits checkout to skip a duplicate reset.
+    // True only after check-in has triggered the driver reset. Checkout still
+    // restores isolation, but can skip scheduling a duplicate session reset.
     mutable bool _poolSessionReset = false;
     // Escaped raw handles and arbitrary/deferred attributes cannot be tracked.
     mutable bool _poolProofDisabled = false;
@@ -161,6 +163,7 @@ class ConnectionHandle {
     ~ConnectionHandle();
 
     void close(bool rollbackBeforeDisconnect = false);
+    void discard();
     void commit();
     void rollback();
     void setAutocommit(bool enabled);

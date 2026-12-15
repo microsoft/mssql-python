@@ -45,6 +45,15 @@ publisher = load("post_profiler_comment", ".github/scripts/post_profiler_comment
 extractor = load("extract_coverage_artifact", ".github/scripts/extract_coverage_artifact.py")
 
 
+def test_coverage_log_join_preserves_source_locations():
+    from eng.scripts.join_logs_for_coverage import join_log_statements
+
+    source = 'LOG("first %s",\n    label);\nif (failed)\n    throw Error();\n'
+    joined = join_log_statements(source).splitlines()
+    assert joined[0] == 'LOG("first %s", label);'
+    assert joined[2:] == source.splitlines()[2:]
+
+
 def ado_build(**values):
     build = dict(
         id=42,
@@ -122,7 +131,7 @@ def test_consistent_slowdown_is_advisory_regression(report):
         row["status"] == "regression" and row["change_pct"] == pytest.approx(30) for row in rows
     )
     body = reporting.render([report], "c" * 40, 42)
-    assert "### ⚠️ Performance regression detected" in body
+    assert "### ⚠️ Large performance regression detected" in body
     assert f"{len(reporting.CASES)} database tasks consistently slowed down" in body
     assert "| Unix / SQL Server 2022 | Connection opening |" in body
     assert "Unavailable: Unix / SQL Server 2025 (incomplete benchmark)." in body
@@ -135,7 +144,7 @@ def test_noisy_slowdown_and_submillisecond_change_are_not_regressions(report):
     for pair in report["pairs"][:2]:
         pair["candidate"]["scenarios"]["select"]["wall_ms"] = 8
     report["pairs"][0]["candidate"]["scenarios"]["connect"]["wall_ms"] = 1000
-    assert reporting.comparisons(report)[1]["status"] == "noisy"
+    assert reporting.comparisons(report)[1]["status"] == "ok"
     for pair in report["pairs"]:
         pair["base"]["scenarios"]["insert"]["wall_ms"] = 0.1
         pair["candidate"]["scenarios"]["insert"]["wall_ms"] = 0.2
@@ -323,14 +332,155 @@ def clear_slowdowns(report):
     return report
 
 
-def test_impact_summary_handles_single_inconsistent_and_complete_clean_results(report):
+@pytest.mark.parametrize(
+    "scale,status,impact",
+    [
+        (1.10, "ok", None),
+        (1.11, "regression", "small"),
+        (1.20, "regression", "small"),
+        (1.21, "regression", "large"),
+        (0.90, "ok", None),
+        (0.89, "improvement", "small"),
+        (0.80, "improvement", "small"),
+        (0.79, "improvement", "large"),
+    ],
+)
+def test_impact_tiers_use_strict_boundaries(report, scale, status, impact):
+    for pair in report["pairs"]:
+        pair["base"]["scenarios"]["fetchall"]["wall_ms"] = 100
+        pair["candidate"]["scenarios"]["fetchall"]["wall_ms"] = 100 * scale
+    row = reporting.comparisons(report)[4]
+    assert (row["status"], row["impact"]) == (status, impact)
+
+
+@pytest.mark.parametrize("scales", [(1.3, 1.3, 1.3, 1.15, 1), (0.7, 0.7, 0.7, 0.85, 1)])
+def test_large_median_with_only_small_tier_agreement_is_small_impact(report, scales):
+    for pair, scale in zip(report["pairs"], scales):
+        pair["candidate"]["scenarios"]["fetchall"]["wall_ms"] = 10 * scale
+    row = reporting.comparisons(report)[4]
+    assert row["impact"] == "small"
+    assert row["agreement"] == 4 and row["threshold_pct"] == 10
+
+
+@pytest.mark.parametrize("scale", [1.15, 0.85])
+def test_small_impact_is_advisory_and_visible(report, scale):
+    clean = clear_slowdowns(report)
+    for pair in clean["pairs"]:
+        pair["candidate"]["scenarios"]["fetchall"]["wall_ms"] *= scale
+    body = reporting.render([clean], "c" * 40, 42)
+    direction = "regression" if scale > 1 else "improvement"
+    assert f"Tentative small performance {direction}" in body
+    assert "5/5 beyond 10%" in body
+    assert "tentative small" in body
+    assert "Advisory result; does not block merging." in body
+
+
+def test_submillisecond_changes_remain_unconfirmed_in_both_tiers(report):
+    for pair in report["pairs"]:
+        for name, scale in (("select", 1.15), ("fetchone", 1.3)):
+            pair["base"]["scenarios"][name]["wall_ms"] = 1
+            pair["candidate"]["scenarios"][name]["wall_ms"] = scale
+    assert all(row["status"] == "ok" for row in reporting.comparisons(report)[1:2])
+    assert reporting.comparisons(report)[5]["status"] == "ok"
+
+
+def test_neutral_pr_835_outlier_does_not_produce_an_improvement(report):
+    clear_slowdowns(report)
+    for pair, old, new in zip(
+        report["pairs"],
+        (35.691, 44.641, 104.950, 36.531, 60.489),
+        (36.599, 35.560, 36.926, 36.407, 36.442),
+    ):
+        pair["base"]["scenarios"]["prepared_named"]["wall_ms"] = old
+        pair["candidate"]["scenarios"]["prepared_named"]["wall_ms"] = new
+    row = next(row for row in reporting.comparisons(report) if row["name"] == "prepared_named")
+    assert row["change_pct"] == pytest.approx(-20.3, abs=0.1)
+    assert row["status"] == "ok" and row["agreement"] == 3
+    body = reporting.render([report], "c" * 40, 42)
+    assert "Signal fingerprint" not in body
+    assert "-20.3% | 3/5 beyond 10% | no signal" in body
+
+
+def repeated_report(report):
+    for pair in report["pairs"]:
+        for sample in pair.values():
+            scenario = sample["scenarios"]["select"]
+            scenario.update(repetitions=2, warmups=1, wall_samples_ms=[scenario["wall_ms"]] * 2)
+            scenario["cpp"] = {
+                "ddbc::query": dict(calls=2, total_us=2000, min_us=1000, max_us=1000)
+            }
+    return report
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("repetitions", True),
+        ("repetitions", 0),
+        ("repetitions", 101),
+        ("warmups", -1),
+        ("wall_samples_ms", [13]),
+        ("wall_samples_ms", [13, float("nan")]),
+        ("wall_samples_ms", [13, -13]),
+        ("wall_samples_ms", [12, 12]),
+    ],
+)
+def test_repeated_samples_are_bounded_and_consistent(report, field, value):
+    repeated_report(report)["pairs"][0]["candidate"]["scenarios"]["select"][field] = value
+    with pytest.raises(ValueError):
+        reporting.validate(report)
+
+
+@pytest.mark.parametrize("field", ["repetitions", "warmups"])
+def test_repetition_contract_must_match_between_revisions(report, field):
+    repeated_report(report)
+    scenario = report["pairs"][0]["candidate"]["scenarios"]["select"]
+    scenario[field] = 3
+    if field == "repetitions":
+        scenario["wall_samples_ms"] = [scenario["wall_ms"]] * 3
+    with pytest.raises(ValueError, match="Workload changed"):
+        reporting.validate(report)
+
+
+def test_phase_diagnostics_are_normalized_per_repetition(report):
+    repeated_report(report)
+    for pair in report["pairs"]:
+        pair["candidate"]["scenarios"]["select"]["cpp"]["ddbc::query"] = dict(
+            calls=4, total_us=6000, min_us=1500, max_us=1500
+        )
+    reporting.validate(report)
+    row = reporting.comparisons(report)[1]
+    assert row["base_ms"] == 10 and row["candidate_ms"] == 13
+    assert row["phases"] == [(2.0, "ddbc::query")]
+    assert row["counts"] == ["ddbc::query (1 -> 2 calls)"]
+    assert row["pairs"] == 5
+
+
+def test_repetition_does_not_inflate_absolute_impact_floor(report):
+    for pair in report["pairs"]:
+        for side, wall in (("base", 1), ("candidate", 1.3)):
+            pair[side]["scenarios"]["select"].update(
+                wall_ms=wall,
+                wall_samples_ms=[wall] * 100,
+                repetitions=100,
+                warmups=1,
+                cpp={"ddbc::query": dict(calls=100, total_us=100000, min_us=1000, max_us=1000)},
+            )
+    reporting.validate(report)
+    row = reporting.comparisons(report)[1]
+    assert row["agreement"] == 5 and row["pairs"] == 5
+    assert row["status"] == "ok" and row["impact"] is None
+
+
+def test_inconsistent_movement_stays_out_of_summary_and_signals(report):
     clean = clear_slowdowns(copy.deepcopy(report))
     for pair, scale in zip(clean["pairs"], (1.3, 1.3, 1.3, 0.8, 0.8)):
         pair["candidate"]["scenarios"]["fetchone"]["wall_ms"] *= scale
     noisy = reporting.render([clean], "c" * 40, 42)
-    assert "### 🔍 Performance needs review" in noisy
-    assert "1 database task produced inconsistent slowdown signals" in noisy
-    assert "<kbd>1 INCONSISTENT SLOWDOWN</kbd>" in noisy
+    assert "### ⚠️ Performance assessment incomplete" in noisy
+    assert "INCONSISTENT" not in noisy
+    assert "Signal fingerprint" not in noisy
+    assert "+30.0% | 3/5 beyond 10% | no signal" in noisy
 
     complete = [set_leg(clear_slowdowns(copy.deepcopy(report)), leg) for leg in reporting.LEGS]
     clean_body = reporting.render(complete, "c" * 40, 42)
@@ -344,7 +494,7 @@ def test_impact_summary_handles_single_regression_partial_and_no_results(report)
     for pair in single["pairs"]:
         pair["candidate"]["scenarios"]["fetchone"]["wall_ms"] *= 1.3
     body = reporting.render([single], "c" * 40, 42)
-    assert "### ⚠️ Performance regression detected" in body
+    assert "### ⚠️ Large performance regression detected" in body
     assert "**1 database task consistently slowed down across 1 measured environment.**" in body
     assert "<summary><b>Performance diagnostics</b></summary>" in body
     assert "<summary><b>All database tasks and timings</b></summary>" in body
@@ -380,19 +530,21 @@ def test_impact_summary_reports_consistent_improvements(report):
     assert rows[4]["status"] == "improvement"
     assert rows[4]["phases"] == [(-0.5, "ddbc::query")]
     body = reporting.render(reports, "c" * 40, 42)
-    assert "### ✅ Performance improved" in body
+    assert "### ✅ Large performance improvement detected" in body
     assert (
         "**2 database tasks consistently improved across 2 measured environments. "
         "No consistent slowdowns were detected.**"
     ) in body
-    assert "<kbd>2 IMPROVEMENTS</kbd> <kbd>0 SLOWDOWNS</kbd> <kbd>2/2 ENVIRONMENTS</kbd>" in body
-    assert "| Fetch-all queries | **30.0% faster** | **28.0% faster** |" in body
+    assert "<kbd>2 LARGE IMPROVEMENTS</kbd> <kbd>0 LARGE SLOWDOWNS</kbd>" in body
+    assert "<kbd>2/2 ENVIRONMENTS</kbd>" in body
+    assert "| Fetch-all queries | **30.0% faster (large)** | **28.0% faster (large)** |" in body
     assert (
-        "| Insertion with explicit input sizes | **40.0% faster** | " "**39.0% faster** |"
+        "| Insertion with explicit input sizes | **40.0% faster (large)** | "
+        "**39.0% faster (large)** |"
     ) in body
     assert "Spread" not in body
     assert "<summary><b>Measured timings</b></summary>" in body
-    assert "| Fetch-all queries |" in body and "| consistent improvement |" in body
+    assert "| Fetch-all queries |" in body and "| large improvement |" in body
     assert "ddbc::query -0.500 ms" in body
 
 
@@ -402,20 +554,21 @@ def test_regression_headline_keeps_precedence_over_improvement(report):
         pair["candidate"]["scenarios"]["fetchall"]["wall_ms"] *= 0.7
         pair["candidate"]["scenarios"]["fetchone"]["wall_ms"] *= 1.3
     body = reporting.render([mixed], "c" * 40, 42)
-    assert "### ⚠️ Performance regression detected" in body
-    assert "<kbd>1 IMPROVEMENT</kbd> <kbd>1 SLOWDOWN</kbd>" in body
+    assert "### ⚠️ Large performance regression detected" in body
+    assert "<kbd>1 LARGE IMPROVEMENT</kbd> <kbd>1 LARGE SLOWDOWN</kbd>" in body
 
 
-def test_inconsistent_slowdown_keeps_precedence_over_improvement(report):
+def test_inconsistent_slowdown_does_not_override_consistent_improvement(report):
     mixed = clear_slowdowns(copy.deepcopy(report))
     for pair in mixed["pairs"]:
         pair["candidate"]["scenarios"]["fetchall"]["wall_ms"] *= 0.7
     for pair, scale in zip(mixed["pairs"], (1.3, 1.3, 1.3, 0.8, 0.8)):
         pair["candidate"]["scenarios"]["fetchone"]["wall_ms"] *= scale
     body = reporting.render([mixed], "c" * 40, 42)
-    assert "### 🔍 Performance needs review" in body
-    assert "<kbd>1 IMPROVEMENT</kbd> <kbd>0 SLOWDOWNS</kbd>" in body
-    assert "<kbd>1 INCONSISTENT SLOWDOWN</kbd>" in body
+    assert "### ✅ Large performance improvement detected" in body
+    assert "<kbd>1 LARGE IMPROVEMENT</kbd> <kbd>0 LARGE SLOWDOWNS</kbd>" in body
+    assert "INCONSISTENT" not in body
+    assert "+30.0% | 3/5 beyond 10% | no signal" in body
 
 
 @pytest.mark.parametrize(
@@ -721,10 +874,11 @@ def test_checkout_is_safe_and_compatible_with_python_310(tmp_path, monkeypatch, 
 def test_report_cases_match_the_executed_workload_registry():
     _, workloads = controller.load_suite()
     assert tuple(workloads.registry()) == reporting.CASES
-    assert len(reporting.CASES) == 25
+    assert len(reporting.CASES) == 40
     assert reporting.CASES[-1] == "row_to_dict"
     assert workloads.registry()["row_to_dict"] == (workloads.row_to_dict, True)
     assert workloads.registry()["scalar_fetchval"] == (workloads.scalar_fetchval, True)
+    assert workloads.registry()["fetchmany_one_text"] == (workloads.fetchmany_one_text, True)
     assert workloads.registry()["output_converter_fetchall"] == (
         workloads.output_converter_fetch,
         True,
@@ -735,6 +889,93 @@ def test_report_cases_match_the_executed_workload_registry():
     assert [name for name in reporting.CASES if name.startswith("lob_")] == [
         "lob_varchar_256k_fetchall",
     ]
+
+
+def test_fetchmany_one_text_workload_boundaries_and_report(monkeypatch, report):
+    cursor = MagicMock()
+    cursor.messages = []
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    context = MagicMock()
+    counters = {"ddbc::FetchSingleRow": dict(calls=10001, total_us=10001, min_us=1, max_us=1)}
+    context.collect.return_value = (counters, {})
+    references = []
+
+    class RetainedRow(list):
+        def __iter__(self):
+            context.collect.assert_called_once()
+            return super().__iter__()
+
+    def fetch(size):
+        assert size == 1 and clock.call_count == 1
+        context.collect.assert_not_called()
+        index = len(references)
+        if index == 10_000:
+            return []
+        row = RetainedRow((index, f"unicode_row_{index}"))
+        references.append(weakref.ref(row))
+        return [row]
+
+    cursor.fetchmany.side_effect = fetch
+
+    def tick():
+        cursor.execute.assert_called_once_with(
+            "SELECT TOP (10000) int_col, nvarchar_col FROM #perf_test ORDER BY id"
+        )
+        context.enable.assert_called_once()
+        context.collect.assert_not_called()
+        if clock.call_count == 1:
+            cursor.fetchmany.assert_not_called()
+        else:
+            assert cursor.fetchmany.call_count == 10_001
+            assert len(references) == 10_000 and all(ref() is not None for ref in references)
+        return 1.0 if clock.call_count == 1 else 1.1
+
+    clock = MagicMock(side_effect=tick)
+    monkeypatch.setattr(benchmark_workloads.time, "perf_counter", clock)
+    result = benchmark_workloads.fetchmany_one_text(connection, "#perf_test", context)
+    assert clock.call_count == 2
+    assert result["wall_ms"] == pytest.approx(100)
+    assert result["cpp"] is counters
+    assert result["detail"] == "Rows: 10000; types: int,nvarchar; API: fetchmany(1)"
+    cursor.fetchone.assert_not_called()
+    cursor.fetchall.assert_not_called()
+    context.collect.assert_called_once()
+    context.disable.assert_called_once()
+    connection.cursor.return_value.__exit__.assert_called_once()
+
+    # Equal-valued floats must not pass the INT contract.
+    cursor.fetchmany.side_effect = iter(
+        [[(float(index), f"unicode_row_{index}")] for index in range(10_000)] + [[]]
+    )
+    context.reset_mock()
+    connection.cursor.return_value.__exit__.reset_mock()
+    clock.side_effect = (1.0, 1.1)
+    with pytest.raises(AssertionError):
+        benchmark_workloads.fetchmany_one_text(connection, "#perf_test", context)
+    context.collect.assert_called_once()
+    context.disable.assert_called_once()
+    connection.cursor.return_value.__exit__.assert_called_once()
+
+    context.reset_mock()
+    connection.cursor.return_value.__exit__.reset_mock()
+    cursor.fetchmany.side_effect = RuntimeError("fetch failed")
+    clock.side_effect = (1.0,)
+    with pytest.raises(RuntimeError, match="fetch failed"):
+        benchmark_workloads.fetchmany_one_text(connection, "#perf_test", context)
+    context.disable.assert_called_once()
+    connection.cursor.return_value.__exit__.assert_called_once()
+
+    clear_slowdowns(report)
+    for pair in report["pairs"]:
+        pair["candidate"]["scenarios"]["fetchmany_one_text"]["wall_ms"] = 7
+    reporting.validate(report)
+    row = next(row for row in reporting.comparisons(report) if row["name"] == "fetchmany_one_text")
+    assert row["status"] == "improvement" and row["change_pct"] == pytest.approx(-30)
+    assert (
+        f"| {reporting.TASK_NAMES['fetchmany_one_text']} | 10.000 ms | 7.000 ms | "
+        "-30.0% | 5/5 beyond 20% | large improvement |" in reporting.render([report], "c" * 40, 42)
+    )
 
 
 @pytest.mark.parametrize("batched", (False, True), ids=("fetchall", "fetchmany1000"))
@@ -829,8 +1070,8 @@ def test_output_converter_workload_boundaries_and_report(monkeypatch, report, ba
     row = next(row for row in reporting.comparisons(report) if row["name"] == name)
     assert row["status"] == "improvement" and row["change_pct"] == pytest.approx(-30)
     assert (
-        f"| {reporting.TASK_NAMES[name]} | 10.000 ms | 7.000 ms | -30.0% | consistent improvement |"
-        in reporting.render([report], "c" * 40, 42)
+        f"| {reporting.TASK_NAMES[name]} | 10.000 ms | 7.000 ms | "
+        "-30.0% | 5/5 beyond 20% | large improvement |" in reporting.render([report], "c" * 40, 42)
     )
 
 
@@ -1058,6 +1299,160 @@ def test_scalar_fetchval_workload_rejects_invalid_measurements(monkeypatch, prob
         connection.cursor.return_value.__exit__.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "storage,encoding,text",
+    [
+        ("ascii", "ascii", "Abcd1234"),
+        ("cp1252", "cp1252", "caf\u00e9 \u20ac\u00df!"),
+        ("utf8", "utf-8", "A\u00e9\u4e2d\U0001f642Z\u6f22\u03a9!"),
+        ("nvarchar", "utf-16le", "A\u00e9\u4e2d\U0001f642Z\u6f22\u03a9!"),
+    ],
+)
+def test_text_conversion_workload_excludes_setup_and_validates_bytes(
+    monkeypatch, report, storage, encoding, text
+):
+    from mssql_python import SQL_WCHAR
+
+    expected = text * 32
+    raw = expected.encode(encoding)
+    cursor = MagicMock()
+    cursor.fetchone.return_value = (len(raw), raw)
+    cursor.fetchall.return_value = [(expected,) * 8] * 5000
+    cursor.messages = []
+    connection = MagicMock()
+    connection.getdecoding.return_value = {"encoding": "utf-16le", "ctype": SQL_WCHAR}
+    connection.cursor.return_value.__enter__.return_value = cursor
+    context = MagicMock()
+    context.collect.return_value = ({}, {})
+
+    def clock():
+        assert cursor.execute.call_count == 4
+        cursor.fetchone.assert_called_once_with()
+        context.enable.assert_called_once()
+        context.collect.assert_not_called()
+        return 1.1 if cursor.fetchall.called else 1.0
+
+    monkeypatch.setattr(benchmark_workloads.time, "perf_counter", clock)
+    result = benchmark_workloads.text_conversion_fetchall(connection, context, storage)
+    assert result["wall_ms"] == pytest.approx(100)
+    assert "payload chars: 256; fetch: UTF-16LE" in result["detail"]
+    cursor.execute.assert_called_with("DROP TABLE #ci_text_conversion")
+    context.disable.assert_called_once()
+    context.collect.assert_called_once()
+    name = f"text_conversion_{storage}_fetchall"
+    assert reporting.TASK_NAMES[name] in reporting.render([report], "c" * 40, 42)
+
+
+@pytest.mark.parametrize(
+    "storage,encoding,text,size",
+    [
+        ("ascii", "ascii", "Abcd1234", "short"),
+        ("cp1252", "cp1252", "caf\u00e9 \u20ac\u00df!", "full"),
+        ("utf8", "utf-8", "A\u00e9\u4e2d\U0001f642Z\u6f22\u03a9!", "full"),
+        ("nvarchar", "utf-16le", "A\u00e9\u4e2d\U0001f642Z\u6f22\u03a9!", "full"),
+    ],
+)
+def test_text_payload_sweep_uses_stored_byte_limits(storage, encoding, text, size):
+    from mssql_python import SQL_WCHAR
+
+    expected = text * (1 if size == "short" else 8000 // len(text.encode(encoding)))
+    raw = expected.encode(encoding)
+    count = 5000 if size == "short" else 200
+    cursor = MagicMock()
+    cursor.fetchone.return_value = (len(raw), raw)
+    cursor.fetchall.return_value = [(expected,) * 8] * count
+    cursor.messages = []
+    connection = MagicMock()
+    connection.getdecoding.return_value = {"encoding": "utf-16le", "ctype": SQL_WCHAR}
+    connection.cursor.return_value.__enter__.return_value = cursor
+    context = MagicMock()
+    context.collect.return_value = ({}, {})
+    result = benchmark_workloads.text_conversion_fetchall(
+        connection, context, storage, payload_size=size
+    )
+    assert f"Rows: {count};" in result["detail"]
+    assert f"payload chars: {len(expected)};" in result["detail"]
+    assert "AS nvarchar(max)" in cursor.execute.call_args_list[1].args[0]
+    cursor.execute.assert_called_with("DROP TABLE #ci_text_conversion")
+
+
+@pytest.mark.parametrize("sql_type", ["SQL_CHAR", "SQL_WCHAR"])
+def test_text_conversion_rejects_mislabeled_fetch_encoding(sql_type):
+    import mssql_python as ms
+
+    connection = MagicMock()
+    connection.getdecoding.side_effect = lambda value: (
+        {"encoding": "utf-8", "ctype": ms.SQL_CHAR}
+        if value == getattr(ms, sql_type)
+        else {"encoding": "utf-16le", "ctype": ms.SQL_WCHAR}
+    )
+    with pytest.raises(ValueError, match="require UTF-16LE"):
+        benchmark_workloads.text_conversion_fetchall(connection, MagicMock(), "utf8")
+    connection.cursor.assert_not_called()
+
+
+@pytest.mark.parametrize("integers", [False, True])
+def test_narrow_controls_validate_all_rows_and_exclude_query(monkeypatch, integers):
+    cursor = MagicMock()
+    rows = [(index,) * 8 for index in range(200_000)] if integers else [("control",) * 8] * 200_000
+    cursor.fetchall.return_value = rows
+    cursor.messages = []
+    connection = MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    context = MagicMock()
+    context.collect.return_value = ({}, {})
+
+    def clock():
+        cursor.execute.assert_called_once()
+        context.enable.assert_called_once()
+        context.collect.assert_not_called()
+        return 1.1 if cursor.fetchall.called else 1.0
+
+    monkeypatch.setattr(benchmark_workloads.time, "perf_counter", clock)
+    result = benchmark_workloads.narrow_fetchall_control(connection, context, integers=integers)
+    assert result["wall_ms"] == pytest.approx(100)
+    assert "Rows: 200000; columns: 8;" in result["detail"]
+    rows[-1] = ("wrong",) * 8
+    cursor.execute.reset_mock()
+    cursor.fetchall.reset_mock()
+    context.reset_mock()
+    with pytest.raises(AssertionError):
+        benchmark_workloads.narrow_fetchall_control(connection, context, integers=integers)
+
+
+@pytest.mark.parametrize("problem", ("stored-bytes", "truncated", "wrong-type", "count", "error"))
+def test_text_conversion_workload_rejects_invalid_conversion_and_cleans_up(problem):
+    from mssql_python import SQL_WCHAR
+
+    expected = "A\u00e9\u4e2d\U0001f642Z\u6f22\u03a9!" * 32
+    raw = expected.encode("utf-8")
+    cursor = MagicMock()
+    cursor.fetchone.return_value = (len(raw), raw)
+    cursor.fetchall.return_value = [(expected,) * 8] * 5000
+    cursor.messages = []
+    if problem == "stored-bytes":
+        cursor.fetchone.return_value = (len(raw), b"wrong")
+    elif problem == "truncated":
+        cursor.fetchall.return_value[-1] = (expected[:-1],) * 8
+    elif problem == "wrong-type":
+        cursor.fetchall.return_value[-1] = (raw,) * 8
+    elif problem == "count":
+        cursor.fetchall.return_value.pop()
+    else:
+        cursor.fetchall.side_effect = RuntimeError("fetch failed")
+    connection = MagicMock()
+    connection.getdecoding.return_value = {"encoding": "utf-16le", "ctype": SQL_WCHAR}
+    connection.cursor.return_value.__enter__.return_value = cursor
+    context = MagicMock()
+    context.collect.return_value = ({}, {})
+    with pytest.raises(RuntimeError if problem == "error" else AssertionError):
+        benchmark_workloads.text_conversion_fetchall(connection, context, "utf8")
+    cursor.execute.assert_called_with("DROP TABLE #ci_text_conversion")
+    context.disable.assert_called_once()
+    if problem == "stored-bytes":
+        context.enable.assert_not_called()
+
+
 def test_lob_workload_validates_payload_and_times_only_fetch(monkeypatch):
     size = 256 * 1024
     expected = "x" * size
@@ -1158,6 +1553,88 @@ def test_legacy_insert_workload_executes_both_variants(input_sizes):
     assert result["detail"] == "Rows: 100000"
     connection.rollback.assert_called_once()
     context.disable.assert_called_once()
+
+
+def test_short_measurements_warm_inside_worker_and_retain_raw_repetitions(monkeypatch):
+    monkeypatch.setitem(benchmark_workloads.MEASUREMENT_REPEATS, "select", 2)
+
+    def sample(wall, calls, total):
+        return dict(
+            wall_ms=wall,
+            cpp={"ddbc::query": dict(calls=calls, total_us=total, min_us=100, max_us=200)},
+            py={},
+            detail="Rows: 100",
+        )
+
+    profiler = MagicMock()
+    profiler.run.side_effect = [
+        [sample(1000, 1000, 100000)],
+        [sample(4, 2, 400)],
+        [sample(8, 3, 600)],
+    ]
+    result = controller.measure_scenario(profiler, "select")
+    assert profiler.run.call_count == 3
+    assert result["warmups"] == 1 and result["repetitions"] == 2
+    assert result["wall_samples_ms"] == [4, 8] and result["wall_ms"] == 6
+    assert result["cpp"]["ddbc::query"] == dict(calls=5, total_us=1000, min_us=100, max_us=200)
+    assert result["work"] == "Rows: 100"
+
+
+def test_connection_measurement_remains_cold_and_single_pass():
+    profiler = MagicMock()
+    profiler.run.return_value = [
+        dict(
+            wall_ms=10,
+            cpp={"ddbc::connect": dict(calls=1, total_us=1, min_us=1, max_us=1)},
+            py={},
+        )
+    ]
+    result = controller.measure_scenario(profiler, "connect")
+    profiler.run.assert_called_once_with("connect")
+    assert result["warmups"] == 0 and result["repetitions"] == 1
+    assert result["work"] == "Connection: 1"
+
+
+def test_long_task_remains_single_pass():
+    profiler = MagicMock()
+    profiler.run.return_value = [
+        dict(
+            wall_ms=3000,
+            cpp={"ddbc::fetch": dict(calls=1, total_us=1, min_us=1, max_us=1)},
+            py={},
+            detail="Rows: 1200000",
+        )
+    ]
+    result = controller.measure_scenario(profiler, "fetch_1_2m")
+    profiler.run.assert_called_once_with("fetch_1_2m")
+    assert result["warmups"] == 0 and result["repetitions"] == 1
+    assert result["wall_ms"] == 3000 and result["wall_samples_ms"] == [3000]
+
+
+def test_in_process_warmup_failure_is_not_hidden():
+    profiler = MagicMock()
+    profiler.run.side_effect = RuntimeError("warmup failed")
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        controller.measure_scenario(profiler, "select")
+    profiler.run.assert_called_once()
+
+
+def test_repeated_workload_cannot_change_after_warmup(monkeypatch):
+    monkeypatch.setitem(benchmark_workloads.MEASUREMENT_REPEATS, "select", 2)
+    profiler = MagicMock()
+    profiler.run.side_effect = [
+        [
+            dict(
+                wall_ms=1,
+                cpp={"ddbc::query": dict(calls=1, total_us=1, min_us=1, max_us=1)},
+                py={},
+                detail=f"Rows: {rows}",
+            )
+        ]
+        for rows in (100, 200)
+    ]
+    with pytest.raises(RuntimeError, match="Workload changed"):
+        controller.measure_scenario(profiler, "select")
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -2108,7 +2585,7 @@ def test_ci_reuses_profiling_builds_without_changing_release_defaults():
     assert "ArtifactName: 'ddbc_bindings'" in windows
     assert "Hosted Windows timings varied more than the regression threshold" in windows
     macos = pipeline.split("- job: PytestOnMacOS\n", 1)[1].split("\n- job:", 1)[0]
-    assert "timeoutInMinutes: 90" in macos
+    assert "timeoutInMinutes: 120" in macos
     assert "ENABLE_PROFILING" not in macos
     assert "--reuse-candidate" not in macos
     assert "AdventureWorks2022" not in macos
@@ -2157,8 +2634,8 @@ def test_comment_workflow_separates_same_repo_and_fork_trust():
         "github.event.pull_request.base.sha"
     ) in workflow
     assert "persist-credentials: false" in workflow
-    assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262" in workflow
-    assert "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065" in workflow
+    assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in workflow
+    assert "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0" in workflow
     coverage = (ROOT / ".github/workflows/pr-code-coverage.yml").read_text(encoding="utf-8")
     assert coverage.count("extract_coverage_artifact.py") == 2
     assert coverage.count("--max-filesize 268435456") == 2

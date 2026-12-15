@@ -35,21 +35,21 @@ PyBind11 provides:
 - Memory-safe bindings
 - Clean and Pythonic API, while performance-critical logic remains in robust, maintainable C++.
  
-## What's new in v1.17.0
+## What's new in v1.19.0
 
 ### Enhancements
 
-- **Reduced Pooled Connection Return Work** - Proven-clean pooled connections avoid redundant sanitation while transaction, failure-discard, capacity, and native handle-lifetime protections remain in place (#820).
+- **Connection Retry Policy** - Add optional `RetryPolicy` configuration for retrying transient failures during `connect()` and `Connection()` initialization; existing behavior is unchanged without a policy (#751).
+- **Table-Valued Parameters** - Add `TableValuedParameter` definitions and synchronous execution through the default ODBC provider, including streamed rows, empty inputs, and nullable cells (#789).
+- **Structured Error Diagnostics** - Expose optional `sqlstate` and `native_error` attributes on DB-API exceptions for synchronous ODBC errors while preserving existing exception messages and arguments (#909, #913).
+- **Synchronous Query Cancellation** - Add best-effort `Cursor.cancel()` for supported synchronous execute and fetch operations, with operation-scoped requests and checked recovery. Cancellation does not implicitly roll back transactions; wait for the active operation to finish before reuse (#911, #915).
+- **POSIX Native Binary Hardening** - Enable stack protection and supported fortification for the native extension, with additional Linux linker hardening (#810).
 
 ### Bug Fixes
 
-- **Reliable Bulk Copy After Upgrades** - Bulk copy and async loading import the native Rust extension directly, so they continue to work after upgrading from 1.15.0 even when the shared package initializer is missing (#860).
-- **Bounded Pooled Connection Checkout** - Validation of an unresponsive pooled socket now observes the configured login timeout and opens a replacement instead of probing stale sockets indefinitely (#859).
-- **Accurate `nextset()` Row Counts** - Moving to the next result now refreshes `rowcount` for subsequent data-modification statements and resets it for row-producing results (#864).
-- **PEP 249 `Timestamp()` Compatibility** - The `microsecond` argument is optional and defaults to zero, so the standard six-argument constructor works as specified (#872).
-- **UTF-8 Bulk Copy Encoding** - Narrow values now honor UTF-8 flags and SQL sort IDs when encoded for bulk copy, preventing multibyte data failures against UTF-8 destinations (#875, via `mssql-python-rs`).
-- **Bulk Copy Identifier Validation** - Server-qualified four-part destinations are rejected before metadata retrieval or command generation; valid targets remain limited to `database.schema.table` (#875, via `mssql-python-rs`).
-- **Preserved Bulk Copy Datetime Precision** - String values targeting `DATETIME2` and `DATETIMEOFFSET` preserve seven fractional digits, trailing `Z`, and supported ISO forms without Python-version-dependent truncation (#875, via `mssql-python-rs`).
+- **Lossless Batch Parameter Inference** - Preserve Unicode, Decimal, and mixed-type values in `executemany` batches, including embedded and trailing NULs, while retaining explicit input-size overrides (#907).
+- **Numeric Binding for Money-Range Decimals** - Bind auto-detected `executemany` Decimal columns as `SQL_NUMERIC` with batch-wide precision and scale, avoiding the money-range VARCHAR shortcut that can cause numeric overflow (#752).
+- **Korean VARCHAR Encoding** - Include and verify CP949 conversion modules in manylinux builds to restore Korean VARCHAR conversion fidelity (#910).
 
 For more information, please visit the project link on Github: https://github.com/microsoft/mssql-python
  

@@ -6,7 +6,12 @@ Warning:
     may change without notice.
 """
 
-from typing import Any, Optional
+from collections.abc import Awaitable
+from types import TracebackType
+from typing import Any, Optional, Protocol, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .._pycore_types import AsyncCoreConnection
 
 from ..logging import logger
 from ._native import load_py_core
@@ -27,12 +32,29 @@ from .exception_translator import (
 )
 
 
+class _AccessToken(Protocol):
+    @property
+    def token(self) -> str: ...
+
+
+class AsyncTokenProvider(Protocol):
+    """Caller-owned async credential returning an object with a token string."""
+
+    def get_token(self, scope: str, /) -> Awaitable[_AccessToken]:
+        """Acquire a token without blocking the caller's event loop."""
+        ...
+
+
 class _AsyncConnection:
     """Thin Python wrapper over ``mssql_py_core.PyAsyncConnection``.
 
     Warning:
         This preview API is under active development and is not intended for production use.
         Its signatures, behavior, error handling, and compatibility may change without notice.
+
+    Busy or broken connection operations raise OperationalError; closed connections raise
+    InterfaceError. The original backend exception is retained as __cause__, whether the
+    backend uses a built-in RuntimeError or a native DB-API exception.
     """
 
     Warning = Warning
@@ -46,7 +68,7 @@ class _AsyncConnection:
     ProgrammingError = ProgrammingError
     NotSupportedError = NotSupportedError
 
-    def __init__(self, py_core_async_connection: Any) -> None:
+    def __init__(self, py_core_async_connection: "AsyncCoreConnection") -> None:
         self._py_core_async_connection = py_core_async_connection
 
     @classmethod
@@ -56,8 +78,16 @@ class _AsyncConnection:
         autocommit: bool = False,
         timeout: int = 0,
         python_logger: Optional[Any] = None,
+        *,
+        token_provider: Optional[AsyncTokenProvider] = None,
     ) -> "_AsyncConnection":
-        """Establish an asynchronous connection from an ODBC connection string."""
+        """Establish a direct, unpooled async connection.
+
+        ``token_provider`` supplies a caller-owned async credential. It cannot
+        be combined with Authentication, UID, PWD, or Trusted_Connection=Yes.
+        Py-core acquires tokens and manages built-in azure.identity.aio
+        credentials; it never closes a caller-supplied provider.
+        """
         logger_bridge = python_logger
         if logger_bridge is None and logger.is_debug_enabled:
             logger_bridge = logger
@@ -77,6 +107,7 @@ class _AsyncConnection:
                 client_context_dict,
                 python_logger=logger_bridge,
                 autocommit=autocommit,
+                token_provider=token_provider,
             )
         logger.debug("AsyncConnection.connect: connected")
         return cls(py_core_async_connection)
@@ -116,7 +147,12 @@ class _AsyncConnection:
         logger.debug("AsyncConnection.__aenter__: context entered")
         return self
 
-    async def __aexit__(self, exc_type, exc_value, traceback) -> Any:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
         logger.debug(
             "AsyncConnection.__aexit__: exiting context; block_error=%s",
             exc_type is not None,

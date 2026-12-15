@@ -4,6 +4,7 @@
 #include "connection/connection.h"
 #include "connection/connection_pool.h"
 #include "logger_bridge.hpp"
+#include "utf_utils.h"
 #include <pybind11/embed.h>
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@ struct Handle {
     bool pendingWork = false;
     bool resetPending = false;
     SQLULEN loginTimeout = 0;
+    SQLULEN connectionTimeout = 0;
 };
 
 std::unordered_map<SQLHANDLE, std::unique_ptr<Handle>> handles;
@@ -34,9 +36,12 @@ std::string failNext;
 int commits = 0;
 int logins = 0;
 std::vector<SQLULEN> loginTimeouts;
+std::vector<SQLULEN> connectionTimeouts;
+std::vector<SQLULEN> validationTimeouts;
 std::function<void()> duringFree;
 std::function<void()> duringRollbackBatch;
 std::function<void()> duringReset;
+bool rejectReadCommitted = false;
 
 struct CallbackScope {
     std::function<void()>& hook;
@@ -94,6 +99,8 @@ SQLRETURN SQL_API login(SQLHDBC dbc, SQLHWND, SQLWCHAR*, SQLSMALLINT,
 
 SQLRETURN SQL_API setAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value, SQLINTEGER length) {
     if (attribute == SQL_ATTR_CONNECTION_TIMEOUT) {
+        handles.at(dbc)->connectionTimeout = reinterpret_cast<SQLULEN>(value);
+        connectionTimeouts.push_back(handles.at(dbc)->connectionTimeout);
         return SQL_SUCCESS;
     }
     std::string operation = "attribute";
@@ -102,6 +109,7 @@ SQLRETURN SQL_API setAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value, S
     } else if (attribute == SQL_ATTR_RESET_CONNECTION) {
         operation = "reset";
     } else if (attribute == SQL_ATTR_TXN_ISOLATION) {
+        validationTimeouts.push_back(handles.at(dbc)->connectionTimeout);
         operation = "isolation";
     }
     auto ret = record(operation);
@@ -130,7 +138,7 @@ SQLRETURN SQL_API setAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value, S
 SQLRETURN SQL_API getAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value,
                          SQLINTEGER, SQLINTEGER*) {
     if (attribute == SQL_ATTR_CONNECTION_TIMEOUT) {
-        *static_cast<SQLULEN*>(value) = 0;
+        *static_cast<SQLULEN*>(value) = handles.at(dbc)->connectionTimeout;
         return SQL_SUCCESS;
     }
     auto ret = record(attribute == SQL_ATTR_AUTOCOMMIT ? "get" : "alive");
@@ -156,7 +164,12 @@ SQLRETURN SQL_API endTran(SQLSMALLINT, SQLHANDLE dbc, SQLSMALLINT completion) {
     return ret;
 }
 
-SQLRETURN SQL_API executeDirect(SQLHSTMT statement, SQLWCHAR*, SQLINTEGER) {
+SQLRETURN SQL_API executeDirect(SQLHSTMT statement, SQLWCHAR* query, SQLINTEGER) {
+    size_t length = 0;
+    while (query[length] != 0) {
+        ++length;
+    }
+    const auto sql = dupeSqlWCharAsUtf16Le(query, length);
     if (duringRollbackBatch) duringRollbackBatch();
     auto& handle = *handles.at(handles.at(statement)->parent);
     if (handle.resetPending) {
@@ -164,6 +177,10 @@ SQLRETURN SQL_API executeDirect(SQLHSTMT statement, SQLWCHAR*, SQLINTEGER) {
         handle.resetPending = false;
     }
     auto ret = record("rollback_batch");
+    if (rejectReadCommitted &&
+        sql.find(u"SET TRANSACTION ISOLATION LEVEL READ COMMITTED") != std::u16string::npos) {
+        ret = SQL_ERROR;
+    }
     if (SQL_SUCCEEDED(ret)) {
         handle.transaction = handle.pendingWork = false;
     }
@@ -385,6 +402,9 @@ void resetScenario() {
     calls.clear();
     commits = logins = 0;
     loginTimeouts.clear();
+    connectionTimeouts.clear();
+    validationTimeouts.clear();
+    rejectReadCommitted = false;
 }
 }  // namespace
 
@@ -411,6 +431,15 @@ int main() {
         std::cout << "PASS " << name << '\n';
     };
     try {
+        run("autocommit pool return does not require READ COMMITTED support", [] {
+            rejectReadCommitted = true;
+            auto connection = acquire();
+            auto statement = connection->allocStatementHandle();
+            startWork(statement);
+            statement.reset();
+            connection->close();
+            checkParked();
+        });
         run("getInfo size queries allow null output and length pointers", [] {
             Handle handle{SQL_HANDLE_DBC, nullptr};
             SQLSMALLINT length = 0;
@@ -596,6 +625,53 @@ int main() {
             }
             require(logins == 1, "Empty leases did not reuse the physical connection");
         });
+        for (bool generic : {false, true}) {
+            for (bool autocommit : {false, true}) {
+                run("autocommit setters probe only to preserve or invalidate pending Arrow rows",
+                    [generic, autocommit] {
+                    auto connection = acquire();
+                    const SQLINTEGER mode = autocommit ? SQL_AUTOCOMMIT_ON : SQL_AUTOCOMMIT_OFF;
+                    connection->setAttr(SQL_ATTR_AUTOCOMMIT, py::int_(mode));
+                    auto statement = connection->allocStatementHandle();
+                    auto pending = std::make_shared<PendingArrowRows>(0, 1, SQL_C_CHAR, false);
+                    pending->count = 1;
+                    statement->setPendingArrowRows(pending);
+                    const auto generation = statement->pendingArrowSnapshot().first;
+                    calls.clear();
+                    if (generic) {
+                        connection->setAttr(SQL_ATTR_AUTOCOMMIT, py::int_(mode));
+                    } else {
+                        connection->setAutocommit(autocommit);
+                    }
+                    if (autocommit) {
+                        expectCalls({"get", "on"});
+                    } else {
+                        expectCalls({"get", "off"});
+                    }
+                    require(statement->pendingArrowRows() == pending &&
+                                statement->pendingArrowSnapshot().first == generation,
+                            "Idempotent setter discarded pending Arrow rows");
+                    calls.clear();
+                    if (generic) {
+                        connection->setAttr(SQL_ATTR_AUTOCOMMIT,
+                                            py::int_(autocommit ? SQL_AUTOCOMMIT_OFF
+                                                               : SQL_AUTOCOMMIT_ON));
+                    } else {
+                        connection->setAutocommit(!autocommit);
+                    }
+                    if (autocommit) {
+                        expectCalls({"get", "off"});
+                    } else {
+                        expectCalls({"get", "on"});
+                    }
+                    require(!statement->pendingArrowRows() &&
+                                statement->pendingArrowSnapshot().first == generation + 1,
+                            "Changed autocommit mode retained pending Arrow rows");
+                    statement.reset();
+                    connection->close();
+                });
+            }
+        }
         run("new login and repeated setters do not establish clean proof", [] {
             auto connection = acquire();
             calls.clear();
@@ -669,6 +745,27 @@ int main() {
             require(logins == 1 && loginTimeouts == std::vector<SQLULEN>{30},
                     "Timed leases did not reuse the physical connection with timeout 30");
         });
+        for (const auto& timeouts : std::vector<std::array<SQLULEN, 3>>{
+                 {15, 1, 1}, {3, 7, 3}, {0, 1, 1},
+                 {15, 0, 15}, {0, 0, 15}, {15, 15, 15}}) {
+            run("checkout uses the shorter positive timeout and restores the original", [&timeouts] {
+                py::dict attrs;
+                attrs[py::int_(SQL_ATTR_LOGIN_TIMEOUT)] = py::int_(timeouts[0]);
+                attrs[py::int_(SQL_ATTR_CONNECTION_TIMEOUT)] = py::int_(timeouts[1]);
+                auto connection = acquire(true, attrs);
+                connection->close();
+                connectionTimeouts.clear();
+                connection = acquire(true, attrs);
+                require(logins == 1, "Timeout configuration prevented physical connection reuse");
+                require(validationTimeouts == std::vector<SQLULEN>{timeouts[2]},
+                        "Checkout validation ignored the shorter positive timeout");
+                require(connectionTimeouts == std::vector<SQLULEN>{timeouts[2], timeouts[1]},
+                        "Checkout did not set and restore the connection timeout");
+                require(connection->getConnectionTimeout() == timeouts[1],
+                        "Checkout changed the lease's connection timeout");
+                connection->close();
+            });
+        }
         run("valid scalar timeout cannot make dirty work clean", [] {
             warm();
             auto connection = acquire();
@@ -841,6 +938,96 @@ int main() {
                     require(SQL_SUCCEEDED(freeHandle(SQL_HANDLE_STMT, nativeStatement)),
                             "Test orphan cleanup failed");
                 }
+            });
+        }
+        for (bool pooled : {false, true}) {
+            for (bool autocommit : {false, true}) {
+                run("explicit discard reclaims children and releases capacity without check-in",
+                    [pooled, autocommit] {
+                    auto connection = acquire(pooled);
+                    connection->setAutocommit(autocommit);
+                    auto statement = connection->allocStatementHandle();
+                    startWork(statement);
+                    const auto nativeStatement = statement->get();
+                    const auto dbc = handles.at(nativeStatement)->parent;
+                    calls.clear();
+                    connection->discard();
+                    expectCalls({"off", "rollback", "disconnect", "free"});
+                    require(handles.count(nativeStatement) == 0 && handles.count(dbc) == 0,
+                            "Explicit discard retained native handles");
+                    require(statement->isImplicitlyFreed(), "Discard retained a usable alias");
+                    require(commits == 0, "Explicit discard committed pending work");
+                    calls.clear();
+                    connection->discard();
+                    statement.reset();
+                    connection.reset();
+                    expectCalls({});
+                    connection = acquire(pooled);
+                    require(logins == 2, "Discard did not replace the physical connection");
+                    connection->close();
+                });
+            }
+            run("explicit discard retires a connection after failed child release", [pooled] {
+                auto connection = acquire(pooled);
+                auto statement = connection->allocStatementHandle();
+                failNext = "free";
+                require(statement->freeHandle() == SQL_ERROR, "Expected failed child release");
+                connection->discard();
+                require(statement->isImplicitlyFreed(), "Failed child survived explicit discard");
+                connection = acquire(pooled);
+                require(logins == 2, "Failed child prevented release of pool capacity");
+                connection->close();
+            });
+        }
+        for (bool disconnectParent : {false, true}) {
+            run("successful statement teardown releases ordinary parameter storage",
+                [disconnectParent] {
+                auto connection = acquire(false);
+                auto statement = connection->allocStatementHandle();
+                auto storage = std::make_shared<int>(42);
+                std::weak_ptr<int> retained = storage;
+                statement->boundParamBuffers.push_back(storage);
+                storage.reset();
+                failNext = "free";
+                require(statement->freeHandle() == SQL_ERROR, "Expected failed statement free");
+                require(!retained.expired(), "Failed free released bound parameter storage");
+                if (disconnectParent) {
+                    connection->discard();
+                } else {
+                    CallbackScope callback(duringFree, [&] {
+                        require(!retained.expired(), "Storage released before native free completed");
+                    });
+                    statement->freeChecked();
+                }
+                require(retained.expired(), "Retained statement wrapper kept freed parameter storage");
+                require(statement->boundParamBuffers.empty(), "Freed statement retained bindings");
+                connection->discard();
+            });
+        }
+        for (bool retrySucceeds : {false, true}) {
+            run("checked cleanup reads poisoned handle diagnostics without releasing bound storage",
+                [retrySucceeds] {
+                auto connection = acquire();
+                auto statement = connection->allocStatementHandle();
+                auto storage = std::make_shared<int>(42);
+                std::weak_ptr<int> retained = storage;
+                statement->retainFailedParameters({storage});
+                storage.reset();
+                expectFailure([&] { statement->get(); });
+                failNext = "free";
+                ErrorInfo error;
+                require(statement->freeHandle(&error) == SQL_ERROR, "Expected failed cleanup retry");
+                require(error.sqlState == "HY000" && error.ddbcErrorMsg == "failed",
+                        "Checked cleanup lost the live poisoned handle's diagnostics");
+                expectFailure([&] { statement->get(); });
+                require(!retained.expired(), "Failed cleanup released bound parameter storage");
+                if (retrySucceeds) {
+                    statement->freeChecked();
+                } else {
+                    connection->discard();
+                }
+                require(retained.expired(), "Successful teardown retained parameter storage");
+                connection->discard();
             });
         }
         run("failed cursor free discards the connection and invalidates surviving aliases", [] {

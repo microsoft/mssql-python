@@ -149,6 +149,7 @@ print(f"Detected architecture: {arch} (platform tag: {platform_tag})")
 package_data = {
     "mssql_python": [
         "py.typed",
+        "*.pyi",
         "ddbc_bindings.cp*.pyd",
         "ddbc_bindings.cp*.so",
         # msvcp140.dll (VC++ runtime) is copied next to the compiled extension by
@@ -160,7 +161,7 @@ package_data = {
 
 setup(
     name="mssql-python",
-    version="1.17.0",
+    version="1.19.0",
     description="A Python library for interacting with Microsoft SQL Server",
     long_description=open("PyPI_Description.md", encoding="utf-8").read(),
     long_description_content_type="text/markdown",
@@ -183,6 +184,7 @@ setup(
     ],
     extras_require={
         "pyarrow": ["pyarrow>=14.0.0"],
+        "azure-async": ["azure-identity>=1.25.3", "aiohttp>=3.12"],
     },
     classifiers=[
         "Operating System :: Microsoft :: Windows",

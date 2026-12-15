@@ -30,7 +30,7 @@ def _fetch(cursor, method):
         while (row := cursor.fetchone()) is not None:
             rows.append(row)
     else:
-        while batch := cursor.fetchmany(1000):
+        while batch := cursor.fetchmany(1 if method == "fetchmany_one" else 1000):
             rows.extend(batch)
     return rows
 
@@ -44,7 +44,7 @@ def connection(conn_str):
         connection.close()
 
 
-@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("method", (*METHODS, "fetchmany_one"))
 @pytest.mark.parametrize("width", (1, 32))
 def test_converter_native_bytes_and_row_major_order(connection, method, width):
     inputs = []
@@ -53,6 +53,7 @@ def test_converter_native_bytes_and_row_major_order(connection, method, width):
     bridge_name = {
         "fetchone": "DDBCSQLFetchOne",
         "fetchmany": "DDBCSQLFetchMany",
+        "fetchmany_one": "DDBCSQLFetchMany",
         "fetchall": "DDBCSQLFetchAll",
     }[method]
     bridge = getattr(ddbc_bindings, bridge_name)
@@ -88,7 +89,7 @@ def test_converter_native_bytes_and_row_major_order(connection, method, width):
     assert native_apply(raw_values, [lambda raw: raw] * len(raw_values)) == inputs
 
 
-@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("method", (*METHODS, "fetchmany_one"))
 def test_converter_empty_nul_and_bom_values(connection, method):
     expected = ["", "\x00", "\x00\x00", "\ufeff", "\ufffe", "\U0001f642"]
     calls = []
@@ -98,6 +99,14 @@ def test_converter_empty_nul_and_bom_values(connection, method):
             cursor.execute("SELECT CAST(? AS NVARCHAR(10))", [value])
             assert _fetch(cursor, method)[0][0] == value.encode("utf-16-le")
     assert calls == [value.encode("utf-16-le") for value in expected]
+
+
+def test_fetchall_converter_reads_wide_bound_text_after_unbind(connection):
+    connection.add_output_converter(mssql_python.SQL_WVARCHAR, lambda raw: raw)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT CAST(NCHAR(233) + NCHAR(0) AS nvarchar(4000))")
+        value = cursor.fetchall()[0][0]
+    assert value == "\u00e9\0".encode("utf-16le")
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -177,7 +186,10 @@ def test_converter_null_bypass_and_arbitrary_results(connection, method):
 
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("mutation", ("replace", "remove", "clear"))
-def test_converter_mutation_during_fetch_preserves_batch_snapshot(connection, method, mutation):
+@pytest.mark.parametrize("source", ("query", "procedure"))
+def test_converter_mutation_during_fetch_preserves_batch_snapshot(
+    connection, method, mutation, source
+):
     inputs = []
 
     def original(raw):
@@ -192,7 +204,14 @@ def test_converter_mutation_during_fetch_preserves_batch_snapshot(connection, me
 
     connection.add_output_converter(mssql_python.SQL_WVARCHAR, original)
     with connection.cursor() as cursor:
-        cursor.execute("SELECT CAST(N'abc' AS NVARCHAR(10)) FROM (VALUES (1), (2), (3)) AS v(n)")
+        query = "SELECT CAST(N'abc' AS NVARCHAR(10)) FROM (VALUES (1), (2), (3)) AS v(n)"
+        if source == "procedure":
+            cursor.execute(
+                f"CREATE PROCEDURE #converter_snapshot AS BEGIN SET NOCOUNT ON; {query}; END"
+            )
+            cursor.callproc("#converter_snapshot")
+        else:
+            cursor.execute(query)
         rows = _fetch(cursor, method)
         expected = ["old"] * 3
         if method == "fetchone":
@@ -617,7 +636,7 @@ def test_converter_respects_narrow_decoding_settings(connection, method):
     assert row[0] == observed[0]
 
 
-@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("method", (*METHODS, "fetchmany_one"))
 @pytest.mark.parametrize("raw_utf16", ("0x00D8", "0x00DC", "0x00D84100"))
 def test_malformed_text_retains_legacy_fetch_behavior(connection, method, raw_utf16):
     outcomes = []

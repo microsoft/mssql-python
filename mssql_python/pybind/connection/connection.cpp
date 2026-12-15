@@ -15,10 +15,58 @@
 #include <vector>
 
 #define SQL_MAX_SMALL_INT 32767        // Maximum value for SQLSMALLINT
+#define ACCESS_TOKEN_LENGTH_HEADER_SIZE 4
+static constexpr SQLINTEGER kRegisteredApplicationAttribute = 1406;
 
 // Logging uses LOG() macro for all diagnostic output
 #include "logger_bridge.hpp"
 #include "performance_counter.hpp"
+
+static void validateAccessTokenStructure(const py::object& value) {
+    const bool isBytes = py::isinstance<py::bytes>(value);
+    if (!isBytes && !py::isinstance<py::bytearray>(value)) {
+        ThrowStdException("SQL_COPT_SS_ACCESS_TOKEN must be supplied as bytes or bytearray.");
+    }
+    const Py_ssize_t bufferSize =
+        isBytes ? PyBytes_GET_SIZE(value.ptr()) : PyByteArray_GET_SIZE(value.ptr());
+    if (bufferSize < ACCESS_TOKEN_LENGTH_HEADER_SIZE ||
+        bufferSize > std::numeric_limits<SQLINTEGER>::max()) {
+        ThrowStdException(
+            "Invalid SQL_COPT_SS_ACCESS_TOKEN structure: expected a 4-byte length "
+            "header and a payload that fits SQLINTEGER.");
+    }
+    const char* data =
+        isBytes ? PyBytes_AS_STRING(value.ptr()) : PyByteArray_AS_STRING(value.ptr());
+    SQLUINTEGER payloadLength = 0;
+    for (int i = 0; i < ACCESS_TOKEN_LENGTH_HEADER_SIZE; ++i) {
+        payloadLength |=
+            static_cast<SQLUINTEGER>(static_cast<unsigned char>(data[i])) << (8 * i);
+    }
+    if (payloadLength == 0 || payloadLength % 2 != 0 ||
+        static_cast<size_t>(payloadLength) !=
+            static_cast<size_t>(bufferSize - ACCESS_TOKEN_LENGTH_HEADER_SIZE)) {
+        ThrowStdException(
+            "Invalid SQL_COPT_SS_ACCESS_TOKEN structure: the length header must "
+            "match a non-empty, even-length token payload.");
+    }
+}
+
+static void validateAccessTokenAttributes(const py::dict& attrs) {
+    // Match applyAttrsBefore's key conversion rather than Python dictionary equality.
+    for (const auto& item : attrs) {
+        int key;
+        try {
+            key = py::cast<int>(item.first);
+        } catch (const py::cast_error&) {
+            continue;
+        } catch (const py::error_already_set&) {
+            continue;
+        }
+        if (key == SQL_COPT_SS_ACCESS_TOKEN) {
+            validateAccessTokenStructure(py::reinterpret_borrow<py::object>(item.second));
+        }
+    }
+}
 
 static bool isPythonFinalizing() {
     if (Py_IsInitialized() == 0) {
@@ -116,7 +164,7 @@ void Connection::connect(const py::dict& attrs_before) {
 
 void Connection::disconnect(bool rollbackBeforeDisconnect) {
     PERF_TIMER("Connection::disconnect");
-    clearResultMetadata();
+    clearResultMetadata(true);
     // Determine GIL state once, up front. disconnect() runs both from
     // pybind11-bound methods (GIL held) and from GIL-less destructor / shutdown
     // paths: Connection::~Connection() dropping the last shared_ptr, or teardown
@@ -174,6 +222,10 @@ void Connection::disconnect(bool rollbackBeforeDisconnect) {
                 for (const auto& handle : childHandles) {
                     handle->markImplicitlyFreed();
                 }
+                for (const auto& buffers : _cleanupState->failedBindingBuffers) {
+                    buffers->release();
+                }
+                _cleanupState->failedBindingBuffers.clear();
                 _childStatementHandles.clear();
                 _allocationsSinceCompaction = 0;
             }
@@ -249,25 +301,15 @@ void Connection::abandonDuringFinalization() noexcept {
     _dbcHandle.reset();
 }
 
-// TODO(microsoft): Add an exception class in C++ for error handling,
-// DB spec compliant
 void Connection::checkError(SQLRETURN ret) const {
     if (!SQL_SUCCEEDED(ret)) {
-        // Format: "SQLSTATE:XXXXX:<odbc_error_message>" — parsed by _raise_connection_error()
         ErrorInfo err = SQLCheckError_Wrap(SQL_HANDLE_DBC, _dbcHandle, ret);
-        std::string sqlState = err.sqlState;
-        std::string errorMsg = err.ddbcErrorMsg;
-        // Only add SQLSTATE prefix if we have a valid 5-character code
-        if (sqlState.length() == 5) {
-            ThrowStdException("SQLSTATE:" + sqlState + ":" + errorMsg);
-        } else {
-            // No valid SQLSTATE (e.g., SQL_INVALID_HANDLE) — throw clean error message
-            ThrowStdException(errorMsg);
-        }
+        throw NativeDatabaseError(err);
     }
 }
 
-void Connection::clearResultMetadata() {
+void Connection::clearResultMetadata(bool discardPendingRows,
+                                     std::optional<int64_t> requestedAutocommit) {
     std::vector<SqlHandlePtr> handles;
     {
         std::lock_guard<std::mutex> lock(_childHandlesMutex);
@@ -278,10 +320,21 @@ void Connection::clearResultMetadata() {
             }
         }
     }
+    // Pool checkout and setters without pending rows need no extra ODBC probe.
+    if (requestedAutocommit &&
+        std::any_of(handles.begin(), handles.end(),
+                    [](const auto& handle) { return bool(handle->pendingArrowRows()); })) {
+        const SQLINTEGER currentMode = getAutocommit() ? SQL_AUTOCOMMIT_ON : SQL_AUTOCOMMIT_OFF;
+        discardPendingRows = *requestedAutocommit != currentMode;
+    }
     // Releasing the last handle can acquire the connection cleanup gate.
     // Keep that destruction outside the child-list lock.
     for (const auto& handle : handles) {
-        handle->resultMetadata.clear();
+        if (discardPendingRows) {
+            handle->clearResult();
+        } else {
+            handle->resultMetadata.clear();
+        }
     }
 }
 
@@ -294,7 +347,7 @@ void Connection::commit() {
     }
     updateLastUsed();
     LOG("Committing transaction");
-    clearResultMetadata();
+    clearResultMetadata(true);
     SQLRETURN ret;
     {
         // Release the GIL during the blocking SQLEndTran network round-trip.
@@ -313,7 +366,7 @@ void Connection::rollback() {
     }
     updateLastUsed();
     LOG("Rolling back transaction");
-    clearResultMetadata();
+    clearResultMetadata(true);
     SQLRETURN ret;
     {
         // Release the GIL during the blocking SQLEndTran network round-trip.
@@ -332,14 +385,15 @@ void Connection::setAutocommit(bool enable, bool force) {
     if (!_dbcHandle) {
         ThrowStdException("Connection handle not allocated");
     }
-    clearResultMetadata();
     // Only successful native sanitation with no retained statement/raw handle
     // aliases proves ON. A new login or _autocommit alone is not proof.
     if (!force && enable && _dbcHandle->get() && _poolClean && !_poolProofDisabled) {
+        clearResultMetadata();
         _autocommit = true;
         return;
     }
     SQLINTEGER value = enable ? SQL_AUTOCOMMIT_ON : SQL_AUTOCOMMIT_OFF;
+    clearResultMetadata(true, value);
     LOG("Setting autocommit=%d", enable);
     SQLRETURN ret;
     {
@@ -404,9 +458,7 @@ SqlHandlePtr Connection::allocStatementHandle() {
         if (!SQL_SUCCEEDED(ret)) {
             // Snapshot diagnostics before disconnect can overwrite/free the DBC.
             ErrorInfo err = SQLReadError(SQL_HANDLE_DBC, _dbcHandle->get(), ret);
-            ThrowStdException(err.sqlState.length() == 5
-                                  ? "SQLSTATE:" + err.sqlState + ":" + err.ddbcErrorMsg
-                                  : err.ddbcErrorMsg);
+            throw NativeDatabaseError(err);
         }
         stmtHandle = std::make_shared<SqlHandle>(static_cast<SQLSMALLINT>(SQL_HANDLE_STMT),
                                                 stmt, _cleanupState);
@@ -442,7 +494,8 @@ SqlHandlePtr Connection::allocStatementHandle() {
     return stmtHandle;
 }
 
-SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value) {
+SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value, bool& odbcCalled) {
+    odbcCalled = false;
     _poolClean = false;
     _poolSessionReset = false;
     // A scalar login timeout only bounds connection establishment; it cannot
@@ -453,7 +506,7 @@ SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value) {
     if (!scalarLoginTimeout) {
         _poolProofDisabled = true;
     }
-    clearResultMetadata();
+    clearResultMetadata(attribute == SQL_ATTR_RESET_CONNECTION);
     LOG("Setting SQL attribute=%d", attribute);
     // SQLPOINTER ptr = nullptr;
     // SQLINTEGER length = 0;
@@ -477,6 +530,10 @@ SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value) {
         return SQL_ERROR;
     }
 
+    if (attribute == SQL_COPT_SS_ACCESS_TOKEN) {
+        validateAccessTokenStructure(value);
+    }
+
     if (py::isinstance<py::int_>(value)) {
         // Get the integer value
         int64_t longValue;
@@ -494,12 +551,16 @@ SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value) {
              static_cast<uint64_t>(longValue) > std::numeric_limits<SQLUINTEGER>::max())) {
             _poolProofDisabled = true;
         }
+        if (attribute == SQL_ATTR_AUTOCOMMIT) {
+            clearResultMetadata(true, longValue);
+        }
 
         SQLRETURN ret;
         {
             // Release the GIL around the ODBC call for consistency with the
             // other connection-attribute paths; some attributes can block.
             py::gil_scoped_release release;
+            odbcCalled = true;
             ret = SQLSetConnectAttr_ptr(
                 _dbcHandle->get(), attribute,
                 reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(longValue)), SQL_IS_INTEGER);
@@ -550,6 +611,7 @@ SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value) {
             SQLRETURN ret;
             {
                 py::gil_scoped_release release;
+                odbcCalled = true;
                 ret = SQLSetConnectAttr_ptr(_dbcHandle->get(), attribute, ptr, length);
             }
             if (!SQL_SUCCEEDED(ret)) {
@@ -604,6 +666,7 @@ SQLRETURN Connection::setAttribute(SQLINTEGER attribute, py::object value) {
             SQLRETURN ret;
             {
                 py::gil_scoped_release release;
+                odbcCalled = true;
                 ret = SQLSetConnectAttr_ptr(_dbcHandle->get(), attribute, ptr, length);
             }
             if (!SQL_SUCCEEDED(ret)) {
@@ -631,21 +694,27 @@ void Connection::applyAttrsBefore(const py::dict& attrs) {
             continue;
         }
 
-        // Python injects the requested lease mode into attrs_before so pooled
-        // checkout can configure it under a bounded timeout. Unlike arbitrary
-        // attributes, this scalar is fully tracked and must not permanently
-        // disable the clean-connection proof.
+        // These pre-connect scalars cannot retain buffers or execute user work.
+        // Registered identity is immutable after login and partitions Python pools.
         const bool preservePoolProof =
-            key == SQL_ATTR_AUTOCOMMIT && PyLong_CheckExact(item.second.ptr());
+            (key == SQL_ATTR_AUTOCOMMIT || key == kRegisteredApplicationAttribute) &&
+            PyLong_CheckExact(item.second.ptr());
         const bool poolProofDisabled = _poolProofDisabled;
-        SQLRETURN ret = setAttribute(key, py::reinterpret_borrow<py::object>(item.second));
+        bool odbcCalled;
+        SQLRETURN ret = setAttribute(key, py::reinterpret_borrow<py::object>(item.second),
+                                    odbcCalled);
         if (preservePoolProof) {
             _poolProofDisabled = poolProofDisabled;
         }
         if (!SQL_SUCCEEDED(ret)) {
             std::string attrName = std::to_string(key);
             std::string errorMsg = "Failed to set attribute " + attrName + " before connect";
-            ThrowStdException(errorMsg);
+            ErrorInfo error;
+            // Local validation/conversion failures leave previous DBC diagnostics intact.
+            if (odbcCalled) {
+                error = SQLCheckError_Wrap(SQL_HANDLE_DBC, _dbcHandle, ret);
+            }
+            throw NativeDatabaseError(error, errorMsg);
         }
     }
 }
@@ -671,7 +740,7 @@ bool Connection::reset(unsigned int timeoutSeconds, bool autocommit) {
         return false;
     }
     const bool sessionClean = _poolClean && _poolSessionReset && !_poolProofDisabled;
-    clearResultMetadata();
+    clearResultMetadata(true);
     // Login and statement timeouts do not bound connection-attribute calls.
     // Keep a finite connection timeout through reset and lease configuration;
     // retain it on failure so discarding the candidate is bounded too (#854).
@@ -682,11 +751,14 @@ bool Connection::reset(unsigned int timeoutSeconds, bool autocommit) {
         LOG("Failed to read pooled connection timeout (ret=%d). Marking as dead.", ret);
         return false;
     }
+    const SQLULEN validationTimeout = originalTimeout > 0
+        ? std::min(originalTimeout, static_cast<SQLULEN>(timeoutSeconds))
+        : static_cast<SQLULEN>(timeoutSeconds);
     {
         py::gil_scoped_release release;
         ret = SQLSetConnectAttr_ptr(
             _dbcHandle->get(), SQL_ATTR_CONNECTION_TIMEOUT,
-            reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(timeoutSeconds)), SQL_IS_UINTEGER);
+            reinterpret_cast<SQLPOINTER>(validationTimeout), SQL_IS_UINTEGER);
     }
     if (!SQL_SUCCEEDED(ret)) {
         LOG("Failed to set pooled connection timeout (ret=%d). Marking as dead.", ret);
@@ -775,7 +847,7 @@ void Connection::prepareForPool() {
     _poolSessionReset = false;
     clearResultMetadata();
     SQLRETURN ret;
-    std::string statementError;
+    std::optional<ErrorInfo> statementError;
     bool sessionReset = false;
     {
         // One GIL release and metadata invalidation for the whole sequence.
@@ -803,23 +875,18 @@ void Connection::prepareForPool() {
                 SQLHANDLE statement = nullptr;
                 ret = SQLAllocHandle_ptr(SQL_HANDLE_STMT, _dbcHandle->get(), &statement);
                 if (SQL_SUCCEEDED(ret)) {
+                    // Checkout restores isolation. Doing so here is redundant
+                    // and rejects dedicated SQL pools that do not support READ COMMITTED.
                     const std::u16string rollbackQuery =
-                        u"IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; "
-                        u"SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+                        u"IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION";
                     ret = SQLExecDirect_ptr(statement,
                                             reinterpretU16stringAsSqlWChar(rollbackQuery), SQL_NTS);
                     if (!SQL_SUCCEEDED(ret)) {
-                        ErrorInfo error = SQLReadError(SQL_HANDLE_STMT, statement, ret);
-                        statementError = error.sqlState.length() == 5
-                            ? "SQLSTATE:" + error.sqlState + ":" + error.ddbcErrorMsg
-                            : error.ddbcErrorMsg;
+                        statementError = SQLReadError(SQL_HANDLE_STMT, statement, ret);
                     }
                     SQLRETURN freeRet = SQLFreeHandle_ptr(SQL_HANDLE_STMT, statement);
                     if (SQL_SUCCEEDED(ret) && !SQL_SUCCEEDED(freeRet)) {
-                        ErrorInfo error = SQLReadError(SQL_HANDLE_STMT, statement, freeRet);
-                        statementError = error.sqlState.length() == 5
-                            ? "SQLSTATE:" + error.sqlState + ":" + error.ddbcErrorMsg
-                            : error.ddbcErrorMsg;
+                        statementError = SQLReadError(SQL_HANDLE_STMT, statement, freeRet);
                         ret = freeRet;
                     }
                     sessionReset = SQL_SUCCEEDED(ret);
@@ -837,8 +904,8 @@ void Connection::prepareForPool() {
             }
         }
     }
-    if (!statementError.empty()) {
-        ThrowStdException(statementError);
+    if (statementError) {
+        throw NativeDatabaseError(*statementError);
     }
     checkError(ret);
     // A weak_ptr expires before its destructor finishes. Read the count before
@@ -867,24 +934,21 @@ py::dict Connection::invokeTokenFactory(const py::object& tokenFactory,
                                         long long& outExpiryEpoch) {
     outExpiryEpoch = 0;
     py::object result = tokenFactory();
+    py::dict attrs;
     // New contract: factory returns (attrs, expires_on). Remain
     // backward compatible with the legacy contract where it returned a
     // bare attrs dict.
-    if (py::isinstance<py::tuple>(result)) {
+    if (py::isinstance<py::tuple>(result) && py::len(result) >= 1) {
         py::tuple parts = result.cast<py::tuple>();
-        // Defensive: a well-formed factory always returns at least (attrs,).
-        // Guard the index so a misbehaving/empty tuple falls through to the
-        // cast below (which raises a clear tuple->dict error) instead of an
-        // out-of-range access on parts[0].
-        if (parts.size() >= 1) {
-            py::dict attrs = parts[0].cast<py::dict>();
-            if (parts.size() > 1 && !parts[1].is_none()) {
-                outExpiryEpoch = parts[1].cast<long long>();
-            }
-            return attrs;
+        attrs = parts[0].cast<py::dict>();
+        if (parts.size() > 1 && !parts[1].is_none()) {
+            outExpiryEpoch = parts[1].cast<long long>();
         }
+    } else {
+        attrs = result.cast<py::dict>();
     }
-    return result.cast<py::dict>();
+    validateAccessTokenAttributes(attrs);
+    return attrs;
 }
 
 void Connection::setTokenExpiry(long long epochSeconds) {
@@ -920,6 +984,10 @@ ConnectionHandle::ConnectionHandle(const std::u16string& connStr, bool usePool,
                                    const py::object& tokenFactory)
     : _usePool(usePool), _connStr(connStr), _poolKey(poolKey.empty() ? connStr : poolKey) {
     PERF_TIMER("ConnectionHandle::ConnectionHandle");
+    // Pool hits skip setAttribute(), but explicit token buffers must still be valid.
+    if (!attrsBefore.is_none()) {
+        validateAccessTokenAttributes(attrsBefore);
+    }
     if (_usePool) {
         _conn = ConnectionPoolManager::getInstance().acquireConnection(_connStr, attrsBefore,
                                                                        _poolKey, tokenFactory,
@@ -1001,6 +1069,13 @@ void ConnectionHandle::close(bool rollbackBeforeDisconnect) {
         ConnectionPoolManager::getInstance().returnConnection(_poolKey, _originPool, _conn);
     }
     _conn = nullptr;
+}
+
+void ConnectionHandle::discard() {
+    if (_conn) {
+        ConnectionPoolManager::getInstance().discardConnection(_originPool, _conn);
+        _conn = nullptr;
+    }
 }
 
 void ConnectionHandle::commit() {
@@ -1117,7 +1192,7 @@ SQLULEN ConnectionHandle::getConnectionTimeout() const {
                                          &timeout, 0, nullptr);
     if (!SQL_SUCCEEDED(ret)) {
         ErrorInfo error = SQLCheckError_Wrap(SQL_HANDLE_DBC, handle, ret);
-        ThrowStdException("Failed to read connection timeout: " + error.ddbcErrorMsg);
+        throw NativeDatabaseError(error, "Failed to read connection timeout: " + error.ddbcErrorMsg);
     }
     return timeout;
 }
@@ -1137,26 +1212,22 @@ void ConnectionHandle::setAttr(int attribute, py::object value) {
     }
 
     // Use existing setAttribute with better error handling
-    SQLRETURN ret = _conn->setAttribute(static_cast<SQLINTEGER>(attribute), value);
+    bool odbcCalled;
+    SQLRETURN ret = _conn->setAttribute(static_cast<SQLINTEGER>(attribute), value, odbcCalled);
     if (!SQL_SUCCEEDED(ret)) {
-        // Get detailed error information from ODBC
+        const std::string errorMsg =
+            "Failed to set connection attribute " + std::to_string(attribute);
+        ErrorInfo errorInfo;
         try {
-            ErrorInfo errorInfo = SQLCheckError_Wrap(SQL_HANDLE_DBC, _conn->getDbcHandle(), ret);
-
-            std::string errorMsg =
-                "Failed to set connection attribute " + std::to_string(attribute);
-            if (!errorInfo.ddbcErrorMsg.empty()) {
-                errorMsg += ": " + errorInfo.ddbcErrorMsg;
+            if (odbcCalled) {
+                errorInfo = SQLCheckError_Wrap(SQL_HANDLE_DBC, _conn->getDbcHandle(), ret);
             }
-
-            LOG("Connection setAttribute failed: %s", errorMsg.c_str());
-            ThrowStdException(errorMsg);
-        } catch (...) {
-            // Fallback to generic error if detailed error retrieval fails
-            std::string errorMsg =
-                "Failed to set connection attribute " + std::to_string(attribute);
-            LOG("Connection setAttribute failed: %s", errorMsg.c_str());
+        } catch (const std::runtime_error& error) {
+            LOG("Connection setAttribute diagnostics failed: %s", error.what());
             ThrowStdException(errorMsg);
         }
+        LOG("Connection setAttribute failed: %s", errorMsg.c_str());
+        // Retain the legacy generic message and Python exception selection.
+        throw NativeDatabaseError(errorInfo, errorMsg);
     }
 }

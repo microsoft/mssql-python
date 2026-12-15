@@ -8,12 +8,42 @@ module based on the current platform, architecture, and Python version.
 import os
 import importlib.util
 import sys
-import platform
-import sysconfig
 import warnings
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ._ddbc_types import *
+    from ._ddbc_types import (
+        _ArrowReaderState as _ArrowReaderState,
+        _StatementOperation as _StatementOperation,
+        _QueryAdmission as _QueryAdmission,
+        _QueryOperationSlot as _QueryOperationSlot,
+        _QueryPolicyCache as _QueryPolicyCache,
+        _query_policy_eligible as _query_policy_eligible,
+        _run_query_operation as _run_query_operation,
+        _watch_query_policy as _watch_query_policy,
+        _abort_native_fetch_install as _abort_native_fetch_install,
+        _activate_native_fetch_install as _activate_native_fetch_install,
+        _begin_native_fetch_install as _begin_native_fetch_install,
+        _batch_text_metadata as _batch_text_metadata,
+        _disable_native_fetch_install as _disable_native_fetch_install,
+        _fetch_conversion_ineligible as _fetch_conversion_ineligible,
+        _fetch_observer as _fetch_observer,
+        _detect_param_types as _detect_param_types,
+        _get_odbc_driver_path as _get_odbc_driver_path,
+        _invalidate_native_fetch as _invalidate_native_fetch,
+        _make_row_mapping_base as _make_row_mapping_base,
+        _native_fetch_context as _native_fetch_context,
+        _native_fetch_methods as _native_fetch_methods,
+        _register_json_type as _register_json_type,
+        _register_vector_type as _register_vector_type,
+        _set_odbc_provider as _set_odbc_provider,
+        _watch_fetch_dependencies as _watch_fetch_dependencies,
+        _vector_buffer_size as _vector_buffer_size,
+    )
 
 
-def normalize_architecture(platform_name_param, architecture_param):
+def normalize_architecture(platform_name_param: str, architecture_param: str) -> str:
     """
     Normalize architecture names for the given platform.
 
@@ -49,7 +79,7 @@ def normalize_architecture(platform_name_param, architecture_param):
 
     if platform_name_param == "darwin":
         # For macOS, return runtime architecture
-        return platform.machine().lower()
+        return get_interpreter_architecture(platform_name_param)
 
     if platform_name_param == "linux":
         arch_map = {
@@ -74,7 +104,7 @@ def normalize_architecture(platform_name_param, architecture_param):
     )
 
 
-def get_interpreter_architecture(platform_name_param):
+def get_interpreter_architecture(platform_name_param: str) -> str:
     """
     Get the raw architecture string of the running interpreter.
 
@@ -93,12 +123,16 @@ def get_interpreter_architecture(platform_name_param):
         str: Lower case architecture string accepted by normalize_architecture()
     """
     if platform_name_param == "windows":
+        import sysconfig
+
         # 'win-amd64' -> 'amd64', 'win-arm64' -> 'arm64', 'win32' -> 'win32'
         return sysconfig.get_platform().lower().removeprefix("win-")
+    import platform
+
     return platform.machine().lower()
 
 
-def get_module_architecture(platform_name_param):
+def get_module_architecture(platform_name_param: str) -> str:
     """
     Get the architecture token used in the compiled ddbc_bindings filename.
 
@@ -128,7 +162,12 @@ def get_module_architecture(platform_name_param):
     return architecture_name
 
 
-def find_module_path(module_dir_param, python_version_param, architecture_param, extension_param):
+def find_module_path(
+    module_dir_param: str,
+    python_version_param: str,
+    architecture_param: str,
+    extension_param: str,
+) -> str:
     """
     Find the compiled ddbc_bindings module file for the running interpreter.
 
@@ -177,10 +216,18 @@ def find_module_path(module_dir_param, python_version_param, architecture_param,
     return os.path.join(module_dir_param, module_files[0])
 
 
+def _get_platform_name() -> str:
+    # The interpreter already identifies Windows; platform.system() also probes the host.
+    if sys.platform == "win32":
+        return "windows"
+    import platform
+
+    return platform.system().lower()
+
+
 # Get current Python version and architecture
 python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
-
-platform_name = platform.system().lower()
+platform_name = _get_platform_name()
 architecture = get_module_architecture(platform_name)
 
 # Validate supported platforms
@@ -205,6 +252,8 @@ module_path = find_module_path(module_dir, python_version, architecture, extensi
 # Use the original module name 'ddbc_bindings' that the C extension was compiled with
 module_name = "ddbc_bindings"
 spec = importlib.util.spec_from_file_location(module_name, module_path)
+if spec is None or spec.loader is None:
+    raise ImportError(f"Cannot create a loader for ddbc_bindings at {module_path}")
 module = importlib.util.module_from_spec(spec)
 sys.modules[module_name] = module
 spec.loader.exec_module(module)
