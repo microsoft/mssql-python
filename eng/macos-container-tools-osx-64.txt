@@ -1,5 +1,0 @@
-# Intel macOS PR validation only. Keep the Colima/Lima pair together.
-@EXPLICIT
-https://conda.anaconda.org/conda-forge/osx-64/docker-cli-29.9.0-had63097_0.conda#4a91edd87c4cdda936ee253f93fcf4d73bcf953d97203ab06d72cf50a422c83c
-https://conda.anaconda.org/conda-forge/osx-64/lima-vm-2.3.1-h125b6f8_0.conda#6ed337bea4bcf0df3f8be0df7dcba5ebca93424ddfb50bb2b148b0cd05dcfc4f
-https://conda.anaconda.org/conda-forge/osx-64/colima-0.10.3-h5839d16_0.conda#44ca2f05189e88072c5aa415e7afda42ddfb033894f0753b8e5f0021e463ce1e
