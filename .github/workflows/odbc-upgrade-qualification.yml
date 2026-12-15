@@ -49,7 +49,7 @@ jobs:
           export DB_PASSWORD
           echo "DB_PASSWORD=$DB_PASSWORD" >> "$GITHUB_ENV"
           echo "SQLCMDPASSWORD=$DB_PASSWORD" >> "$GITHUB_ENV"
-          echo "DB_CONNECTION_STRING=Server=localhost,1433;Database=TestDB;UID=sa;PWD=$DB_PASSWORD;Encrypt=yes;TrustServerCertificate=yes" >> "$GITHUB_ENV"
+          echo "DB_CONNECTION_STRING=Server=tcp:127.0.0.1,1433;Database=TestDB;UID=sa;PWD=$DB_PASSWORD;Encrypt=yes;TrustServerCertificate=yes" >> "$GITHUB_ENV"
           python eng/scripts/setup_sql_container.py --name odbc-issues \
             --owner "$GITHUB_RUN_ID.$GITHUB_JOB" \
             --image mcr.microsoft.com/mssql/server:2022-latest --database TestDB
@@ -57,6 +57,7 @@ jobs:
           docker exec -e SQLCMDPASSWORD odbc-issues /opt/mssql-tools18/bin/sqlcmd \
             -S localhost -U sa -C -b \
             -Q "ALTER DATABASE TestDB SET ALLOW_SNAPSHOT_ISOLATION ON"
+          python -c "import socket; socket.create_connection(('127.0.0.1', 1433), timeout=10).close()"
       - name: Build current main with baseline driver
         run: |
           set -euo pipefail
