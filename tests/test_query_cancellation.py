@@ -338,8 +338,12 @@ def _fetch_probe(method, lob):
             thread, done, errors = _worker(consume)
             try:
                 _blocked(control, session, locker_id)
+                active_before_cancel = cursor._query_slot.active is not None
                 cursor.cancel()
-                assert done.wait(5), "blocked fetch did not terminate"
+                assert done.wait(5), (
+                    "blocked fetch did not terminate",
+                    {"active_before_cancel": active_before_cancel},
+                )
                 thread.join(1)
                 assert len(errors) == 1 and isinstance(errors[0], OperationalError), errors
                 assert errors[0].driver_error == "Operation canceled"

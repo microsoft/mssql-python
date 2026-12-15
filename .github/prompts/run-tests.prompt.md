@@ -448,11 +448,14 @@ qualification. Do not drain all unlocked rows before starting the worker: the
 driver may wait for the final packet or lock timeout during that drain.
 
 The branch-only `ODBC cancellation qualification` workflow compares baseline and
-candidate drivers on native Linux x64 and QEMU-emulated ARM64 Python 3.13, matching
+candidate drivers on native Linux x64 and QEMU-emulated ARM64 Python 3.15, matching
 the failing ADO ARM64 client topology. SQL Server remains a native x64 disposable
 container: x64 SQL Server itself crashed before readiness under ARM64 user-mode
 emulation, so that is not a usable native-ARM64 client test target. All cancellation
-tests and 30 additional scalar-fetchone repetitions run without test retries.
+tests and 100 additional scalar-fetchone repetitions run without test retries.
+Fetch cancellation failures record whether a logical operation was active just
+before the public cancel call; an idle snapshot must not be mistaken for a driver
+failure to cancel a blocked ODBC call.
 
 ### Common Commands
 

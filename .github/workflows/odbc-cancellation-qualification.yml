@@ -27,7 +27,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.13'
+          python-version: '3.15'
+          allow-prereleases: true
       - name: Install build dependencies
         run: |
           set -euo pipefail
@@ -65,8 +66,8 @@ jobs:
           mkdir -p evidence
           python -m pytest tests/test_query_cancellation.py --reruns 0 -q \
             --junitxml=evidence/cancellation.xml
-          for attempt in $(seq 1 30); do
-            echo "Scalar fetch cancellation: $attempt/30, no retries"
+          for attempt in $(seq 1 100); do
+            echo "Scalar fetch cancellation: $attempt/100, no retries"
             python -m pytest \
               'tests/test_query_cancellation.py::test_cancel_blocked_row_fetch[scalar-fetchone]' \
               --reruns 0 -q --junitxml="evidence/repetition-$attempt.xml"
@@ -120,7 +121,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
             -e DB_CONNECTION_STRING -e DB_PASSWORD -e DRIVER_SELECTION \
             -e MSSQL_PYTHON_NATIVE_PROVIDER=msodbcsql18 \
-            python:3.13-bookworm bash -c '
+            python:3.15-rc-bookworm bash -c '
               set -euo pipefail
               apt-get update
               apt-get install -y cmake unixodbc-dev libarchive-tools patchelf
@@ -135,8 +136,8 @@ jobs:
               (cd mssql_python/pybind && ./build.sh)
               python -m pytest tests/test_query_cancellation.py --reruns 0 -q \
                 --junitxml=evidence/cancellation.xml
-              for attempt in $(seq 1 30); do
-                echo "Emulated scalar fetch cancellation: $attempt/30, no retries"
+              for attempt in $(seq 1 100); do
+                echo "Emulated scalar fetch cancellation: $attempt/100, no retries"
                 python -m pytest \
                   "tests/test_query_cancellation.py::test_cancel_blocked_row_fetch[scalar-fetchone]" \
                   --reruns 0 -q --junitxml="evidence/repetition-$attempt.xml"
