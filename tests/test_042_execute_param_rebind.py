@@ -13,15 +13,228 @@ project's fixtures from conftest.py.
 
 import datetime
 import decimal
+import gc
 import threading
 import time
 import uuid
+import weakref
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 
 import pytest
 
 from conftest import is_azure_sql_connection
-from mssql_python import connect
+from mssql_python import DatabaseError, connect, ddbc_bindings
+from mssql_python.constants import ConstantsDDBC as SQL
+
+
+@pytest.fixture
+def binding_measurement():
+    if not hasattr(ddbc_bindings, "profiling"):
+        pytest.skip("Binding operation counts require ENABLE_PROFILING=1")
+    native = ddbc_bindings.profiling
+
+    @contextmanager
+    def measure():
+        native.disable()
+        native.reset()
+        stats = {}
+        native.enable()
+        try:
+            yield stats
+        finally:
+            native.disable()
+            stats.update(native.get_stats())
+            native.reset()
+
+    yield measure
+    native.disable()
+    native.reset()
+
+
+def _bind_calls(stats):
+    assert stats["ddbc::BindParameters"]["calls"] == 1
+    return stats.get("ddbc::BindParameters::SQLBindParameter_call", {}).get("calls", 0)
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ([12], [34]),
+        ([32768], [32769]),
+        ([2**40], [2**40 + 1]),
+        ([True], [False]),
+        ([1.25], [-2.5]),
+        (["abc"], ["def"]),
+        (["a" * 1000], ["b" * 1000]),
+        (["\U0001f600x"], ["\U0001f680y"]),
+        (["a\0b"], ["c\0d"]),
+        ([b""], [b""]),
+        ([bytearray(b"ab")], [bytearray(b"cd")]),
+        ([12, "abc", 1.25, True], [34, "def", -2.5, False]),
+    ],
+    ids=[
+        "small-int",
+        "int",
+        "bigint",
+        "bool",
+        "float",
+        "text",
+        "long-inline-text",
+        "astral",
+        "embedded-null",
+        "empty-binary",
+        "bytearray",
+        "mixed",
+    ],
+)
+def test_native_binding_reuse_counts(db_connection, binding_measurement, first, second):
+    with db_connection.cursor() as current:
+        sql = "SELECT " + ",".join("?" for _ in first)
+        with binding_measurement() as initial:
+            assert tuple(current.execute(sql, first).fetchone()) == tuple(first)
+        assert _bind_calls(initial) == len(first)
+        for values in (second, first, second):
+            with binding_measurement() as repeated:
+                assert tuple(current.execute(sql, values).fetchone()) == tuple(values)
+            assert _bind_calls(repeated) == 0
+
+
+@pytest.mark.parametrize(
+    "excluded",
+    [None, datetime.date(2024, 1, 2), decimal.Decimal("12.34"), b"x" * 9000],
+    ids=["null", "date", "decimal", "dae"],
+)
+def test_native_binding_reuse_fallback_recovery(db_connection, binding_measurement, excluded):
+    with db_connection.cursor() as current:
+        sql = "SELECT ?,?"
+        current.execute(sql, [12, "abc"]).fetchone()
+        for _ in range(2):
+            with binding_measurement() as fallback:
+                assert tuple(current.execute(sql, [34, excluded]).fetchone()) == (34, excluded)
+            assert _bind_calls(fallback) == 2
+        current.execute(sql, [56, "def"]).fetchone()
+        with binding_measurement() as recovered:
+            assert tuple(current.execute(sql, [78, "ghi"]).fetchone()) == (78, "ghi")
+        assert _bind_calls(recovered) == 0
+
+
+def test_native_binding_reuse_checks_actual_utf16_length(db_connection, binding_measurement):
+    with db_connection.cursor() as current:
+        for value, calls in [
+            ("\U0001f600", 1),
+            ("\U0001f680", 0),
+            ("ab", 0),
+            ("\u4e2d", 1),
+            ("\u6587", 0),
+        ]:
+            current.setinputsizes([(SQL.SQL_WVARCHAR.value, 100, 0)])
+            with binding_measurement() as measured:
+                assert current.execute("SELECT ?", [value]).fetchone()[0] == value
+            assert _bind_calls(measured) == calls
+        current.setinputsizes([(SQL.SQL_WVARCHAR.value, 200, 0)])
+        with binding_measurement() as resized:
+            assert current.execute("SELECT ?", ["x"]).fetchone()[0] == "x"
+        assert _bind_calls(resized) == 1
+
+
+def test_native_binding_reuse_invalidates_on_codec_change(db_connection, binding_measurement):
+    try:
+        with db_connection.cursor() as current:
+            for encoding, text, calls in [
+                ("utf-8", "abc", 1),
+                ("utf-8", "def", 0),
+                ("ascii", "ghi", 1),
+                ("ascii", "jkl", 0),
+            ]:
+                with pytest.warns(UserWarning, match="UTF-16LE.*SQL_C_WCHAR"):
+                    db_connection.setencoding(encoding, ctype=1)
+                # The normalized C type is the actual SQL_C_CHAR value, not
+                # the historical Python SQL_C_CHAR alias for SQL_C_WCHAR.
+                current._inputsizes = [(SQL.SQL_VARCHAR.value, 1, 100, 0)]
+                with binding_measurement() as measured:
+                    assert current.execute("SELECT ?", [text]).fetchone()[0] == text
+                assert _bind_calls(measured) == calls
+    finally:
+        db_connection.setencoding()
+
+
+def test_native_binding_reuse_conversion_failure(db_connection, binding_measurement):
+    with db_connection.cursor() as current:
+        sizes = [(SQL.SQL_INTEGER.value, 10, 0), (SQL.SQL_SMALLINT.value, 5, 0)]
+        current.setinputsizes(sizes)
+        current.execute("SELECT ?,?", [12, 13]).fetchone()
+        current.setinputsizes(sizes)
+        with pytest.raises((RuntimeError, OverflowError, DatabaseError)):
+            current.execute("SELECT ?,?", [14, 2**40])
+        current.setinputsizes(sizes)
+        with binding_measurement() as recovered:
+            assert tuple(current.execute("SELECT ?,?", [15, 16]).fetchone()) == (15, 16)
+        assert _bind_calls(recovered) == 2
+
+
+def test_native_binding_reuse_owns_no_python_values(db_connection, binding_measurement):
+    class Text(str):
+        pass
+
+    with db_connection.cursor() as current:
+        for index, value in enumerate(("abc", "def")):
+            text = Text(value)
+            reference = weakref.ref(text)
+            with binding_measurement() as measured:
+                current.execute("SELECT ?", [text])
+            del text
+            gc.collect()
+            assert reference() is None
+            assert current.fetchone()[0] == value
+            assert _bind_calls(measured) == (1 if index == 0 else 0)
+
+
+@pytest.mark.parametrize("count", [100, 1000, 2000])
+def test_native_binding_reuse_high_parameter_counts(db_connection, binding_measurement, count):
+    sql = "SELECT SUM(v) FROM (VALUES " + ",".join("(?)" for _ in range(count)) + ") AS p(v)"
+    with db_connection.cursor() as current:
+        assert current.execute(sql, [100000] * count).fetchone()[0] == 100000 * count
+        with binding_measurement() as measured:
+            assert current.execute(sql, [100001] * count).fetchone()[0] == 100001 * count
+        assert _bind_calls(measured) == 0
+
+
+def test_native_binding_reuse_is_statement_local(db_connection, binding_measurement):
+    with db_connection.cursor() as first, db_connection.cursor() as second:
+        first.execute("SELECT ?", [12]).fetchone()
+        second.execute("SELECT ?", [34]).fetchone()
+        for current, value in [(first, 56), (second, 78)]:
+            with binding_measurement() as measured:
+                assert current.execute("SELECT ?", [value]).fetchone()[0] == value
+            assert _bind_calls(measured) == 0
+        first.execute("SELECT 1").fetchone()
+        with binding_measurement() as invalidated:
+            assert first.execute("SELECT ?", [90]).fetchone()[0] == 90
+        assert _bind_calls(invalidated) == 1
+        with binding_measurement() as unaffected:
+            assert second.execute("SELECT ?", [91]).fetchone()[0] == 91
+        assert _bind_calls(unaffected) == 0
+
+
+def test_native_binding_reuse_rebinds_only_changed_address(db_connection, binding_measurement):
+    sizes = [(SQL.SQL_INTEGER.value, 10, 0), (SQL.SQL_WVARCHAR.value, 100, 0)]
+    with db_connection.cursor() as current:
+        for values, calls in [([12, "abc"], 2), ([34, "longer"], 1), ([56, "latest"], 0)]:
+            current.setinputsizes(sizes)
+            with binding_measurement() as measured:
+                assert tuple(current.execute("SELECT ?,?", values).fetchone()) == tuple(values)
+            assert _bind_calls(measured) == calls
+
+
+def test_native_binding_reuse_after_public_catalog(db_connection, binding_measurement):
+    with db_connection.cursor() as current:
+        current.execute("SELECT ?", [12]).fetchone()
+        current.execute("SELECT ?", [34]).fetchone()
+        current.tables(table="__mssql_python_no_matching_binding_probe__").fetchall()
+        with binding_measurement() as invalidated:
+            assert current.execute("SELECT ?", [56]).fetchone()[0] == 56
+        assert _bind_calls(invalidated) == 1
 
 
 def _roundtrip(cursor, sql, params):
