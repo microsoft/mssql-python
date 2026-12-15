@@ -320,8 +320,10 @@ def _fetch_probe(method, lob):
                 f"select id,payload from {table} with (readcommittedlock,rowlock,index(1)) "
                 "order by id option(maxdop 1)"
             )
-            cursor.fetchone()
-            cursor.fetchone()
+            # Server lock waits can begin while thousands of rows remain buffered
+            # client-side. Drain those rows so cancel targets a blocked fetch,
+            # rather than an idle gap between successful fetchone calls.
+            assert len(cursor.fetchmany(4095)) == 4095
 
             def consume():
                 if method == "fetchall":
@@ -337,6 +339,11 @@ def _fetch_probe(method, lob):
 
             thread, done, errors = _worker(consume)
             try:
+                deadline = time.monotonic() + 5
+                while cursor._query_slot.active is None and not done.is_set():
+                    assert time.monotonic() < deadline, "fetch worker did not enter an operation"
+                    time.sleep(0.001)
+                assert not done.is_set(), errors
                 _blocked(control, session, locker_id)
                 cursor.cancel()
                 assert done.wait(5), "blocked fetch did not terminate"

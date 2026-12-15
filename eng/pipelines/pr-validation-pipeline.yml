@@ -830,16 +830,7 @@ jobs:
     displayName: 'Cache pip packages'
 
   - script: |
-      set -euo pipefail
-      export HOMEBREW_NO_AUTO_UPDATE=1
-      missing=()
-      for tool in cmake docker colima; do
-        if ! command -v "$tool" >/dev/null 2>&1; then missing+=("$tool"); fi
-      done
-      if [ "${#missing[@]}" -gt 0 ]; then brew install "${missing[@]}"; fi
-      cmake --version
-      docker --version
-      colima version
+      bash eng/scripts/setup_macos_container_tools.sh
     displayName: 'Install build & container tooling (Homebrew)'
 
   - script: |

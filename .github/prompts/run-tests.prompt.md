@@ -401,6 +401,11 @@ runtime DLLs from the signed official installer. The ARM64 driver installer
 contains only x86/x64 CRT DLLs, so staging retains the existing ARM64 CRT and logs
 that clean-machine ARM64 runtime qualification remains outstanding.
 
+macOS Intel pipeline jobs retain a complete hosted Docker/Colima/Lima toolset.
+If any tool is missing, `eng/scripts/setup_macos_container_tools.sh` installs
+hash-pinned official binaries in the job's temporary directory, avoiding
+unsupported Homebrew source builds. This does not retry or suppress test failures.
+
 The branch-only `ODBC issue qualification` GitHub workflow uses standard native
 macOS ARM64 runners and the existing `DB_CONNECTION_STRING` secret for read-only
 SELECT workloads. It compares old/new drivers in fresh subprocesses, records
@@ -412,7 +417,9 @@ the job so repeated hangs cannot exhaust the runner time budget. A clean teardow
 versions does not establish that #685 is fixed. No retry is applied to these probes.
 The ARM64 Debian PR legs also repeat the previously retried scalar-fetchone
 cancellation case 20 times with `--reruns 0`; investigate a failure before changing
-driver code or relaxing the assertion.
+driver code or relaxing the assertion. The fetch fixture drains the unlocked
+rows and waits for an active operation before cancellation: a server-side lock
+wait alone does not mean a client-side fetch is blocked.
 
 ### Common Commands
 
