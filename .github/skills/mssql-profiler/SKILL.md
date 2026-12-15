@@ -311,9 +311,15 @@ build: the exports do not rebuild or repair a reused binary.
 
 Keep the procedure below as the measurement contract. Use a manual comparison
 only when the registry cannot express the workload (including an exact consumer
-contract), or for the separate profiling-OFF latency control. Do not change the
-registry or substitute a favorable proxy just to fit the controller. A missing,
-partial, or inapplicable controller result leaves that comparison unverified.
+contract), the controller/report does not support the target environment (such
+as Windows, macOS, or other SQL Server versions), or for the separate
+profiling-OFF latency control. Do not change the registry or substitute a
+favorable proxy just to fit the controller. A missing, partial, or inapplicable
+controller result leaves that controller comparison unverified.
+
+For an unsupported environment, compare both revisions in that same environment
+using the procedure below and label the results as a local/manual comparison.
+Do not relabel an unsupported run as a supported Linux report leg.
 
 1. Pin the actual base and PR revisions. Use matching interpreters, dependencies,
    server target, workload, logging settings, and Release build flags on both.

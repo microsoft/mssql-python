@@ -283,7 +283,8 @@ do not start an unrelated benchmark merely because a review is running.
 For authorized profiling-enabled base/PR comparisons, default to
 `eng.profiler_benchmarks.controller` using the profiler skill's
 [comparison workflow](../mssql-profiler/SKILL.md#run-a-defensible-basepr-comparison).
-Reserve manual comparisons for workloads its registry cannot express and the
+Reserve manual comparisons for workloads its registry cannot express, target
+environments the controller/report does not support, and the
 separate profiling-OFF latency control; a controller result is not that control.
 
 ### Workload validity
