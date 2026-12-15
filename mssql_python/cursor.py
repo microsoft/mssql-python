@@ -31,7 +31,9 @@ from mssql_python.constants import ConstantsDDBC as ddbc_sql_const, SQLTypes
 from mssql_python.helpers import check_error, connstr_to_pycore_params
 from mssql_python.logging import logger
 from mssql_python import ddbc_bindings
+from mssql_python import retry
 from mssql_python.exceptions import (
+    Error,
     InterfaceError,
     NotSupportedError,
     ProgrammingError,
@@ -562,13 +564,26 @@ class Cursor:
     # Consider using locks, redesigning for immutability, or ensuring
     # cursor objects are never shared across threads.
 
-    def __init__(self, connection: "Connection", timeout: int = 0) -> None:
+    def __init__(
+        self,
+        connection: "Connection",
+        timeout: int = 0,
+        retry_policy: Optional[retry.RetryPolicy] = None,
+    ) -> None:
         """
         Initialize the cursor with a database connection.
 
         Args:
             connection: Database connection object.
             timeout: Query timeout in seconds
+            retry_policy: Policy for retrying a statement that ``execute()`` runs on this cursor
+                when it fails with a transient SQLSTATE while the connection is in autocommit
+                mode. None (default) makes a single attempt, exactly as before. The policy is
+                never inherited from the connection; pass it here or per call to ``execute()``.
+                See ``Cursor.execute`` for what a statement retry does and does not guarantee.
+
+        Raises:
+            TypeError: If ``retry_policy`` is neither None nor a ``RetryPolicy``.
         """
         # Establish the close() invariant *first*, before any statement that
         # can raise (notably ``_initialize_cursor`` below).  Setting
@@ -592,6 +607,19 @@ class Cursor:
         self._json_decode_indices: tuple[int, ...] = ()
         self._procedure_results: deque[ProcedureResult] | None = None
         self._procedure_rows: deque[list[Any]] | None = None
+        # Check the retry policy type before the statement handle is allocated, so a wrong value
+        # fails fast with nothing to release. Explicit only: a policy passed to connect() stays
+        # on the connection and is never picked up here.
+        if retry_policy is not None and not isinstance(retry_policy, retry.RetryPolicy):
+            raise TypeError(
+                "retry_policy must be a RetryPolicy instance or None, "
+                f"got {type(retry_policy).__name__}"
+            )
+        self._retry_policy: Optional[retry.RetryPolicy] = retry_policy
+        # Held by an execute() that can retry, and released by cancel() to end a statement retry
+        # delay early. Each such execute() makes a fresh one, so releasing the lock of one
+        # execute() never ends the delay of another.
+        self._retry_wake: Optional[threading.Lock] = None
         # self.connection.autocommit = False
         self._initialize_cursor()
         self.description: _Description | None = None
@@ -1342,7 +1370,8 @@ class Cursor:
         Safe from another thread. Idle calls preserve unread results. Wait for
         the worker to finish before reusing or closing the cursor/connection.
         Cancellation does not roll back a transaction or guarantee that work
-        already completed on the server is undone.
+        already completed on the server is undone. During a statement retry
+        delay it ends the delay at once, and the statement does not run again.
         """
         with self.connection._query_state.lock:
             if self.closed:
@@ -1352,7 +1381,36 @@ class Cursor:
             operation = self._query_slot.active
         # Never hold the admission lock while SQLCancel or the worker waits.
         if operation is not None:
-            operation.cancel()
+            try:
+                operation.cancel()
+            except NotSupportedError:
+                # Nothing was latched, so there is no retry delay to end.
+                raise
+            except Exception:
+                # Any other failure, such as a failed SQLCancel, comes after the request was
+                # latched, so the delay ends anyway.
+                self._end_retry_delay(operation)
+                raise
+            self._end_retry_delay(operation)
+
+    def _end_retry_delay(self, operation: object) -> None:
+        """Release the retry lock while ``operation`` is still this cursor's active one.
+
+        cancel() calls this only once the request is latched, so the lock is read only then. A
+        lock that execute() publishes after this read is never waited on, because the latched
+        request fails the next ODBC call with HY008, which is never retried. Nothing is
+        released for an operation that already ended, so a later execute() keeps its own delay.
+        """
+        with self.connection._query_state.lock:
+            if self._query_slot.active is not operation:
+                return
+            wake = getattr(self, "_retry_wake", None)
+        if wake is not None:
+            try:
+                wake.release()
+            except RuntimeError:
+                # An earlier cancel() already released it.
+                pass
 
     def _query_operation(self, *, cancellable: bool = True) -> QueryOperation:
         return QueryOperation(self, cancellable)
@@ -2101,6 +2159,130 @@ class Cursor:
         """
         return next(self)
 
+    def _statement_retry_refusal(
+        self,
+        policy: retry.RetryPolicy,
+        attempt: int,
+        max_attempts: int,
+        sqlstate: Optional[str],
+        native_error: Optional[int] = None,
+    ) -> Optional[str]:
+        """Return why the statement that just failed may not run again, or None if it may.
+
+        The autocommit read is a native call, so it runs last: a dead link (class 08) is
+        refused without it, and a cursor that was closed meanwhile is never used again. Any
+        exception from that read counts as a refusal (fail closed), so the statement's own
+        exception is what the caller sees.
+        """
+        if attempt >= max_attempts:
+            return "the attempt limit was reached"
+        if self.closed:
+            return "the cursor was closed"
+        # A cancelled statement never runs again, even when the policy lists HY008.
+        if sqlstate is not None and sqlstate.upper() == "HY008":
+            return "the statement was cancelled"
+        if not policy.is_retriable_on_same_connection(sqlstate, native_error):
+            return (
+                "the SQLSTATE is never retried on the same connection"
+                if policy.is_retriable(sqlstate)
+                else "the policy does not list the SQLSTATE"
+            )
+        try:
+            autocommit = self._connection.autocommit
+        except Exception:  # pylint: disable=broad-exception-caught
+            return "the autocommit state could not be read"
+        return None if autocommit is True else "autocommit is off"
+
+    def _wait_to_retry_statement(
+        self,
+        policy: Optional[retry.RetryPolicy],
+        attempt: int,
+        max_attempts: int,
+        error: BaseException,
+        wake: Optional[threading.Lock],
+        refusal: Optional[str] = None,
+    ) -> bool:
+        """Wait out the retry delay and return True when the failed statement should run again.
+
+        The SQLSTATE is the ``sqlstate`` attribute of the error the attempt raised, and only of
+        an error the driver raised for this statement, as it does for a failed statement on the
+        direct and on the prepared path alike. Any other error is never retried: a
+        ``RuntimeError`` from the native layer, a ``TypeError`` from parameter conversion, or a
+        driver exception that a conversion callback, such as a ``time.isoformat`` override,
+        raised itself or let escape from another statement, even with a SQLSTATE the policy
+        lists. The driver marks the errors it raises, and each operation clears the mark as the
+        error leaves it, so the failure of another statement arrives here unmarked.
+        ``refusal`` is a reason the caller already has for not running the statement again; it
+        is logged like any other refusal, with no delay and no autocommit read.
+
+        ``wake`` is the lock ``cancel()`` releases; ``_execute`` makes and holds one whenever
+        more than one attempt is allowed, the only case that waits, and without one nothing is
+        retried. Once it is released the delay ends, the statement does not run again, and this
+        raises the ``OperationalError`` with SQLSTATE HY008 that a cancelled statement raises,
+        chained to ``error``.
+
+        The checks run once before the delay and once more after it, since the delay is the
+        widest window in which another thread could turn autocommit off. Each retry is logged
+        at warning level, and so is the attempt that gives up once a retry has been logged. A
+        refusal on the first attempt of a code the policy lists, for example with autocommit
+        off, is logged at debug level with the reason.
+        """
+        if policy is None or wake is None or max_attempts == 1:
+            return False
+        if isinstance(error, Error) and getattr(error, "_from_diagnostics", False):
+            sqlstate = error.sqlstate
+            native_error = error.native_error
+            if refusal is None and sqlstate is None:
+                refusal = f"{type(error).__name__} carries no SQLSTATE"
+        else:
+            sqlstate = None
+            native_error = None
+            if refusal is None:
+                refusal = f"{type(error).__name__} was not raised by the driver for this statement"
+        reason = (
+            refusal
+            if refusal is not None
+            else self._statement_retry_refusal(
+                policy, attempt, max_attempts, sqlstate, native_error
+            )
+        )
+        announced = attempt > 1
+        message = "Statement failed on attempt %d of %d with SQLSTATE %s; not retrying because %s"
+        if reason is None:
+            delay = policy.compute_delay(attempt)
+            logger.warning(
+                "Statement attempt %d of %d failed with SQLSTATE %s; retry in %.2f seconds",
+                attempt,
+                max_attempts,
+                sqlstate,
+                delay,
+            )
+            if retry._wait(wake, delay):  # pylint: disable=protected-access
+                reason = "the statement was cancelled during the delay"
+                logger.warning(message, attempt, max_attempts, sqlstate, reason)
+                # The error the native layer raises for a request latched outside an ODBC call,
+                # so the operation ends as any cancelled one does.
+                raise OperationalError(
+                    "Operation canceled",
+                    "Cancellation requested for the active operation",
+                    sqlstate="HY008",
+                ) from error
+            reason = self._statement_retry_refusal(
+                policy, attempt, max_attempts, sqlstate, native_error
+            )
+            if reason is None:
+                return True
+            reason += " (checked again after the delay)"
+            announced = True
+        details = (attempt, max_attempts, sqlstate or "none", reason)
+        if announced:
+            logger.warning(message, *details)
+        elif policy.is_retriable(sqlstate) or policy.is_retriable_on_same_connection(
+            sqlstate, native_error
+        ):
+            logger.debug(message, *details)
+        return False
+
     @cursor_operation
     def execute(
         self,
@@ -2108,13 +2290,96 @@ class Cursor:
         *parameters: Any,
         use_prepare: bool = True,
         reset_cursor: bool = True,
+        retry_policy: Optional[retry.RetryPolicy] = None,
         skip_non_query_results: bool = False,
     ) -> Cursor:
-        """Execute SQL, optionally advancing past leading zero-column results.
+        """Prepare and execute a synchronous database operation.
 
-        The opt-in stops at the first tabular result, including an empty one.
-        Consumed counts are available in skipped_rowcounts. Later results still
-        require nextset(); execution and advancement errors are not suppressed.
+        Note:
+            Statement retry, when a ``retry_policy`` is active, works as follows. A retried
+            statement runs again from its beginning, on the same connection, after
+            ``RetryPolicy.compute_delay(attempt)`` seconds. Each retry is logged at warning
+            level through the driver logger, without the SQL text or the parameter values,
+            and so is the attempt that gives up after a retry, with the reason. The failed
+            attempt itself is still logged as any failed execute is.
+
+            It happens only when the connection is in autocommit mode at the moment of
+            failure. With autocommit off the statement belongs to a transaction whose state
+            the driver cannot see (a deadlock rolls back the whole transaction, a timeout may
+            or may not have), so the failure is raised at once and the application retries
+            the transaction itself.
+
+            Autocommit on does not make the statement exactly once. A stored procedure or a
+            multi statement batch commits each statement as it goes, so work that completed
+            before the failure runs again, and a query timeout can land after the server
+            committed the statement but before the client saw it. Keeping autocommit off and
+            retrying the whole transaction in the application avoids replaying part of a
+            transaction, but it is not exactly once either: when the acknowledgement of a
+            commit is lost the transaction may have committed, so a write that must not repeat
+            needs an idempotency key, or a check of what was committed, before it runs again.
+            A transaction opened in SQL text (BEGIN TRANSACTION or SET IMPLICIT_TRANSACTIONS
+            ON) while autocommit is on is invisible to the driver.
+
+            Only codes accepted by ``RetryPolicy.is_retriable_on_same_connection()`` are
+            retried: class 08, HYT01 and 40003 never are, even if the policy lists them. The
+            code is the ``sqlstate`` of an error the driver raised for this statement.
+            SQL Server lock timeout (native error 1222) is also retried when the policy lists
+            HYT00, without retrying other failures that share its SQLSTATE. The SQLSTATE and
+            native number must come from this statement's diagnostic record. Any other
+            exception is never retried, such as a parameter conversion error raised
+            before the statement was sent, or a driver exception that a conversion callback (a
+            ``time.isoformat`` override, for example) raised itself or let escape from another
+            statement, even with a SQLSTATE the policy lists.
+
+            Attempts after the first run on a fresh statement handle, since the failed
+            attempt's handle is released; a parameterized statement is prepared again on it,
+            and a parameterless statement is executed directly, as it always is. If no fresh
+            handle can be allocated, the statement is not run again and its own error is
+            raised. Each attempt is bounded separately by the query timeout, so the wall clock
+            time is roughly the timeouts plus the delays. A ``TableValuedParameter`` whose rows
+            come from an iterator is never retried, since the first attempt consumed them; rows
+            given as a list or tuple are sent again.
+
+            Cursors are not thread safe. The delay lengthens the window in which another
+            thread could turn autocommit off, so autocommit, and whether the cursor is still
+            open, are checked again after it; if either changed, the statement is not run
+            again and the original failure is raised. Closing the cursor or its connection
+            from another thread during the delay is refused like any close during an execute.
+            ``cancel()`` from another thread during the delay ends it at once: the statement is
+            not run again and ``execute()`` raises the ``OperationalError`` with SQLSTATE HY008
+            that a cancelled statement raises, with the failure as its ``__cause__``. A
+            cancelled statement is never retried, even if the policy lists HY008.
+
+            ``Connection.execute()`` runs on a new cursor with no policy, so it never
+            retries, and bulk copy does not go through ``execute()``. ``executemany()`` and
+            ``Connection.batch_execute()`` make no retry decision of their own, but any
+            ``execute()`` they run on a cursor that carries a policy follows it:
+            ``executemany()`` when it falls back to one row at a time for values sent as
+            data at execution, and ``batch_execute()`` given a ``reuse_cursor``. To make one
+            call a single attempt on a cursor that has a policy, pass
+            ``retry_policy=RetryPolicy(max_attempts=1)``; ``retry_policy=None`` means the
+            cursor's own policy.
+
+            When ``skip_non_query_results`` is enabled, execution advances past leading
+            zero-column results to the first tabular result, including an empty one.
+            Consumed counts are available in ``skipped_rowcounts``; later results still
+            require ``nextset()``. Advancement errors propagate without retrying execution.
+
+        Args:
+            operation: SQL query or command.
+            parameters: Sequence of parameters to bind.
+            use_prepare: Whether to use SQLPrepareW (default) or SQLExecDirectW.
+            reset_cursor: Whether to reset the cursor before execution.
+            retry_policy: Policy for retrying this statement when it fails with a transient
+                SQLSTATE. Overrides the policy the cursor was created with for this call only.
+                None (default) uses the cursor's policy, and a cursor created without one makes
+                a single attempt, exactly as before. The ``retry_policy`` given to ``connect()``
+                is never used here.
+            skip_non_query_results: Whether to skip leading zero-column results.
+
+        Raises:
+            TypeError: If ``retry_policy`` is neither None nor a ``RetryPolicy``, or
+                ``skip_non_query_results`` is not a bool.
         """
         if not isinstance(skip_non_query_results, bool):
             raise TypeError("skip_non_query_results must be a bool")
@@ -2123,6 +2388,7 @@ class Cursor:
             *parameters,
             use_prepare=use_prepare,
             reset_cursor=reset_cursor,
+            retry_policy=retry_policy,
             skip_non_query_results=skip_non_query_results,
         )
 
@@ -2154,6 +2420,7 @@ class Cursor:
         *parameters: Any,
         use_prepare: bool = True,
         reset_cursor: bool = True,
+        retry_policy: Optional[retry.RetryPolicy] = None,
         skip_non_query_results: bool = False,
     ) -> "Cursor":
         """
@@ -2164,6 +2431,7 @@ class Cursor:
             parameters: Sequence of parameters to bind.
             use_prepare: Whether to use SQLPrepareW (default) or SQLExecDirectW.
             reset_cursor: Whether to reset the cursor before execution.
+            retry_policy: See ``execute()``.
             skip_non_query_results: Whether to skip leading zero-column results.
         """
         logger.debug(
@@ -2177,6 +2445,15 @@ class Cursor:
         logger.debug("Executing query: %s", operation)
 
         self._check_closed()  # Check if the cursor is closed
+        if retry_policy is not None and not isinstance(retry_policy, retry.RetryPolicy):
+            raise TypeError(
+                "retry_policy must be a RetryPolicy instance or None, "
+                f"got {type(retry_policy).__name__}"
+            )
+        # The policy passed to this call wins over the cursor's own. getattr keeps a Cursor
+        # built with __new__ and no __init__ on the single attempt path, as close() already
+        # tolerates such objects.
+        policy = retry_policy if retry_policy is not None else getattr(self, "_retry_policy", None)
         self._skipped_rowcounts = None
         if reset_cursor:
             if self.hstmt:
@@ -2305,71 +2582,128 @@ class Cursor:
             self.is_stmt_prepared = [False]
         effective_use_prepare = use_prepare and not same_sql
 
-        self._executing = True
-        try:
-            with perf_phase("py::execute::cpp_call"):
-                if bound_parameters:
-                    if any(
-                        isinstance(parameter, TableValuedParameter)
-                        for parameter in bound_parameters
-                    ):
-                        if ProviderManager.effective() == PROVIDER_MSSQL_ODBC:
-                            raise NotSupportedError(
-                                "Table-valued parameters are not supported by "
-                                "the mssql-odbc provider",
-                                "Use the default msodbcsql18 provider for TVP statements",
-                            )
-                    ret = ddbc_bindings.DDBCSQLExecute(
-                        self.hstmt,
-                        operation,
-                        bound_parameters,
-                        self._inputsizes,
-                        self.is_stmt_prepared,
-                        effective_use_prepare,
-                        encoding_settings,
-                    )
-                else:
-                    ret = ddbc_bindings.DDBCSQLExecDirect(self.hstmt, operation)
-            # Check for errors but don't raise exceptions for info/warning messages
-            check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
-            if skip_non_query_results:
-                # Preserve execution diagnostics before metadata calls replace them.
-                self._capture_diagnostics(ret)
-                self._skip_non_query_results()
-        except BaseException as e:  # Reset even when a TVP iterator raises KeyboardInterrupt.
-            logger.warning("Execute failed, resetting cursor: %s", e)
-            if skip_non_query_results:
-                self.description = None
-                self._column_sql_types = None
-                self.rowcount = -1
-                self.last_executed_stmt = ""
-                self._json_decode_indices = ()
-                self._cached_column_map = None
-                self._cached_column_map_lower = None
-                self._cached_converter_map = None
-                self._uuid_str_indices = None
-                self._reset_inputsizes()
+        # Statement retry wraps only the native call and its error check; everything above ran
+        # once. Without a policy this is a single attempt through the same calls as before
+        # retry_policy existed.
+        max_attempts = policy.max_attempts if policy is not None else 1
+        # The native type detector rewrites list slots in place, so a retried attempt binds a
+        # fresh list built from the values as they were before the first attempt.
+        pristine = tuple(bound_parameters) if max_attempts > 1 else ()
+        # A TVP reads its rows from the row source on every execution, so rows from an iterator
+        # are gone after the first attempt and a retry would send an empty table.
+        rows_refusal = (
+            "a table-valued parameter reads its rows from an iterator"
+            if max_attempts > 1
+            and any(
+                isinstance(parameter, TableValuedParameter) and isinstance(parameter.rows, Iterator)
+                for parameter in bound_parameters
+            )
+            else None
+        )
+        # cancel() releases this lock to end a retry delay early. It latches the request first
+        # and only then reads the lock under the admission lock. If it reads before the lock is
+        # published here, the latched request fails the first attempt's ODBC call with HY008,
+        # which is never retried, so nothing waits on this lock.
+        wake: Optional[threading.Lock] = None
+        if max_attempts > 1:
+            wake = threading.Lock()
+            # Held across the attempts and released by cancel(), so a with block cannot hold it.
+            wake.acquire()  # pylint: disable=consider-using-with
+            with self.connection._query_state.lock:
+                self._retry_wake = wake
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                # _reset_cursor replaced the statement handle and the is_stmt_prepared list,
+                # so the plan from the failed attempt is gone and the native layer refuses to
+                # execute an unprepared statement; prepare again on the fresh handle.
+                bound_parameters = list(pristine)
+                effective_use_prepare = True
+            self._executing = True
+            statement_executed = False
             try:
-                if skip_non_query_results:
-                    self._reset_cursor(checked=True)
-                else:
-                    self._reset_cursor()
-            except BaseException as cleanup_error:
-                if not skip_non_query_results and not isinstance(cleanup_error, Exception):
-                    raise
-                # A callback may have closed the connection. Preserve its
-                # original error instead of replacing it with an allocation error.
-                logger.warning("Cursor recovery failed: %s", cleanup_error)
-                if skip_non_query_results:
-                    try:
-                        _discard_connection(self.connection)
-                    except BaseException as discard_error:
-                        logger.error(
-                            "Discarding failed execution connection failed: %s", discard_error
+                with perf_phase("py::execute::cpp_call"):
+                    if bound_parameters:
+                        if any(
+                            isinstance(parameter, TableValuedParameter)
+                            for parameter in bound_parameters
+                        ):
+                            if ProviderManager.effective() == PROVIDER_MSSQL_ODBC:
+                                raise NotSupportedError(
+                                    "Table-valued parameters are not supported by "
+                                    "the mssql-odbc provider",
+                                    "Use the default msodbcsql18 provider for TVP statements",
+                                )
+                        ret = ddbc_bindings.DDBCSQLExecute(
+                            self.hstmt,
+                            operation,
+                            bound_parameters,
+                            self._inputsizes,
+                            self.is_stmt_prepared,
+                            effective_use_prepare,
+                            encoding_settings,
                         )
-            raise
-        finally:
-            self._executing = False
+                    else:
+                        ret = ddbc_bindings.DDBCSQLExecDirect(self.hstmt, operation)
+                # Check for errors but don't raise exceptions for info/warning messages
+                check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
+                statement_executed = True
+                if skip_non_query_results:
+                    # Preserve execution diagnostics before metadata calls replace them.
+                    self._capture_diagnostics(ret)
+                    self._skip_non_query_results()
+            except BaseException as e:  # Reset even when a TVP iterator raises KeyboardInterrupt.
+                logger.warning("Execute failed, resetting cursor: %s", e)
+                refusal = (
+                    "the statement succeeded and result advancement failed"
+                    if statement_executed
+                    else rows_refusal
+                )
+                if skip_non_query_results:
+                    self.description = None
+                    self._column_sql_types = None
+                    self.rowcount = -1
+                    self.last_executed_stmt = ""
+                    self._json_decode_indices = ()
+                    self._cached_column_map = None
+                    self._cached_column_map_lower = None
+                    self._cached_converter_map = None
+                    self._uuid_str_indices = None
+                try:
+                    if skip_non_query_results:
+                        # Failed native parameter execution already frees its handle.
+                        # Advancement still owns a live handle and requires checked cleanup.
+                        self._reset_cursor(checked=statement_executed)
+                    else:
+                        self._reset_cursor()
+                except BaseException as cleanup_error:
+                    if not skip_non_query_results and not isinstance(cleanup_error, Exception):
+                        raise
+                    # A callback may have closed the connection. Preserve its
+                    # original error instead of replacing it with an allocation error.
+                    logger.warning("Cursor recovery failed: %s", cleanup_error)
+                    # With no statement handle there is nothing to run again; after a retry
+                    # the attempt that gives up is still logged with this reason.
+                    refusal = f"the cursor could not be reset ({type(cleanup_error).__name__})"
+                    if skip_non_query_results:
+                        try:
+                            _discard_connection(self.connection)
+                        except BaseException as discard_error:
+                            logger.error(
+                                "Discarding failed execution connection failed: %s", discard_error
+                            )
+                # The SQLSTATE is read from the raised error only when the driver raised it for
+                # this statement, as the native execute does for most parameterized failures and
+                # check_error does for the rest.
+                if not self._wait_to_retry_statement(
+                    policy, attempt, max_attempts, e, wake, refusal
+                ):
+                    if skip_non_query_results:
+                        self._reset_inputsizes()
+                    raise
+                continue
+            finally:
+                self._executing = False
+            break
 
         # Capture any diagnostic messages (SQL_SUCCESS_WITH_INFO, etc.)
         with perf_phase("py::execute::diag_records"):
@@ -3666,9 +4000,22 @@ class Cursor:
             # On error, don't increment rownumber - rethrow the error
             raise
 
+    def _check_fetch_result(self, ret: int) -> None:
+        """Raise the error for a failed fetch, as check_error does, without the retry mark.
+
+        The native fetch path calls the two completions below without the operation wrapper
+        that clears the mark, so it is cleared here. A failed fetch is never the failure of the
+        statement an execute() is running, so execute() never retries it.
+        """
+        try:
+            check_error(_SQL_HANDLE_STMT, self.hstmt, ret)
+        except Error as error:
+            error._from_diagnostics = False  # pylint: disable=protected-access
+            raise
+
     def _complete_fetchone(self, row_data: list[Any], ret: int) -> Row | None:
         """Complete an already-consumed fetch, including mutation/error fallback."""
-        check_error(_SQL_HANDLE_STMT, self.hstmt, ret)
+        self._check_fetch_result(ret)
         if ret == _SQL_NO_DATA:
             if self._next_row_index == 0 and self.description is not None:
                 self.rowcount = 0
@@ -3782,7 +4129,7 @@ class Cursor:
         self, rows_data: list[list[Any]], ret: int, deferred_text: bool = False
     ) -> list[Row]:
         """Complete a batch without issuing another fetch on deoptimization."""
-        check_error(_SQL_HANDLE_STMT, self.hstmt, ret)
+        self._check_fetch_result(ret)
         if rows_data and self._has_result_set:
             self._next_row_index += len(rows_data)
             self._rownumber = self._next_row_index - 1
