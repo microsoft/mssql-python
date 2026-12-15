@@ -4,17 +4,22 @@ on:
   workflow_dispatch:
     inputs:
       repetitions:
-        description: Candidate repetitions per case (1 is diagnostic only)
+        description: Candidate repetitions per case per shard (default total 50 per Python)
         type: number
-        default: 50
+        default: 5
       baseline_repetitions:
-        description: Baseline repetitions per case
+        description: Baseline repetitions per case per shard (default total 30 per Python)
         type: number
-        default: 25
+        default: 3
       probe_timeout:
         description: Per-process seconds, including emulated SQL Server execution
         type: number
-        default: 120
+        default: 900
+      shards:
+        description: Use 10 shards for full qualification, 1 for a focused diagnosis
+        type: choice
+        options: ['1', '10']
+        default: '10'
       probe_cases:
         description: Space-separated probe case names
         type: string
@@ -31,6 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         python: ['3.12', '3.14']
+        shard: ${{ fromJSON(inputs.shards == '10' && '[0,1,2,3,4,5,6,7,8,9]' || '[0]') }}
     env:
       MSSQL_PYTHON_NATIVE_PROVIDER: msodbcsql18
       MSSQL_ODBC_TEST_LATEST: '0'
@@ -123,6 +129,7 @@ jobs:
       - name: Candidate OpenSSL 3 compatibility
         run: |
           set -euo pipefail
+          brew uninstall --ignore-dependencies openssl@4
           export DYLD_LIBRARY_PATH="$(brew --prefix openssl@3)/lib"
           python eng/scripts/qualify_odbc_issues.py --require-arm64 --cases openssl \
             --expected-version 18.07.0002 --openssl-major 3 --output evidence/openssl3.json
@@ -134,6 +141,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: macos-arm64-odbc-${{ matrix.python }}
+          name: macos-arm64-odbc-${{ matrix.python }}-shard-${{ matrix.shard }}
           path: evidence/
           if-no-files-found: warn

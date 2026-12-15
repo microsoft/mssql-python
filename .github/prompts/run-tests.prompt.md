@@ -421,10 +421,13 @@ teardown stimulus. Baseline failures are
 recorded; a baseline timeout ends that case, and the first candidate failure fails
 the job so repeated hangs cannot exhaust the runner time budget. A clean teardown control on both
 versions does not establish that #685 is fixed. No retry is applied to these probes.
-Dispatch this expensive workflow explicitly. Its default repetition counts and
-120-second subprocess limit remain qualification settings; use one repetition
-and a separately specified longer timeout only to diagnose VM throughput or a
-hang, not as a substitute for the full repeated qualification. Evidence retains
+Dispatch this expensive workflow explicitly. Full qualification uses ten shards
+per Python version, each running five candidate and three baseline repetitions:
+50 candidate and 30 baseline repetitions of every threaded case per Python.
+The unchanged large `fetchmany` workload took roughly eight minutes against the
+emulated server, so each subprocess has a 900-second deadline; sharding keeps
+healthy runs within the outer job deadline. Select one shard and one repetition
+for diagnosis only, not as a substitute for full repeated qualification. Evidence retains
 elapsed time and redacted partial stdout/stderr, including child thread stacks
 dumped before the subprocess deadline.
 On macOS, an active-exit probe also schedules a bounded native `sample` before
@@ -434,6 +437,9 @@ other workloads; this does not establish full repeated qualification.
 DBC wrappers retain their ENV owner until DBC cleanup completes. This prevents
 the static ENV owner from freeing the environment while connections still exist;
 it does not establish that the driver's separate `iconv_close` teardown is fixed.
+The final OpenSSL 3-only smoke test removes OpenSSL 4 from its disposable hosted
+runner after all OpenSSL 4 probes. A search-path override alone does not force the
+new driver to prefer OpenSSL 3 when OpenSSL 4 is still installed.
 The ARM64 Debian PR legs also repeat the previously retried scalar-fetchone
 cancellation case 20 times with `--reruns 0`; investigate a failure before changing
 driver code or relaxing the assertion. A server-side lock wait alone does not
