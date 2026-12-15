@@ -820,13 +820,32 @@ jobs:
       fi
       cmake --version
 
-      missing=()
-      docker --version || missing+=(docker)
-      colima version || missing+=(colima)
-      if [ "${#missing[@]}" -gt 0 ]; then
-        brew install "${missing[@]}"
+      if ! { docker --version && limactl --version && colima version; }; then
+        # Install a binary-only toolchain without activating a different Python.
+        tools="$AGENT_TEMPDIRECTORY/container-tools"
+        python - <<'PY'
+      import os
+      import platform
+      import subprocess
+      from eng.conda_tools.environment import find_or_install_conda
+
+      if platform.machine() != "x86_64":
+          raise SystemExit("The container tool lockfile requires an Intel macOS runner")
+      temp = os.environ["AGENT_TEMPDIRECTORY"]
+      conda = find_or_install_conda(temp)
+      subprocess.run([conda, "create", "--yes", "--no-default-packages",
+                      "--prefix", os.path.join(temp, "container-tools"),
+                      "--file", "eng/macos-container-tools-osx-64.txt"], check=True)
+      PY
+        "$tools/bin/docker" --version
+        "$tools/bin/limactl" --version
+        PATH="$tools/bin:$PATH" "$tools/bin/colima" version
+        echo "##vso[task.prependpath]$tools/bin"
       fi
     displayName: 'Prepare CMake, Docker and Colima'
+    env:
+      MINIFORGE_VERSION: '26.3.2-3'
+      MINIFORGE_SHA256: '39273e4c89a0a1af4538010615d44ae8f44e1af41007e02def593d20f316b003'
 
   - script: |
       set -e
