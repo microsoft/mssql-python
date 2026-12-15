@@ -1,0 +1,147 @@
+"""Internal asyncio connection pool backed by mssql-py-core.
+
+``_AsyncPool`` is an internal, opt-in preview. It is not public API, and its
+names, defaults and behavior may change. The native pool owns capacity, reset,
+cleanup and the canonical pool key; this module only binds that pool to the
+Python connection-string API.
+
+Scope:
+    Only SQL-password authentication is pooled. Trusted_Connection=Yes, Entra
+    authentication, ``token_provider`` and a nonzero ConnectRetryCount are
+    rejected with ``InterfaceError`` before any I/O. Pooled connections have
+    transparent session recovery disabled; an omitted ConnectRetryCount is
+    treated as zero. ``mssql_python.pooling(...)`` controls only the sync pool,
+    and this pool does not change sync behavior.
+
+Ownership:
+    Create the pool inside a running event loop. It is bound to that loop and to
+    the creating process; using it from another loop raises ``InterfaceError``.
+    Fork limitation: a pool used after ``os.fork()`` raises ``InterfaceError``,
+    and connections inherited across a fork must not be used. Create pools and
+    connections in the child process instead.
+
+Configuration:
+    ``acquire_timeout``, ``cleanup_timeout`` and ``shutdown_timeout`` are
+    required finite positive seconds; their defaults are not yet agreed.
+    ``max_size`` (default 100) limits physical connections per pool key, not
+    per manager, so two keys can hold up to twice that many. ``max_waiting``
+    (default None, unlimited) limits queued callers per key; a full queue raises
+    ``OperationalError`` with ``pool_reason="WaitQueueFull"`` without opening a
+    connection. ``idle_timeout`` (default 600, zero allowed) is pruned lazily on
+    the next acquisition; there is no background cleanup task.
+
+Keys:
+    Connections are reused only between requests whose effective settings
+    match: endpoint, database, SQL login and password, application name and
+    intent, TLS and certificate settings, packet size, keep-alive, IP
+    preference, login timeout and recovery settings. Autocommit and
+    ``isolation_level`` are reapplied to each checkout and do not partition.
+
+Connect:
+    ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
+    capacity. ``acquire_timeout`` (per call, else the pool's value) is one
+    absolute deadline covering Python preparation, queueing, login and reset;
+    expiry raises ``OperationalError`` with ``pool_reason="AcquireTimeout"``.
+    A connection delivered after the deadline is discarded. Each checkout is
+    reset and gets the requested isolation, READ COMMITTED when omitted.
+    A pool disabled when the request is admitted opens an unpooled connection
+    that the caller owns; once admitted, timeouts, closure and errors never fall
+    back to an unpooled connection. Cancellation propagates as
+    ``CancelledError`` and discards any partially acquired connection.
+
+Return:
+    ``close()`` rolls back an active transaction. A clean ``async with`` exit
+    commits when autocommit is off; an exceptional exit rolls back and preserves
+    the block's exception. A raw BEGIN under autocommit is rolled back, not
+    committed. Unread results are drained first, and a server error found while
+    draining prevents the commit. Only a clean, quiescent session returns to the
+    pool, within ``cleanup_timeout``; interrupted, cancelled or failed work is
+    discarded. Dropping the last reference to a connection discards it rather
+    than returning it, so ``close()`` is the reuse path.
+
+Cursors:
+    An open cursor keeps its connection alive after the application drops its
+    own reference. After ``connection.close()`` the old cursors fail with
+    "Connection is closed" and cannot reach the next borrower. A closed cursor
+    releases its connection reference, unlike the sync cursor, so it cannot keep
+    a pooled session checked out. Closing one cursor leaves siblings usable.
+
+Lifecycle:
+    ``disable()`` stops admission and discards idle connections; checked-out
+    connections stay usable. ``enable()`` resumes with the same configuration.
+    ``aclose()`` and ``async with`` exit permanently stop admission and wait up
+    to ``shutdown_timeout`` for borrowed connections; a timeout raises
+    ``OperationalError`` with ``pool_reason="ShutdownTimeout"`` and a later
+    ``aclose()`` can finish the shutdown. Connecting through a closed pool raises
+    ``InterfaceError`` with ``pool_reason="Closed"``.
+"""
+
+from types import TracebackType
+from typing import cast
+
+from ._native import load_py_core
+from .exception_translator import translate_py_core_exceptions
+
+
+class _AsyncPool:
+    """Thin wrapper over the loop-bound native async pool manager."""
+
+    def __init__(
+        self,
+        *,
+        acquire_timeout: int | float,
+        cleanup_timeout: int | float,
+        shutdown_timeout: int | float,
+        max_size: int = 100,
+        max_waiting: int | None = None,
+        idle_timeout: int | float = 600,
+    ) -> None:
+        with translate_py_core_exceptions():
+            py_core = load_py_core()
+            native_type = getattr(py_core, "_AsyncPool", None)
+            if native_type is None:
+                raise ImportError(
+                    "The installed mssql-python-rs dependency does not provide _AsyncPool; "
+                    "install a version with async pooling support."
+                )
+            self._native_pool = native_type(
+                acquire_timeout=acquire_timeout,
+                cleanup_timeout=cleanup_timeout,
+                shutdown_timeout=shutdown_timeout,
+                max_size=max_size,
+                max_waiting=max_waiting,
+                idle_timeout=idle_timeout,
+            )
+        self._acquire_timeout = float(acquire_timeout)
+
+    def enable(self) -> None:
+        """Enable admission using the pool's existing configuration."""
+        with translate_py_core_exceptions():
+            self._native_pool.enable()
+
+    def disable(self) -> None:
+        """Stop pooled admission without revoking checked-out connections."""
+        with translate_py_core_exceptions():
+            self._native_pool.disable()
+
+    async def aclose(self) -> None:
+        """Permanently stop admission and wait for owned work to settle."""
+        with translate_py_core_exceptions():
+            await self._native_pool.aclose()
+
+    async def __aenter__(self) -> "_AsyncPool":
+        with translate_py_core_exceptions():
+            await self._native_pool.__aenter__()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        with translate_py_core_exceptions():
+            return cast(
+                bool | None,
+                await self._native_pool.__aexit__(exc_type, exc_value, traceback),
+            )
