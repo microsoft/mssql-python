@@ -18,6 +18,7 @@ from ..helpers import get_settings
 from ..logging import logger
 from ..row import Row, _ColumnNames
 from . import async_execute, async_fetch
+from ._cancellation import settle_cancelled_operation
 from ._native import require_json_result_support
 from .exception_translator import translate_py_core_exceptions
 
@@ -202,10 +203,14 @@ class _AsyncCursor:
         batch end. Fetch counts are reset rather than carried between results.
         """
         async with self._result_transition():
+            with translate_py_core_exceptions():
+                nextset_awaitable = self._py_core_async_cursor.nextset()
             try:
                 with translate_py_core_exceptions():
-                    has_next = await self._py_core_async_cursor.nextset()
+                    has_next = await nextset_awaitable
             except (Exception, asyncio.CancelledError) as error:
+                if isinstance(error, asyncio.CancelledError):
+                    await settle_cancelled_operation(nextset_awaitable, error)
                 self._reconcile_failed_result_operation("nextset", error)
                 raise
             self._reset_fetch_tracking()
@@ -239,6 +244,7 @@ class _AsyncCursor:
             finally:
                 if close_accepted:
                     self._closed = True
+                    self._connection = None
                     self._reset_fetch_tracking()
                     self._clear_result_metadata()
         logger.debug("AsyncCursor.close: completed")
