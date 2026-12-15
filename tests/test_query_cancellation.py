@@ -65,6 +65,9 @@ def _blocked(control, session, blocker=None, *, cursor=None):
             "where session_id = ?",
             session,
         ).fetchone()
+        if cursor is not None:
+            # A fast control query need not let the fetch worker reacquire the GIL.
+            time.sleep(0.01)
         if (
             row
             and (
@@ -76,7 +79,8 @@ def _blocked(control, session, blocker=None, *, cursor=None):
             )
         ):
             return operation
-        time.sleep(0.01)
+        if cursor is None:
+            time.sleep(0.01)
     raise AssertionError(
         "Expected server-side blocked request with an unchanged active fetch"
         if cursor is not None
@@ -84,17 +88,22 @@ def _blocked(control, session, blocker=None, *, cursor=None):
     )
 
 
-def test_blocked_fetch_waits_past_idle_and_replaced_operations():
+def test_blocked_fetch_waits_past_idle_and_replaced_operations(monkeypatch):
     blocked_operation = object()
-    operations = iter((None, object(), object(), blocked_operation, blocked_operation))
+    operations = iter((object(), object(), blocked_operation))
 
     class Slot:
-        @property
-        def active(self):
-            return next(operations)
+        active = None
+
+    slot = Slot()
+
+    def yield_worker(delay):
+        slot.active = next(operations, blocked_operation)
+
+    monkeypatch.setattr(time, "sleep", yield_worker)
 
     class Cursor:
-        _query_slot = Slot()
+        _query_slot = slot
 
     class Control:
         def execute(self, *args):
@@ -333,11 +342,7 @@ def test_cancel_blocked_row_fetch(method, lob):
     _run("_fetch_probe", method, lob)
 
 
-def test_cancel_blocked_row_fetch_after_idle_gap():
-    _run("_fetch_probe", "fetchone", "scalar", "on")
-
-
-def _fetch_probe(method, lob, idle_gap="off"):
+def _fetch_probe(method, lob):
     table = "##cancel_" + uuid.uuid4().hex
     with _connection(autocommit=True) as locker, _connection(autocommit=True) as connection:
         with locker.cursor() as control, connection.cursor() as cursor:
@@ -353,18 +358,12 @@ def _fetch_probe(method, lob, idle_gap="off"):
             locker.autocommit = False
             control.execute(f"update {table} with (rowlock) set payload='locked' where id=4096")
             cursor.execute("set lock_timeout 20000")
-            columns = "id" if idle_gap == "on" else "id,payload"
             cursor.execute(
-                f"select {columns} from {table} with (readcommittedlock,rowlock,index(1)) "
+                f"select id,payload from {table} with (readcommittedlock,rowlock,index(1)) "
                 "order by id option(maxdop 1)"
             )
             cursor.fetchone()
             cursor.fetchone()
-            if idle_gap == "on":
-                _blocked(control, session, locker_id)
-                assert cursor._query_slot.active is None
-                cursor.cancel()
-                assert cursor.fetchone()[0] == 3
 
             def consume():
                 if method == "fetchall":

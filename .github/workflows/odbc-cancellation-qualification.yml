@@ -19,6 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         driver: [baseline, candidate]
+        python: ['3.13', '3.15']
     env:
       MSSQL_PYTHON_NATIVE_PROVIDER: msodbcsql18
     steps:
@@ -27,7 +28,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.15'
+          python-version: ${{ matrix.python }}
           allow-prereleases: true
       - name: Install build dependencies
         run: |
@@ -64,7 +65,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p evidence
-          python -m pytest tests/test_query_cancellation.py --reruns 0 -q \
+          python -m pytest tests/test_query_cancellation.py \
+            tests/test_009_pooling.py::test_pool_checkout_restores_connection_timeout \
+            --reruns 0 -q \
             --junitxml=evidence/cancellation.xml
           for attempt in $(seq 1 100); do
             echo "Scalar fetch cancellation: $attempt/100, no retries"
@@ -80,7 +83,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: cancellation-native-x64-${{ matrix.driver }}
+          name: cancellation-native-x64-py${{ matrix.python }}-${{ matrix.driver }}
           path: evidence/
           if-no-files-found: warn
 
@@ -91,6 +94,12 @@ jobs:
       fail-fast: false
       matrix:
         driver: [baseline, candidate]
+        python: ['3.13', '3.15']
+        include:
+          - python: '3.13'
+            image: python:3.13-bookworm
+          - python: '3.15'
+            image: python:3.15-rc-bookworm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -114,6 +123,7 @@ jobs:
       - name: Build and repeat cancellation under ARM64 emulation without retries
         env:
           DRIVER_SELECTION: ${{ matrix.driver }}
+          PYTHON_IMAGE: ${{ matrix.image }}
         run: |
           set -euo pipefail
           mkdir -p evidence
@@ -121,7 +131,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
             -e DB_CONNECTION_STRING -e DB_PASSWORD -e DRIVER_SELECTION \
             -e MSSQL_PYTHON_NATIVE_PROVIDER=msodbcsql18 \
-            python:3.15-rc-bookworm bash -c '
+            "$PYTHON_IMAGE" bash -c '
               set -euo pipefail
               apt-get update
               apt-get install -y cmake unixodbc-dev libarchive-tools patchelf
@@ -134,7 +144,9 @@ jobs:
                 export MSSQL_ODBC_TEST_LATEST=1
               fi
               (cd mssql_python/pybind && ./build.sh)
-              python -m pytest tests/test_query_cancellation.py --reruns 0 -q \
+              python -m pytest tests/test_query_cancellation.py \
+                tests/test_009_pooling.py::test_pool_checkout_restores_connection_timeout \
+                --reruns 0 -q \
                 --junitxml=evidence/cancellation.xml
               for attempt in $(seq 1 100); do
                 echo "Emulated scalar fetch cancellation: $attempt/100, no retries"
@@ -151,6 +163,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: cancellation-emulated-arm64-${{ matrix.driver }}
+          name: cancellation-emulated-arm64-py${{ matrix.python }}-${{ matrix.driver }}
           path: evidence/
           if-no-files-found: warn

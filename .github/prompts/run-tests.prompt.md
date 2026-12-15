@@ -445,17 +445,26 @@ cancellation case 20 times with `--reruns 0`; investigate a failure before chang
 driver code or relaxing the assertion. A server-side lock wait alone does not
 establish that a client-side fetch is blocked. The fetch fixture retains a client
 operation across a server-state query and cancels only if that operation remains
-active; a separate case verifies that cancellation between fetch calls preserves
-buffered rows even while the server is blocked. Do not drain all unlocked rows
+active after yielding the GIL for a polling interval. A fast control query alone
+need not schedule the fetch worker to finish a buffered call. The no-DB regression
+models idle and completed operations that advance only when the poller yields.
+The existing idle-results test verifies that idle cancellation preserves buffered
+rows. Do not require a server lock wait while the client is idle: whether the
+server can reach the locked row before the next fetch depends on result buffering.
+Do not drain all unlocked rows
 before starting the worker: the driver may wait for the final packet or lock
 timeout during that drain.
 
 The branch-only `ODBC cancellation qualification` workflow compares baseline and
-candidate drivers on native Linux x64 and QEMU-emulated ARM64 Python 3.15, matching
-the failing ADO ARM64 client topology. SQL Server remains a native x64 disposable
+candidate drivers on native Linux x64 and QEMU-emulated ARM64 Python 3.13 and 3.15,
+matching both failing ADO ARM64 client runtimes. SQL Server remains a native x64 disposable
 container: x64 SQL Server itself crashed before readiness under ARM64 user-mode
 emulation, so that is not a usable native-ARM64 client test target. All cancellation
-tests and 100 additional scalar-fetchone repetitions run without test retries.
+tests, pooled connection-timeout restoration cases, and 100 additional
+scalar-fetchone repetitions run without test retries. The timeout-restoration
+fixture uses the driver default for its initial physical login; the pooled
+checkout still requests a one-second timeout and must restore the original
+connection timeout without changing the query timeout.
 Fetch cancellation failures record whether a logical operation was active just
 before the public cancel call; an idle snapshot must not be mistaken for a driver
 failure to cancel a blocked ODBC call.

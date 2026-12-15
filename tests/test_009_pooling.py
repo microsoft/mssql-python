@@ -1581,7 +1581,7 @@ def test_pool_checkout_restores_connection_timeout(conn_str, original_timeout):
 
         ms.pooling(max_size=1)
         conn_str = os.environ["DB_CONNECTION_STRING"]
-        first = ms.connect(conn_str, autocommit=True, timeout=1)
+        first = ms.connect(conn_str, autocommit=True)
         original_timeout = ORIGINAL_TIMEOUT
         first.set_attr(ms.SQL_ATTR_CONNECTION_TIMEOUT, original_timeout)
         assert first._conn._get_connection_timeout() == original_timeout
