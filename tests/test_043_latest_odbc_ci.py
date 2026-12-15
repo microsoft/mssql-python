@@ -126,7 +126,12 @@ def test_issue_probe_stops_repeated_timeouts_and_retains_failure_evidence(
 
     def timeout(command, **kwargs):
         calls.append(command)
-        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        raise subprocess.TimeoutExpired(
+            command,
+            kwargs["timeout"],
+            output=b'{"event":"driver"}\napproved-test-target',
+            stderr=b"Thread waiting in SQLFetchScroll",
+        )
 
     monkeypatch.setenv("DB_CONNECTION_STRING", "approved-test-target")
     monkeypatch.setattr(issue_probe.subprocess, "run", timeout)
@@ -149,6 +154,10 @@ def test_issue_probe_stops_repeated_timeouts_and_retains_failure_evidence(
     assert len(calls) == 1
     report = json.loads(args.output.read_text(encoding="utf-8"))
     assert report["cases"]["fetchall"][0]["status"] == "timeout"
+    assert report["cases"]["fetchall"][0]["stdout"] == '{"event":"driver"}\n***'
+    assert report["cases"]["fetchall"][0]["stderr"] == "Thread waiting in SQLFetchScroll"
+    assert report["cases"]["fetchall"][0]["elapsed_seconds"] >= 0
+    assert calls[0][-2:] == ["--timeout", "1"]
     assert report["complete"] is baseline
 
 

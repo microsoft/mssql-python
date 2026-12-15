@@ -420,6 +420,12 @@ before the teardown stimulus. Baseline failures are
 recorded; a baseline timeout ends that case, and the first candidate failure fails
 the job so repeated hangs cannot exhaust the runner time budget. A clean teardown control on both
 versions does not establish that #685 is fixed. No retry is applied to these probes.
+Dispatch this expensive workflow explicitly. Its default repetition counts and
+120-second subprocess limit remain qualification settings; use one repetition
+and a separately specified longer timeout only to diagnose VM throughput or a
+hang, not as a substitute for the full repeated qualification. Evidence retains
+elapsed time and redacted partial stdout/stderr, including child thread stacks
+dumped before the subprocess deadline.
 The ARM64 Debian PR legs also repeat the previously retried scalar-fetchone
 cancellation case 20 times with `--reruns 0`; investigate a failure before changing
 driver code or relaxing the assertion. A server-side lock wait alone does not
