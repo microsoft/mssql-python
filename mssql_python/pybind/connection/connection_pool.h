@@ -6,12 +6,15 @@
 
 #pragma once
 #include "connection/connection.h"
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 // Manages a fixed-size pool of reusable database connections for a
 // single connection string
@@ -27,6 +30,7 @@ class ConnectionPool {
     // When token_factory is set, a pooled candidate whose access token is within
     // the expiry threshold is discarded and reopened so a caller never receives
     // a connection with an about-to-expire token.
+    // Returns nullptr if the manager disables this pool before checkout completes.
     std::shared_ptr<Connection> acquire(const std::u16string& connStr,
                                         const py::dict& attrs_before = py::dict(),
                                         const py::object& token_factory = py::object());
@@ -40,14 +44,51 @@ class ConnectionPool {
     // Closes all connections in the pool, releasing resources
     void close();
 
+    // Changes admission and idle-return policy without performing ODBC or Python calls.
+    void setAccepting(bool accepting);
+
+    // Drains and disconnects connections outside the lock, decrementing in-flight capacity
+    void drainDisconnectList(std::vector<std::shared_ptr<Connection>>& list);
+
     // True when the pool holds no live or in-flight connections and can be
     // dropped by the manager to reclaim memory (lazy eviction).
     bool canEvict();
 
+    // Test accessors for pool generation, checked-out count, and current size
+    size_t current_size() const {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(_mutex));
+        return _current_size;
+    }
+    size_t checked_out() const {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(_mutex));
+        return _checked_out;
+    }
+    size_t in_flight() const {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(_mutex));
+        return _in_flight;
+    }
+    uint64_t generation() const {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(_mutex));
+        return _generation;
+    }
+    uint64_t pool_id() const {
+        return _pool_id;
+    }
+
   private:
+    void finishDisconnect(const std::shared_ptr<Connection>& conn);
+    void retryDisconnects();
+
     size_t _max_size;        // Maximum number of connections allowed
     int _idle_timeout_secs;  // Idle time before connections are stale
     size_t _current_size = 0;
+    size_t _checked_out = 0;   // Live connections currently checked out by callers (#746)
+    size_t _in_flight = 0;     // Connects or validations currently in flight (#746)
+    uint64_t _generation = 0;  // Pool reset generation for reservation attribution (#746)
+    uint64_t _pool_id = 0;     // Monotonic process-wide pool ID to avoid ABA reuse (#746)
+    bool _accepting = true;   // Guarded by _mutex, including checkout publication and return.
+    // Failed teardowns retain their in-flight reservation until a later acquire/close retries.
+    std::vector<std::shared_ptr<Connection>> _pending_disconnects;
     std::deque<std::shared_ptr<Connection>> _pool;  // Available connections
     std::mutex _mutex;                              // Mutex for thread-safe access
 };
@@ -67,19 +108,17 @@ class ConnectionPoolManager {
     // token_factory is forwarded to ConnectionPool::acquire for lazy token
     // acquisition on a pool miss.
     //
-    // Returns nullptr when pooling is not currently accepting new pools (i.e. a
-    // concurrent disable won the race). The enabled-check and the pool creation
-    // share _manager_mutex, so this decision is atomic with respect to
-    // closePools(): the caller must fall back to a non-pooled connection.
+    // Returns nullptr when pooling is disabled, including when a previously
+    // selected pool is disabled before checkout completes. The caller must
+    // fall back to a non-pooled connection.
     std::shared_ptr<Connection> acquireConnection(
         const std::u16string& conn_str, const py::dict& attrs_before = py::dict(),
         const std::u16string& pool_key = std::u16string(),
         const py::object& token_factory = py::object(),
         std::weak_ptr<ConnectionPool>* originating_pool = nullptr);
 
-    // Arms (true) or disarms (false) new-pool creation. Disarming, done under
-    // _manager_mutex, guarantees that any acquireConnection() serialized after
-    // it declines to create a pool, closing the disable()-vs-connect() race.
+    // Arms or disarms both manager selection and existing pools' checkout/return
+    // policies under _manager_mutex, then each pool's mutex. No ODBC calls.
     void setAccepting(bool accepting);
 
     // Returns a connection to its original pool, identified by pool_key
@@ -102,6 +141,11 @@ class ConnectionPoolManager {
     // Map from connection string to connection pool
     std::unordered_map<std::u16string, std::shared_ptr<ConnectionPool>> _pools;
 
+    // Keys whose pools are currently being closed outside _manager_mutex (#746).
+    // Serializes same-key replacement creation with old-pool teardown.
+    std::unordered_set<std::u16string> _closing_keys;
+    std::condition_variable _manager_cv;
+
     // Protects access to the _pools map
     std::mutex _manager_mutex;
     size_t _default_max_size = 10;
@@ -114,7 +158,6 @@ class ConnectionPoolManager {
     // explicit enable_pooling() call; only disable_pooling() disarms it, and
     // enable_pooling() re-arms it.
     bool _accepting = true;
-
     // Throttle for the lazy-eviction sweep in acquireConnection(). The sweep
     // iterates every pool (and every idle connection within each) under
     // _manager_mutex, so running it on literally every connect is an O(pools ×
