@@ -2183,8 +2183,8 @@ class Cursor:
             return "the statement was cancelled"
         if not policy.is_retriable_on_same_connection(sqlstate, native_error):
             return (
-                "the SQLSTATE is never retried on the same connection"
-                if policy.is_retriable(sqlstate)
+                "the SQLSTATE or native error is never retried on the same connection"
+                if policy.is_retriable(sqlstate, native_error)
                 else "the policy does not list the SQLSTATE"
             )
         try:
@@ -2277,7 +2277,7 @@ class Cursor:
         details = (attempt, max_attempts, sqlstate or "none", reason)
         if announced:
             logger.warning(message, *details)
-        elif policy.is_retriable(sqlstate) or policy.is_retriable_on_same_connection(
+        elif policy.is_retriable(sqlstate, native_error) or policy.is_retriable_on_same_connection(
             sqlstate, native_error
         ):
             logger.debug(message, *details)
@@ -2325,7 +2325,11 @@ class Cursor:
             code is the ``sqlstate`` of an error the driver raised for this statement.
             SQL Server lock timeout (native error 1222) is also retried when the policy lists
             HYT00, without retrying other failures that share its SQLSTATE. The SQLSTATE and
-            native number must come from this statement's diagnostic record. Any other
+            native number must come from this statement's diagnostic record. Every
+            Azure SQL transient service/resource error recognized by ``RetryPolicy`` requires
+            a fresh connection and is never replayed here, even if its SQLSTATE is selected.
+            The application must establish a new connection and decide whether the operation
+            can safely be repeated; this method never reconnects transparently. Any other
             exception is never retried, such as a parameter conversion error raised
             before the statement was sent, or a driver exception that a conversion callback (a
             ``time.isoformat`` override, for example) raised itself or let escape from another

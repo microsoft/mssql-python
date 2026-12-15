@@ -147,6 +147,96 @@ def test_policy_retries_transient_failure_until_success(native, sleeps):
     assert all(call == native.calls[0] for call in native.calls)
 
 
+@pytest.mark.parametrize("native_error", [10928, 10929, 40197, 40501, 40613, 49918, 49919, 49920])
+def test_azure_native_connect_error_retries_without_broadening_sqlstates(
+    monkeypatch, sleeps, native_error
+):
+    bindings = mssql_python.connection.ddbc_bindings
+    error = bindings.NativeDatabaseError("Azure service unavailable")
+    error.sqlstate = "42000"
+    error.native_error = native_error
+    error.ddbc_error = "Localized service diagnostic"
+    error.map_sqlstate = True
+    connection = MagicMock()
+    connection.get_autocommit.return_value = False
+    native = MagicMock(side_effect=[error, connection])
+    monkeypatch.setattr(bindings, "Connection", native)
+
+    conn = connect(CONN_STR, retry_policy=RetryPolicy(max_attempts=2, jitter=False))
+    try:
+        assert native.call_count == 2
+        assert native.call_args_list[0] == native.call_args_list[1]
+        assert sleeps == [1.0]
+        assert not RetryPolicy().is_retriable("42000")
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "sqlstate, native_error, mapped, policy, attempts",
+    [
+        ("HY000", 40501, True, RetryPolicy(jitter=False), 3),
+        ("ZZZZZ", 49918, True, RetryPolicy(jitter=False), 3),
+        ("42000", 40197, False, RetryPolicy(jitter=False), 1),
+        ("", 40501, True, RetryPolicy(jitter=False), 1),
+        ("HY008", 40501, True, RetryPolicy(jitter=False), 1),
+        ("42000", 40501, True, None, 1),
+        ("42000", 40501, True, RetryPolicy(max_attempts=1), 1),
+        ("42000", 40501, True, RetryPolicy(retriable_sqlstates=()), 1),
+        ("42000", 40501, True, RetryPolicy(retriable_sqlstates={"HYT00"}), 1),
+        ("42000", 40501, True, RetryPolicy(retriable_sqlstates={"42000"}, jitter=False), 3),
+        (
+            "42000",
+            40501,
+            True,
+            RetryPolicy(retriable_sqlstates=DEFAULT_RETRIABLE_SQLSTATES),
+            1,
+        ),
+        ("42000", 102, True, RetryPolicy(), 1),
+        ("28000", 18456, True, RetryPolicy(), 1),
+        ("42000", 4060, True, RetryPolicy(), 1),
+        ("42000", None, True, RetryPolicy(), 1),
+        ("42000", 0, True, RetryPolicy(), 1),
+        ("HY000", 0, True, RetryPolicy(), 1),
+    ],
+)
+def test_native_connect_classification_preserves_opt_in_provenance_and_final_metadata(
+    monkeypatch, sleeps, sqlstate, native_error, mapped, policy, attempts
+):
+    bindings = mssql_python.connection.ddbc_bindings
+    error = bindings.NativeDatabaseError("Connection operation failed")
+    error.sqlstate = sqlstate
+    error.native_error = native_error
+    error.ddbc_error = "Localized diagnostic"
+    error.map_sqlstate = mapped
+    native = MagicMock(side_effect=error)
+    monkeypatch.setattr(bindings, "Connection", native)
+
+    with pytest.raises(mssql_python.Error) as caught:
+        connect(CONN_STR, retry_policy=policy)
+
+    assert native.call_count == attempts
+    assert sleeps == ([1.0, 2.0] if attempts == 3 else [])
+    assert caught.value.native_error == native_error
+    assert caught.value.sqlstate == (sqlstate or None)
+
+
+def test_native_connect_classification_does_not_trust_runtime_error_attributes_or_text(
+    monkeypatch, sleeps
+):
+    error = RuntimeError("SQLSTATE:42000:" + DRIVER_PREFIX + "Service busy (40501)")
+    error.native_error = 40501
+    native = MagicMock(side_effect=error)
+    monkeypatch.setattr(mssql_python.connection.ddbc_bindings, "Connection", native)
+
+    with pytest.raises(ProgrammingError) as caught:
+        connect(CONN_STR, retry_policy=RetryPolicy())
+
+    assert native.call_count == 1
+    assert sleeps == []
+    assert caught.value.native_error is None
+
+
 def test_policy_does_not_retry_permanent_failure(native, sleeps):
     native.failures = 1
     native.message = LOGIN_FAILURE
@@ -357,7 +447,15 @@ def test_default_settings_match_the_issue_proposal():
     assert policy.jitter is True
     assert policy.retriable_sqlstates == DEFAULT_RETRIABLE_SQLSTATES
     assert repr(policy).startswith("RetryPolicy(max_attempts=3, backoff='exponential'")
-    assert "08S01" in repr(policy)
+    assert "retriable_sqlstates=None" in repr(policy)
+
+
+@pytest.mark.parametrize("codes", [None, (), {"42000"}, DEFAULT_RETRIABLE_SQLSTATES])
+def test_repr_preserves_native_classification_selection(codes):
+    policy = RetryPolicy(retriable_sqlstates=codes)
+    restored = eval(repr(policy), {"RetryPolicy": RetryPolicy})
+    for sqlstate in ("42000", "HYT00", "08S01"):
+        assert restored.is_retriable(sqlstate, 40501) == policy.is_retriable(sqlstate, 40501)
 
 
 @pytest.mark.parametrize(
