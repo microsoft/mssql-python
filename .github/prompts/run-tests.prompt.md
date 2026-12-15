@@ -417,9 +417,10 @@ the job so repeated hangs cannot exhaust the runner time budget. A clean teardow
 versions does not establish that #685 is fixed. No retry is applied to these probes.
 The ARM64 Debian PR legs also repeat the previously retried scalar-fetchone
 cancellation case 20 times with `--reruns 0`; investigate a failure before changing
-driver code or relaxing the assertion. The fetch fixture drains the unlocked
-rows and waits for an active operation before cancellation: a server-side lock
-wait alone does not mean a client-side fetch is blocked.
+driver code or relaxing the assertion. A server-side lock wait alone does not
+establish that a client-side fetch is blocked; cancellation timing still needs
+qualification. Do not drain all unlocked rows before starting the worker: the
+driver may wait for the final packet or lock timeout during that drain.
 
 ### Common Commands
 
