@@ -245,7 +245,10 @@ def test_parameterized_retry_prepares_again_on_a_fresh_handle(conn_str, monkeypa
 
 
 @pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
-def test_lock_timeout_retries_after_the_lock_is_released(conn_str, monkeypatch, prepared):
+@pytest.mark.parametrize("skip_results", [False, True], ids=["default", "skip-results"])
+def test_lock_timeout_retries_after_the_lock_is_released(
+    conn_str, monkeypatch, prepared, skip_results
+):
     table = "##retry_lock_" + uuid.uuid4().hex
     with connect(conn_str, autocommit=True) as owner:
         try:
@@ -270,11 +273,23 @@ def test_lock_timeout_retries_after_the_lock_is_released(conn_str, monkeypatch, 
                         retry_policy=RetryPolicy(max_attempts=2, jitter=False)
                     ) as cursor:
                         first_handle = cursor.hstmt
+                        suffix = f"; SELECT n FROM {table} WHERE id = 1" if skip_results else ""
                         if prepared:
-                            cursor.execute(f"UPDATE {table} SET n = ? WHERE id = 1", 2)
+                            cursor.execute(
+                                f"UPDATE {table} SET n = ? WHERE id = 1" + suffix,
+                                2,
+                                skip_non_query_results=skip_results,
+                            )
                         else:
-                            cursor.execute(f"UPDATE {table} SET n = 2 WHERE id = 1")
-                        assert cursor.rowcount == 1
+                            cursor.execute(
+                                f"UPDATE {table} SET n = 2 WHERE id = 1" + suffix,
+                                skip_non_query_results=skip_results,
+                            )
+                        if skip_results:
+                            assert cursor.fetchone()[0] == 2
+                            assert cursor.skipped_rowcounts == (1,)
+                        else:
+                            assert cursor.rowcount == 1
                         assert cursor.hstmt is not first_handle
                     assert delays == [1.0]
                     assert worker.execute(f"SELECT n FROM {table} WHERE id = 1").fetchone()[0] == 2
@@ -284,6 +299,28 @@ def test_lock_timeout_retries_after_the_lock_is_released(conn_str, monkeypatch, 
             owner.rollback()
             owner.autocommit = True
             owner.execute(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+def test_result_advancement_timeout_does_not_replay_committed_update(conn_str, sleeps, prepared):
+    with connect(conn_str, autocommit=True) as conn:
+        conn.execute("CREATE TABLE #retry_advance (n INT NOT NULL)")
+        conn.execute("INSERT INTO #retry_advance VALUES (0)")
+        conn.timeout = 1
+        with conn.cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False)) as cursor:
+            increment = "?" if prepared else "1"
+            sql = (
+                f"SET NOCOUNT OFF; UPDATE #retry_advance SET n = n + {increment}; "
+                "RAISERROR ('retry_advance_flush', 10, 1) WITH NOWAIT; "
+                "WAITFOR DELAY '00:00:05'; SELECT n FROM #retry_advance"
+            )
+            parameters = (1,) if prepared else ()
+            with pytest.raises(OperationalError) as caught:
+                cursor.execute(sql, *parameters, skip_non_query_results=True)
+            assert caught.value.sqlstate == "HYT00"
+            assert cursor.skipped_rowcounts[0] == 1
+            assert sleeps == []
+            assert cursor.execute("SELECT n FROM #retry_advance").fetchone()[0] == 1
 
 
 def test_autocommit_off_makes_a_single_attempt(conn_str, sleeps, driver_log):

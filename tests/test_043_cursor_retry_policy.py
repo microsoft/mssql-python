@@ -700,6 +700,32 @@ def test_policy_does_not_retry_a_code_it_does_not_list(native, sleeps, driver_lo
     assert retry_lines(driver_log) == []
 
 
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+def test_result_advancement_failure_never_retries_successful_execution(
+    native, sleeps, monkeypatch, prepared
+):
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
+
+    def failed_advancement(self):
+        self._skipped_rowcounts = [1]
+        raise_exception("HYT00", DRIVER_PREFIX + "Query timeout expired")
+
+    monkeypatch.setattr(Cursor, "_skip_non_query_results", failed_advancement)
+    with pytest.raises(OperationalError) as caught:
+        if prepared:
+            cur.execute("UPDATE t SET n = ?; SELECT n FROM t", 2, skip_non_query_results=True)
+        else:
+            cur.execute("UPDATE t SET n = 2; SELECT n FROM t", skip_non_query_results=True)
+    assert caught.value.sqlstate == "HYT00"
+    assert len(native.calls) == 1
+    assert sleeps == []
+    assert cur.skipped_rowcounts == (1,)
+    assert cur.description is None and cur.rowcount == -1
+    assert cur.last_executed_stmt == ""
+    cur.execute("SELECT 1")
+    assert len(native.calls) == 2
+
+
 @pytest.mark.parametrize(
     "sql, parameters",
     [pytest.param("SELECT 1", (), id="direct"), pytest.param("SELECT ?", (1,), id="prepared")],

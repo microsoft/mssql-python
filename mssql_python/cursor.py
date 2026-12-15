@@ -50,6 +50,7 @@ from mssql_python.odbc_provider import ProviderManager, PROVIDER_MSSQL_ODBC
 from mssql_python._query_operation import (
     QueryOperation,
     QuerySlot,
+    _discard_connection,
     cursor_operation,
     uncancellable_cursor_operation,
 )
@@ -595,6 +596,7 @@ class Cursor:
         self.closed: bool = False
         self.hstmt: ddbc_bindings.SqlHandle | None = None
         self._query_slot = QuerySlot()
+        self._skipped_rowcounts: list[int | None] | None = None
 
         self._connection: "Connection" = connection  # Store as private attribute
         self._timeout: int = timeout
@@ -664,6 +666,16 @@ class Cursor:
             False  # Track if we need to skip incrementing the row index
         )
         self.messages: List[Tuple[str, str]] = []  # Store diagnostic messages
+
+    @property
+    def skipped_rowcounts(self) -> tuple[int | None, ...]:
+        """Counts consumed by the latest execute; None means an unavailable count.
+
+        This is an ordered prefix of ODBC completions, not a per-statement
+        summary. Fetching and nextset() do not change it.
+        """
+        counts = self._skipped_rowcounts
+        return () if counts is None else tuple(counts)
 
     @property
     def json_output(self) -> Literal["text", "objects"]:
@@ -2279,6 +2291,7 @@ class Cursor:
         use_prepare: bool = True,
         reset_cursor: bool = True,
         retry_policy: Optional[retry.RetryPolicy] = None,
+        skip_non_query_results: bool = False,
     ) -> Cursor:
         """Prepare and execute a synchronous database operation.
 
@@ -2347,6 +2360,11 @@ class Cursor:
             ``retry_policy=RetryPolicy(max_attempts=1)``; ``retry_policy=None`` means the
             cursor's own policy.
 
+            When ``skip_non_query_results`` is enabled, execution advances past leading
+            zero-column results to the first tabular result, including an empty one.
+            Consumed counts are available in ``skipped_rowcounts``; later results still
+            require ``nextset()``. Advancement errors propagate without retrying execution.
+
         Args:
             operation: SQL query or command.
             parameters: Sequence of parameters to bind.
@@ -2357,17 +2375,44 @@ class Cursor:
                 None (default) uses the cursor's policy, and a cursor created without one makes
                 a single attempt, exactly as before. The ``retry_policy`` given to ``connect()``
                 is never used here.
+            skip_non_query_results: Whether to skip leading zero-column results.
 
         Raises:
-            TypeError: If ``retry_policy`` is neither None nor a ``RetryPolicy``.
+            TypeError: If ``retry_policy`` is neither None nor a ``RetryPolicy``, or
+                ``skip_non_query_results`` is not a bool.
         """
+        if not isinstance(skip_non_query_results, bool):
+            raise TypeError("skip_non_query_results must be a bool")
         return self._execute(
             operation,
             *parameters,
             use_prepare=use_prepare,
             reset_cursor=reset_cursor,
             retry_policy=retry_policy,
+            skip_non_query_results=skip_non_query_results,
         )
+
+    def _skip_non_query_results(self) -> None:
+        """Advance within the existing execute operation, preserving diagnostics."""
+        counts: list[int | None] = []
+        self._skipped_rowcounts = counts
+        while True:
+            column_count = ddbc_bindings.DDBCSQLNumResultCols(self.hstmt, self.messages)
+            if column_count:
+                column_metadata: list[ColumnMetadata] = []
+                ret = ddbc_bindings.DDBCSQLDescribeCol(self.hstmt, column_metadata, self.messages)
+                check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
+                self._initialize_description(column_metadata)
+                return
+
+            count = ddbc_bindings.DDBCSQLRowCount(self.hstmt, self.messages, checked=True)
+            counts.append(None if count == -1 else count)
+            ret = ddbc_bindings.DDBCSQLMoreResults(self.hstmt)
+            check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
+            self._capture_diagnostics(ret)
+            if ret == ddbc_sql_const.SQL_NO_DATA.value:
+                self._initialize_description(None)
+                return
 
     def _execute(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         self,
@@ -2376,6 +2421,7 @@ class Cursor:
         use_prepare: bool = True,
         reset_cursor: bool = True,
         retry_policy: Optional[retry.RetryPolicy] = None,
+        skip_non_query_results: bool = False,
     ) -> "Cursor":
         """
         Prepare and execute a database operation (query or command).
@@ -2386,6 +2432,7 @@ class Cursor:
             use_prepare: Whether to use SQLPrepareW (default) or SQLExecDirectW.
             reset_cursor: Whether to reset the cursor before execution.
             retry_policy: See ``execute()``.
+            skip_non_query_results: Whether to skip leading zero-column results.
         """
         logger.debug(
             "execute: Starting - operation_length=%d, param_count=%d, use_prepare=%s",
@@ -2407,6 +2454,7 @@ class Cursor:
         # built with __new__ and no __init__ on the single attempt path, as close() already
         # tolerates such objects.
         policy = retry_policy if retry_policy is not None else getattr(self, "_retry_policy", None)
+        self._skipped_rowcounts = None
         if reset_cursor:
             if self.hstmt:
                 self._soft_reset_cursor()
@@ -2571,6 +2619,7 @@ class Cursor:
                 bound_parameters = list(pristine)
                 effective_use_prepare = True
             self._executing = True
+            statement_executed = False
             try:
                 with perf_phase("py::execute::cpp_call"):
                     if bound_parameters:
@@ -2597,24 +2646,59 @@ class Cursor:
                         ret = ddbc_bindings.DDBCSQLExecDirect(self.hstmt, operation)
                 # Check for errors but don't raise exceptions for info/warning messages
                 check_error(ddbc_sql_const.SQL_HANDLE_STMT.value, self.hstmt, ret)
+                statement_executed = True
+                if skip_non_query_results:
+                    # Preserve execution diagnostics before metadata calls replace them.
+                    self._capture_diagnostics(ret)
+                    self._skip_non_query_results()
             except BaseException as e:  # Reset even when a TVP iterator raises KeyboardInterrupt.
                 logger.warning("Execute failed, resetting cursor: %s", e)
-                refusal = rows_refusal
+                refusal = (
+                    "the statement succeeded and result advancement failed"
+                    if statement_executed
+                    else rows_refusal
+                )
+                if skip_non_query_results:
+                    self.description = None
+                    self._column_sql_types = None
+                    self.rowcount = -1
+                    self.last_executed_stmt = ""
+                    self._json_decode_indices = ()
+                    self._cached_column_map = None
+                    self._cached_column_map_lower = None
+                    self._cached_converter_map = None
+                    self._uuid_str_indices = None
                 try:
-                    self._reset_cursor()
-                except Exception as cleanup_error:
+                    if skip_non_query_results:
+                        # Failed native parameter execution already frees its handle.
+                        # Advancement still owns a live handle and requires checked cleanup.
+                        self._reset_cursor(checked=statement_executed)
+                    else:
+                        self._reset_cursor()
+                except BaseException as cleanup_error:
+                    if not skip_non_query_results and not isinstance(cleanup_error, Exception):
+                        raise
                     # A callback may have closed the connection. Preserve its
                     # original error instead of replacing it with an allocation error.
                     logger.warning("Cursor recovery failed: %s", cleanup_error)
                     # With no statement handle there is nothing to run again; after a retry
                     # the attempt that gives up is still logged with this reason.
                     refusal = f"the cursor could not be reset ({type(cleanup_error).__name__})"
+                    if skip_non_query_results:
+                        try:
+                            _discard_connection(self.connection)
+                        except BaseException as discard_error:
+                            logger.error(
+                                "Discarding failed execution connection failed: %s", discard_error
+                            )
                 # The SQLSTATE is read from the raised error only when the driver raised it for
                 # this statement, as the native execute does for most parameterized failures and
                 # check_error does for the rest.
                 if not self._wait_to_retry_statement(
                     policy, attempt, max_attempts, e, wake, refusal
                 ):
+                    if skip_non_query_results:
+                        self._reset_inputsizes()
                     raise
                 continue
             finally:
@@ -2623,25 +2707,27 @@ class Cursor:
 
         # Capture any diagnostic messages (SQL_SUCCESS_WITH_INFO, etc.)
         with perf_phase("py::execute::diag_records"):
-            self._capture_diagnostics(ret)
+            if not skip_non_query_results:
+                self._capture_diagnostics(ret)
 
         self.last_executed_stmt = operation
 
         with perf_phase("py::execute::post_execute"):
-            # Update rowcount after execution
-            # TODO: rowcount return code from SQL needs to be handled
-            self.rowcount = ddbc_bindings.DDBCSQLRowCount(self.hstmt)
+            if not skip_non_query_results:
+                # Update rowcount after execution
+                # TODO: rowcount return code from SQL needs to be handled
+                self.rowcount = ddbc_bindings.DDBCSQLRowCount(self.hstmt)
 
-            # Initialize description after execution
-            # After successful execution, initialize description if there are results
-            column_metadata: list[ColumnMetadata] = []
-            try:
-                ddbc_bindings.DDBCSQLDescribeCol(self.hstmt, column_metadata)
-                self._initialize_description(column_metadata)
-            except Exception as e:  # pylint: disable=broad-exception-caught
-                # If describe fails, it's likely there are no results (e.g., for INSERT)
-                self.description = None
-                self._column_sql_types = None
+                # Initialize description after execution
+                # After successful execution, initialize description if there are results
+                column_metadata: list[ColumnMetadata] = []
+                try:
+                    ddbc_bindings.DDBCSQLDescribeCol(self.hstmt, column_metadata)
+                    self._initialize_description(column_metadata)
+                except Exception as e:  # pylint: disable=broad-exception-caught
+                    # If describe fails, it's likely there are no results (e.g., for INSERT)
+                    self.description = None
+                    self._column_sql_types = None
 
         # Reset rownumber for new result set (only for SELECT statements)
         if self.description:  # If we have column descriptions, it's likely a SELECT
@@ -2659,7 +2745,9 @@ class Cursor:
             self._cached_converter_map = self._build_converter_map()
             self._uuid_str_indices = self._compute_uuid_str_indices()
         else:
-            self.rowcount = ddbc_bindings.DDBCSQLRowCount(self.hstmt)
+            self.rowcount = (
+                -1 if skip_non_query_results else ddbc_bindings.DDBCSQLRowCount(self.hstmt)
+            )
             self._clear_rownumber()
             self._cached_column_map = None
             self._cached_column_map_lower = None
