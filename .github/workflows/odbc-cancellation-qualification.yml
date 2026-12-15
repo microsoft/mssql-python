@@ -13,12 +13,11 @@ permissions:
 
 jobs:
   cancellation:
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
         driver: [baseline, candidate]
     env:
       MSSQL_PYTHON_NATIVE_PROVIDER: msodbcsql18
@@ -49,12 +48,6 @@ jobs:
           set -euo pipefail
           cd mssql_python/pybind
           ./build.sh
-      - name: Enable x64 SQL Server emulation on ARM64
-        if: runner.arch == 'ARM64'
-        run: |
-          docker run --privileged --rm \
-            tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 \
-            --install amd64
       - name: Start owned disposable SQL Server
         run: |
           set -euo pipefail
@@ -86,6 +79,77 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: cancellation-${{ matrix.os }}-${{ matrix.driver }}
+          name: cancellation-native-x64-${{ matrix.driver }}
+          path: evidence/
+          if-no-files-found: warn
+
+  emulated-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [baseline, candidate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Enable the same ARM64 emulator as ADO
+        run: |
+          docker run --privileged --rm \
+            tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 \
+            --install arm64
+      - name: Start owned disposable SQL Server
+        run: |
+          set -euo pipefail
+          DB_PASSWORD="LocalOnly!$(openssl rand -hex 16)"
+          echo "::add-mask::$DB_PASSWORD"
+          export DB_PASSWORD
+          echo "DB_PASSWORD=$DB_PASSWORD" >> "$GITHUB_ENV"
+          echo "DB_CONNECTION_STRING=Server=127.0.0.1,1433;Database=TestDB;UID=sa;PWD=$DB_PASSWORD;Encrypt=yes;TrustServerCertificate=yes" >> "$GITHUB_ENV"
+          python3 eng/scripts/setup_sql_container.py --name odbc-cancellation \
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB" \
+            --image mcr.microsoft.com/mssql/server:2022-latest --database TestDB
+      - name: Build and repeat cancellation under ARM64 emulation without retries
+        env:
+          DRIVER_SELECTION: ${{ matrix.driver }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          docker run --rm --platform linux/arm64 --network host \
+            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            -e DB_CONNECTION_STRING -e DB_PASSWORD -e DRIVER_SELECTION \
+            -e MSSQL_PYTHON_NATIVE_PROVIDER=msodbcsql18 \
+            python:3.13-bookworm bash -c '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y cmake unixodbc-dev libarchive-tools patchelf
+              python -m pip install -r requirements.txt
+              python eng/scripts/mssql_python_rs.py --write-version-file /tmp/rs.version
+              python -m pip install "mssql-python-rs==$(cat /tmp/rs.version)"
+              if [ "$DRIVER_SELECTION" = candidate ]; then
+                python eng/scripts/prepare_latest_odbc.py --platform linux --output /tmp/candidate
+                python eng/scripts/prepare_latest_odbc.py --apply /tmp/candidate
+                export MSSQL_ODBC_TEST_LATEST=1
+              fi
+              (cd mssql_python/pybind && ./build.sh)
+              python -m pytest tests/test_query_cancellation.py --reruns 0 -q \
+                --junitxml=evidence/cancellation.xml
+              for attempt in $(seq 1 30); do
+                echo "Emulated scalar fetch cancellation: $attempt/30, no retries"
+                python -m pytest \
+                  "tests/test_query_cancellation.py::test_cancel_blocked_row_fetch[scalar-fetchone]" \
+                  --reruns 0 -q --junitxml="evidence/repetition-$attempt.xml"
+              done
+            '
+      - name: Clean up owned SQL container
+        if: always()
+        run: |
+          python3 eng/scripts/setup_sql_container.py --cleanup --name odbc-cancellation \
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cancellation-emulated-arm64-${{ matrix.driver }}
           path: evidence/
           if-no-files-found: warn
