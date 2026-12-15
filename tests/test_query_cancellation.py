@@ -56,21 +56,54 @@ def _worker(function):
     return thread, done, errors
 
 
-def _blocked(control, session, blocker=None):
+def _blocked(control, session, blocker=None, *, cursor=None):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
+        operation = cursor._query_slot.active if cursor is not None else None
         row = control.execute(
             "select wait_type, blocking_session_id from sys.dm_exec_requests "
             "where session_id = ?",
             session,
         ).fetchone()
-        if row and (
-            (blocker is None and row[0] == "WAITFOR")
-            or (blocker is not None and row[1] == blocker and row[0].startswith("LCK_M_"))
+        if (
+            row
+            and (
+                (blocker is None and row[0] == "WAITFOR")
+                or (blocker is not None and row[1] == blocker and row[0].startswith("LCK_M_"))
+            )
+            and (
+                cursor is None or (operation is not None and cursor._query_slot.active is operation)
+            )
         ):
-            return
+            return operation
         time.sleep(0.01)
-    raise AssertionError("Expected server-side blocked request was not observed")
+    raise AssertionError(
+        "Expected server-side blocked request with an unchanged active fetch"
+        if cursor is not None
+        else "Expected server-side blocked request was not observed"
+    )
+
+
+def test_blocked_fetch_waits_past_idle_and_replaced_operations():
+    blocked_operation = object()
+    operations = iter((None, object(), object(), blocked_operation, blocked_operation))
+
+    class Slot:
+        @property
+        def active(self):
+            return next(operations)
+
+    class Cursor:
+        _query_slot = Slot()
+
+    class Control:
+        def execute(self, *args):
+            return self
+
+        def fetchone(self):
+            return ("LCK_M_S", 42)
+
+    assert _blocked(Control(), 7, 42, cursor=Cursor()) is blocked_operation
 
 
 @pytest.mark.parametrize("prepared", ["direct", "prepared", "dae", "executemany"])
@@ -300,7 +333,11 @@ def test_cancel_blocked_row_fetch(method, lob):
     _run("_fetch_probe", method, lob)
 
 
-def _fetch_probe(method, lob):
+def test_cancel_blocked_row_fetch_after_idle_gap():
+    _run("_fetch_probe", "fetchone", "scalar", "on")
+
+
+def _fetch_probe(method, lob, idle_gap="off"):
     table = "##cancel_" + uuid.uuid4().hex
     with _connection(autocommit=True) as locker, _connection(autocommit=True) as connection:
         with locker.cursor() as control, connection.cursor() as cursor:
@@ -316,12 +353,18 @@ def _fetch_probe(method, lob):
             locker.autocommit = False
             control.execute(f"update {table} with (rowlock) set payload='locked' where id=4096")
             cursor.execute("set lock_timeout 20000")
+            columns = "id" if idle_gap == "on" else "id,payload"
             cursor.execute(
-                f"select id,payload from {table} with (readcommittedlock,rowlock,index(1)) "
+                f"select {columns} from {table} with (readcommittedlock,rowlock,index(1)) "
                 "order by id option(maxdop 1)"
             )
             cursor.fetchone()
             cursor.fetchone()
+            if idle_gap == "on":
+                _blocked(control, session, locker_id)
+                assert cursor._query_slot.active is None
+                cursor.cancel()
+                assert cursor.fetchone()[0] == 3
 
             def consume():
                 if method == "fetchall":
@@ -337,12 +380,16 @@ def _fetch_probe(method, lob):
 
             thread, done, errors = _worker(consume)
             try:
-                _blocked(control, session, locker_id)
+                # Keep the token alive so native admission cannot recycle its identity.
+                operation = _blocked(control, session, locker_id, cursor=cursor)
                 active_before_cancel = cursor._query_slot.active is not None
                 cursor.cancel()
                 assert done.wait(5), (
                     "blocked fetch did not terminate",
-                    {"active_before_cancel": active_before_cancel},
+                    {
+                        "active_before_cancel": active_before_cancel,
+                        "same_operation_active": cursor._query_slot.active is operation,
+                    },
                 )
                 thread.join(1)
                 assert len(errors) == 1 and isinstance(errors[0], OperationalError), errors

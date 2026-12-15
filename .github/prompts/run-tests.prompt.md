@@ -443,9 +443,12 @@ new driver to prefer OpenSSL 3 when OpenSSL 4 is still installed.
 The ARM64 Debian PR legs also repeat the previously retried scalar-fetchone
 cancellation case 20 times with `--reruns 0`; investigate a failure before changing
 driver code or relaxing the assertion. A server-side lock wait alone does not
-establish that a client-side fetch is blocked; cancellation timing still needs
-qualification. Do not drain all unlocked rows before starting the worker: the
-driver may wait for the final packet or lock timeout during that drain.
+establish that a client-side fetch is blocked. The fetch fixture retains a client
+operation across a server-state query and cancels only if that operation remains
+active; a separate case verifies that cancellation between fetch calls preserves
+buffered rows even while the server is blocked. Do not drain all unlocked rows
+before starting the worker: the driver may wait for the final packet or lock
+timeout during that drain.
 
 The branch-only `ODBC cancellation qualification` workflow compares baseline and
 candidate drivers on native Linux x64 and QEMU-emulated ARM64 Python 3.15, matching
