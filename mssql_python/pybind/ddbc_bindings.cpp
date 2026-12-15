@@ -24,6 +24,7 @@
 #include <cstring>  // For std::memcpy
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -8968,17 +8969,31 @@ SQLRETURN SQLFreeHandle_wrap(SQLSMALLINT HandleType, SqlHandlePtr Handle) {
 }
 
 // Wrap SQLRowCount
-SQLLEN SQLRowCount_wrap(SqlHandlePtr StatementHandle) {
+SQLLEN SQLRowCount_wrap(SqlHandlePtr StatementHandle, py::handle messages = {},
+                        bool checked = false) {
     PERF_TIMER("SQLRowCount_wrap");
     LOG("SQLRowCount_wrap: Get number of rows affected by last execute");
+    if (!StatementHandle || !StatementHandle->get()) {
+        if (checked) {
+            CheckFetchError(StatementHandle, SQL_INVALID_HANDLE);
+        }
+        return SQL_INVALID_HANDLE;
+    }
     if (!SQLRowCount_ptr) {
         LOG("SQLRowCount_wrap: Function pointer not initialized. Loading the "
             "driver.");
         DriverLoader::getInstance().loadDriver();  // Load the driver
     }
 
-    SQLLEN rowCount;
+    SQLLEN rowCount = -1;
     SQLRETURN ret = SQLRowCount_ptr(StatementHandle->get(), &rowCount);
+    if (checked) {
+        CaptureFetchDiagnostics(StatementHandle->get(), ret, messages);
+        CheckFetchError(StatementHandle, ret);
+        if (!SQL_SUCCEEDED(ret)) {
+            ThrowStdException("SQLRowCount returned an unexpected status");
+        }
+    }
     if (!SQL_SUCCEEDED(ret)) {
         LOG("SQLRowCount_wrap: SQLRowCount failed with error code - %d", ret);
         return ret;
@@ -9266,7 +9281,8 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         .def("set_attr", &ConnectionHandle::setAttr, py::arg("attribute"), py::arg("value"),
              "Set connection attribute")
         .def("alloc_statement_handle", &ConnectionHandle::allocStatementHandle)
-        .def("get_info", &ConnectionHandle::getInfo, py::arg("info_type"));
+        .def("get_info", &ConnectionHandle::getInfo, py::arg("info_type"))
+        ;
     m.def("enable_pooling", &enable_pooling, "Enable global connection pooling");
     m.def("close_pooling", []() { ConnectionPoolManager::getInstance().closePools(); });
     m.def("disable_pooling", []() {
@@ -9289,7 +9305,9 @@ PYBIND11_MODULE(ddbc_bindings, m) {
           py::arg("statementHandle"), py::arg("query"), py::arg("columnwise_params"),
           py::arg("paramInfos"), py::arg("paramSetSize"), py::arg("encodingSettings"));
     m.def("DDBCSQLRowCount", &SQLRowCount_wrap,
-          "Get the number of rows affected by the last statement");
+          "Get the number of rows affected by the last statement",
+          py::arg("handle"), py::arg("messages") = py::none(),
+          py::kw_only(), py::arg("checked") = false);
     m.def("DDBCSQLFetch", &SQLFetch_wrap, "Fetch the next row from the result set");
     m.def("DDBCSQLNumResultCols", &SQLNumResultCols_wrap,
           "Get the number of columns in the result set", py::arg("statementHandle"),

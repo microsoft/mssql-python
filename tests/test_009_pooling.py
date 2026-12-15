@@ -39,7 +39,10 @@ def _run_in_subprocess(body: str, conn_str: str) -> None:
     is fine).
     """
     env = os.environ.copy()
-    env["DB_CONNECTION_STRING"] = conn_str
+    if conn_str:
+        env["DB_CONNECTION_STRING"] = conn_str
+    else:
+        env.pop("DB_CONNECTION_STRING", None)
     proc = subprocess.run(
         [sys.executable, "-c", textwrap.dedent(body)],
         env=env,
@@ -1641,6 +1644,7 @@ def test_pool_checkout_attribute_failure_recovery(conn_str, failure, replacement
                                       ct.c_int, ct.c_void_p),
             "SQLSetConnectAttr_ptr": (ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int),
             "SQLDisconnect_ptr": (ct.c_void_p,),
+            "SQLFreeHandle_ptr": (ct.c_short, ct.c_void_p),
         }
         pointers = {name: ct.c_void_p.in_dll(library, name) for name in signatures}
         addresses = {name: pointer.value for name, pointer in pointers.items()}
@@ -1650,6 +1654,7 @@ def test_pool_checkout_attribute_failure_recovery(conn_str, failure, replacement
         injected = []
         timeouts = []
         disconnected = []
+        target_freed = False
 
         @types["SQLGetConnectAttr_ptr"]
         def get_attr(handle, attr, output, length, actual):
@@ -1680,13 +1685,24 @@ def test_pool_checkout_attribute_failure_recovery(conn_str, failure, replacement
 
         @types["SQLDisconnect_ptr"]
         def disconnect(handle):
-            disconnected.append(handle)
+            # A failed replacement login may reuse the freed candidate's address.
+            if not target_freed:
+                disconnected.append(handle)
             return originals["SQLDisconnect_ptr"](handle)
+
+        @types["SQLFreeHandle_ptr"]
+        def free_handle(kind, handle):
+            global target_freed
+            result = originals["SQLFreeHandle_ptr"](kind, handle)
+            if kind == 2 and handle == target and result in (0, 1):
+                target_freed = True
+            return result
 
         callbacks = {
             "SQLGetConnectAttr_ptr": get_attr,
             "SQLSetConnectAttr_ptr": set_attr,
             "SQLDisconnect_ptr": disconnect,
+            "SQLFreeHandle_ptr": free_handle,
         }
         leases = []
         try:
@@ -1733,6 +1749,7 @@ def test_pool_checkout_attribute_failure_recovery(conn_str, failure, replacement
                 leases.append(ms.connect(conn_str, autocommit=True, timeout=1))
             assert injected == [failure], injected
             assert disconnected.count(target) == 1, "Failed candidate was not cleaned up once"
+            assert target_freed, "Failed candidate's handle was not freed"
             expected_timeouts = {
                 "read": [], "set": [1], "restore": [1, 7], "autocommit": [1],
             }
@@ -1959,23 +1976,36 @@ def test_old_pool_generation_cannot_enter_replacement_pool(conn_str):
         from mssql_python import connect, pooling
 
         conn_str = os.environ["DB_CONNECTION_STRING"]
+        identity_query = (
+            "SELECT connection_id FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+        )
         pooling(max_size=2, idle_timeout=30)
         old = connect(conn_str, autocommit=True)
         old_cursor = old.cursor()
-        old_cursor.execute("SELECT @@SPID")
-        old_spid = old_cursor.fetchone()[0]
+        old_cursor.execute(identity_query)
+        old_identity = old_cursor.fetchone()[0]
         old_cursor.close()
 
         pooling(enabled=False)
         pooling(enabled=True, max_size=2, idle_timeout=30)
         first = connect(conn_str, autocommit=True)
-        second = connect(conn_str, autocommit=True)
+        second = None
         try:
-            first_spid = first.cursor().execute("SELECT @@SPID").fetchone()[0]
-            second_spid = second.cursor().execute("SELECT @@SPID").fetchone()[0]
-            assert first_spid != second_spid
-            assert old_spid not in (first_spid, second_spid)
+            try:
+                unexpected = connect(conn_str, autocommit=True)
+            except Exception as exc:
+                assert "pool size limit reached" in str(exc).lower()
+            else:
+                unexpected.close()
+                raise AssertionError("Old checked-out connection lost its reservation")
+            old.close()
+            second = connect(conn_str, autocommit=True)
+            first_identity = first.cursor().execute(identity_query).fetchone()[0]
+            second_identity = second.cursor().execute(identity_query).fetchone()[0]
+            assert first_identity != second_identity
+            assert old_identity not in (first_identity, second_identity)
 
+            # Repeated close must not release a current-generation slot.
             old.close()
 
             try:
@@ -1990,7 +2020,8 @@ def test_old_pool_generation_cannot_enter_replacement_pool(conn_str):
         finally:
             old.close()
             first.close()
-            second.close()
+            if second is not None:
+                second.close()
             pooling(enabled=False)
         """,
         conn_str,
@@ -2860,6 +2891,87 @@ def test_pooling_enable_disable_cycle(conn_str):
         assert elapsed < 2.0, f"Disable took too long in cycle {cycle + 1}: {elapsed:.2f}s"
 
     print("All enable/disable cycles completed successfully")
+
+
+def test_disable_after_pool_selection_closes_racing_connection(conn_str):
+    """A connect selected before disable must not leave an idle physical connection."""
+    if not conn_str:
+        pytest.skip("Live database connection required")
+    _run_in_subprocess(
+        """
+        import logging
+        import os
+        import sys
+        import threading
+        import mssql_python as ms
+        from mssql_python import ddbc_bindings
+        from mssql_python.logging import logger
+
+        selected = threading.Event()
+        resume = threading.Event()
+        timed_out = threading.Event()
+        connections, errors = [], []
+
+        class SelectionGate(logging.Handler):
+            def emit(self, record):
+                if record.getMessage() == "[DDBC] Creating new connection pool":
+                    selected.set()
+                    if not resume.wait(10):
+                        timed_out.set()
+
+        def acquire():
+            try:
+                connections.append(ms.connect(os.environ["DB_CONNECTION_STRING"]))
+            except Exception as error:
+                errors.append(error)
+
+        ms.pooling(enabled=False)
+        with ms.connect(os.environ["DB_CONNECTION_STRING"], autocommit=True) as observer:
+            ms.pooling(max_size=1)
+            gate = SelectionGate()
+            logger._logger.addHandler(gate)
+            ddbc_bindings.update_log_level(logging.DEBUG)
+            worker = threading.Thread(target=acquire, daemon=True)
+            try:
+                worker.start()
+                assert selected.wait(10), "Connect did not reach pool selection"
+                ms.pooling(enabled=False)
+            finally:
+                resume.set()
+                worker.join(15)
+                logger._logger.removeHandler(gate)
+                ddbc_bindings.update_log_level(logging.CRITICAL)
+            assert not worker.is_alive(), "Racing connect did not finish"
+            assert not timed_out.is_set(), "Pool selection gate timed out"
+            assert not errors, errors
+            assert len(connections) == 1
+            connection = connections[0]
+            try:
+                try:
+                    with connection.cursor() as cursor:
+                        identity = cursor.execute(
+                            "SELECT CONVERT(nvarchar(36), connection_id) "
+                            "FROM sys.dm_exec_connections "
+                            "WHERE session_id = @@SPID AND parent_connection_id IS NULL"
+                        ).fetchval()
+                finally:
+                    connection.close()
+                with observer.cursor() as cursor:
+                    remaining = cursor.execute(
+                        "SELECT COUNT(*) FROM sys.dm_exec_connections "
+                        "WHERE connection_id = CONVERT(uniqueidentifier, ?)", (identity,)
+                    ).fetchval()
+            except ms.ProgrammingError as error:
+                if "permission" not in str(error).lower():
+                    raise
+                sys.stderr.write("Requires permission to read sys.dm_exec_connections")
+                sys.exit(77)
+            finally:
+                ddbc_bindings.close_pooling()
+            assert remaining == 0, "Disabled pooling retained the racing connection"
+        """,
+        str(conn_str),
+    )
 
 
 def test_reenable_rearms_disable_guard(conn_str):

@@ -331,6 +331,108 @@ The Microsoft **mssql-python** module is designed to be fully compliant with the
  
 By adhering to the DB API 2.0 specification, the mssql-python module ensures compatibility with a wide range of Python applications and frameworks, making it a versatile choice for developers working with Microsoft SQL Server, Azure SQL Database, and Azure SQL Managed Instance.
  
+### Temporary tables and multi-statement batches
+
+A local temporary table (`#name`) created directly in a session can be used by
+later `execute()` calls on the **same open connection**. Create it separately
+from parameterized statements; temporary tables created inside a stored procedure
+or a nested execution scope do not necessarily survive that scope. Do not close
+and reopen the connection between calls, even when connection pooling is enabled.
+
+```python
+import os
+from mssql_python import connect
+
+with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE #people (id INT, name NVARCHAR(100))")
+        try:
+            cursor.execute("INSERT INTO #people VALUES (?, ?)", (1, "Alice"))
+            cursor.execute("SELECT id, name FROM #people")
+            print(cursor.fetchall())
+        finally:
+            cursor.execute("DROP TABLE #people")
+    connection.commit()
+```
+
+In a single batch, SQL Server can return affected-row results before or between
+tabular results. By default, `execute()` preserves the first result; it does not automatically
+skip affected-row results, split the SQL, or inject `SET NOCOUNT ON`. Use
+`description` to distinguish a tabular result from a completion result, and
+`nextset()` to advance explicitly:
+
+```python
+cursor.execute("""
+    SELECT 1 AS id, N'Alice' AS name INTO #batch_people;
+    SELECT id, name FROM #batch_people;
+    DROP TABLE #batch_people;
+""")
+while True:
+    if cursor.description is not None:
+        print(cursor.fetchall())
+    else:
+        print("Rows affected:", cursor.rowcount)
+    if not cursor.nextset():
+        break
+```
+
+An empty `SELECT` still has a non-`None` `description` and must not be confused
+with a completion result. Each successful `nextset()` refreshes the current
+metadata and row count. Read `cursor.messages` after each operation if needed:
+`nextset()` clears messages from the preceding result. Errors in later statements
+can surface during `nextset()` or fetching, so consume the batch and handle
+exceptions there as well as at `execute()`.
+
+To opt into advancing past **leading zero-column results**, pass the keyword-only
+`skip_non_query_results=True` to `cursor.execute()` or `connection.execute()`:
+
+```python
+cursor.execute("""
+    DECLARE @people TABLE (id INT, name NVARCHAR(100));
+    INSERT INTO @people VALUES (1, N'Alice');
+    UPDATE @people SET name = N'Bob' WHERE id = 99;
+    SELECT id, name FROM @people;
+""", skip_non_query_results=True)
+print(cursor.skipped_rowcounts)  # (1, 0)
+print(cursor.fetchall())         # The SELECT rows; no initial nextset() needed
+```
+
+The option applies only to that call and defaults to `False`. It must be a `bool`;
+invalid values raise `TypeError` before resetting the cursor or submitting SQL.
+It stops at the first result with columns, **even an empty `SELECT` or DML
+`OUTPUT` result**. Later results still require explicit `nextset()`, which does
+not skip intervening affected-row results. SQL is not split, rewritten, or retried.
+
+`skipped_rowcounts` is a read-only tuple containing the counts actually consumed
+before that first tabular result. It retains zero counts; `None` means ODBC
+reported an unavailable count. It is an ordered prefix of ODBC completions, **not
+one count per SQL statement**, a total, or evidence that a transaction committed.
+Procedures, triggers, and `NOCOUNT` affect which completions are exposed.
+Informational completions such as `PRINT` can contribute `None` entries.
+Storage grows with the number of skipped completions. A new valid `execute()`
+clears the collection, including when the option is omitted; fetching and
+`nextset()` leave it unchanged.
+
+If there is no tabular result, `execute()` succeeds with `description is None`,
+`rowcount == -1`, and the consumed counts available in `skipped_rowcounts`.
+Warnings and `PRINT` messages encountered while advancing accumulate in
+`cursor.messages`. Execution, metadata, row-count, timeout, and cancellation
+errors propagate; counts observed before an error remain available. Errors after
+the first tabular result can still surface during fetching or `nextset()`.
+The option never commits or rolls back on your behalf. Failures and cancellation
+can leave partial work; SQL Server's transaction semantics still apply. If cursor
+recovery fails, the connection is discarded rather than reused.
+The existing query timeout still applies; this option does not
+introduce a batch-wide deadline. Use your normal transaction/error handling and
+consume all required results. This option is not added to `executemany()`,
+`callproc()`, or the async API.
+
+If affected-row results are unnecessary, explicitly use `SET NOCOUNT ON` before
+the batch. This suppresses affected-row-count messages, not additional `SELECT`
+results; multiple tabular results still require `nextset()`. `NOCOUNT` is a
+session setting and affects later commands on the connection until changed back
+with `SET NOCOUNT OFF`.
+
 ### Error classification with SQLSTATE and native error numbers
 
 DB-API exceptions expose `sqlstate: str | None` and `native_error: int | None`.

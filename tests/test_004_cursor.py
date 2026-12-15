@@ -8585,6 +8585,493 @@ def test_nextset_rowcount_in_loop_batch(cursor, db_connection):
         db_connection.commit()
 
 
+@pytest.fixture(params=[False, True], ids=["transaction", "autocommit"])
+def multistatement_cursor(conn_str, request):
+    with mssql_python.connect(conn_str, autocommit=request.param) as connection:
+        with connection.cursor() as batch_cursor:
+            batch_cursor.execute("SET NOCOUNT OFF")
+            yield batch_cursor
+
+
+def test_multistatement_preserves_completion_results(multistatement_cursor):
+    cursor = multistatement_cursor
+    with patch.object(
+        mssql_python.ddbc_bindings,
+        "DDBCSQLMoreResults",
+        wraps=mssql_python.ddbc_bindings.DDBCSQLMoreResults,
+    ) as more_results:
+        cursor.execute("""
+            DECLARE @items TABLE (id INT);
+            INSERT INTO @items VALUES (1);
+            INSERT INTO @items VALUES (2), (3);
+            SELECT id AS empty_id FROM @items WHERE 1 = 0;
+            SELECT CAST(id AS NVARCHAR(10)) AS text_id, id AS numeric_id
+            FROM @items ORDER BY id;
+            UPDATE @items SET id = id + 10;
+            """)
+        more_results.assert_not_called()
+
+    assert cursor.description is None
+    assert cursor.rowcount == 1
+    assert cursor.nextset() is True
+    assert cursor.description is None
+    assert cursor.rowcount == 2
+
+    assert cursor.nextset() is True
+    assert cursor.description[0][0:2] == ("empty_id", int)
+    assert cursor.rowcount == -1
+    assert cursor.fetchall() == []
+
+    assert cursor.nextset() is True
+    assert [column[0:2] for column in cursor.description] == [
+        ("text_id", str),
+        ("numeric_id", int),
+    ]
+    assert [(row.text_id, row.numeric_id) for row in cursor.fetchall()] == [
+        ("1", 1),
+        ("2", 2),
+        ("3", 3),
+    ]
+
+    assert cursor.nextset() is True
+    assert cursor.description is None
+    assert cursor.rowcount == 3
+    assert cursor.nextset() is False
+    assert cursor.description is None
+
+
+def test_multistatement_temp_table_separate_execute(multistatement_cursor):
+    cursor = multistatement_cursor
+    cursor.execute("CREATE TABLE #issue228_separate (id INT, name NVARCHAR(100))")
+    try:
+        cursor.execute(
+            "INSERT INTO #issue228_separate VALUES (?, ?)",
+            (1, "Alice; Smith"),
+        )
+        assert cursor.rowcount == 1
+        cursor.execute("SELECT id, name FROM #issue228_separate")
+        row = cursor.fetchone()
+        assert (row.id, row.name) == (1, "Alice; Smith")
+        assert cursor.nextset() is False
+    finally:
+        cursor.execute("DROP TABLE #issue228_separate")
+
+
+@pytest.mark.parametrize("nocount", [False, True], ids=["nocount-off", "nocount-on"])
+def test_multistatement_temp_table_batch(multistatement_cursor, nocount):
+    cursor = multistatement_cursor
+    if nocount:
+        cursor.execute("SET NOCOUNT ON")
+    try:
+        cursor.execute("""
+            SELECT 1 AS id, N'Alice; Smith' AS name INTO #issue228_batch;
+            SELECT id, name FROM #issue228_batch;
+            """)
+        if not nocount:
+            assert cursor.description is None
+            assert cursor.rowcount == 1
+            assert cursor.nextset() is True
+
+        assert [column[0] for column in cursor.description] == ["id", "name"]
+        row = cursor.fetchone()
+        assert (row.id, row.name) == (1, "Alice; Smith")
+        assert cursor.nextset() is False
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS #issue228_batch")
+
+
+def test_multistatement_late_error_is_not_suppressed(multistatement_cursor):
+    cursor = multistatement_cursor
+    cursor.execute("""
+        DECLARE @items TABLE (id INT);
+        INSERT INTO @items VALUES (1);
+        RAISERROR ('issue228_late_error', 16, 1);
+        """)
+    assert cursor.description is None
+    assert cursor.rowcount == 1
+    with pytest.raises(mssql_python.DatabaseError, match="issue228_late_error"):
+        cursor.nextset()
+
+    cursor.execute("SELECT 42 AS recovered")
+    assert cursor.fetchone().recovered == 42
+
+
+def test_multistatement_preserves_nextset_messages(multistatement_cursor):
+    cursor = multistatement_cursor
+    cursor.execute("""
+        DECLARE @items TABLE (id INT);
+        INSERT INTO @items VALUES (1);
+        PRINT 'issue228_before_select';
+        SELECT id FROM @items;
+        PRINT 'issue228_after_select';
+        """)
+    assert cursor.description is None
+    assert cursor.rowcount == 1
+    messages = list(cursor.messages)
+    rows = []
+    while True:
+        has_next = cursor.nextset()
+        messages.extend(cursor.messages)
+        if not has_next:
+            break
+        if cursor.description is not None:
+            rows.extend(row.id for row in cursor.fetchall())
+
+    assert rows == [1]
+    message_text = " ".join(message[1] for message in messages)
+    assert "issue228_before_select" in message_text
+    assert "issue228_after_select" in message_text
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_skip_non_query_results_leading_counts_and_nextset(multistatement_cursor, empty):
+    cursor = multistatement_cursor
+    with patch.object(
+        mssql_python.ddbc_bindings,
+        "DDBCSQLMoreResults",
+        wraps=mssql_python.ddbc_bindings.DDBCSQLMoreResults,
+    ) as more_results:
+        assert (
+            cursor.execute(
+                f"""
+            DECLARE @items TABLE (id INT);
+            INSERT INTO @items VALUES (1);
+            UPDATE @items SET id = 100 WHERE 1 = 0;
+            INSERT INTO @items VALUES (2), (3);
+            SELECT id AS first_id FROM @items WHERE {0 if empty else 1} = 1 ORDER BY id;
+            UPDATE @items SET id = id + 10;
+            SELECT CAST(id AS NVARCHAR(10)) AS text_id, id AS numeric_id
+            FROM @items ORDER BY id;
+            """,
+                skip_non_query_results=True,
+            )
+            is cursor
+        )
+        assert more_results.call_count == 3
+
+    snapshot = cursor.skipped_rowcounts
+    assert snapshot == (1, 0, 2)
+    with pytest.raises(AttributeError):
+        cursor.skipped_rowcounts = ()
+    assert cursor.description[0][0:2] == ("first_id", int)
+    assert cursor.rowcount == -1
+    assert cursor.rownumber == -1
+    assert [row.first_id for row in cursor.fetchall()] == ([] if empty else [1, 2, 3])
+    assert cursor.nextset() is True
+    assert cursor.description is None
+    assert cursor.rowcount == 3
+    assert cursor.nextset() is True
+    assert [column[0:2] for column in cursor.description] == [
+        ("text_id", str),
+        ("numeric_id", int),
+    ]
+    assert [(row.text_id, row.numeric_id) for row in cursor.fetchall()] == [
+        ("11", 11),
+        ("12", 12),
+        ("13", 13),
+    ]
+    assert cursor.nextset() is False
+    assert cursor.skipped_rowcounts == snapshot
+
+
+@pytest.mark.parametrize("nocount", [False, True], ids=["nocount-off", "nocount-on"])
+def test_skip_non_query_results_temp_table(multistatement_cursor, nocount):
+    cursor = multistatement_cursor
+    if nocount:
+        cursor.execute("SET NOCOUNT ON")
+    cursor.execute(
+        """
+        SELECT 1 AS id, N'Alice; Smith' AS name INTO #skip_batch;
+        SELECT id, name FROM #skip_batch;
+        """,
+        skip_non_query_results=True,
+    )
+    assert cursor.skipped_rowcounts == (() if nocount else (1,))
+    row = cursor.fetchone()
+    assert (row.id, row.name) == (1, "Alice; Smith")
+    assert cursor.nextset() is False
+    cursor.execute("INSERT INTO #skip_batch VALUES (?, ?)", (2, "Bob"))
+    cursor.execute("SELECT name FROM #skip_batch WHERE id = ?", 2, skip_non_query_results=True)
+    assert cursor.skipped_rowcounts == ()
+    assert cursor.fetchone().name == "Bob"
+
+
+@pytest.mark.parametrize(
+    "sql,counts",
+    [
+        (
+            "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (1); "
+            "INSERT INTO @items VALUES (2), (3); UPDATE @items SET id = 4 WHERE 1 = 0; "
+            "PRINT 'skip_terminal';",
+            (1, 2, 0, None),
+        ),
+        ("PRINT 'skip_terminal';", (None,)),
+    ],
+)
+def test_skip_non_query_results_without_rowset(multistatement_cursor, sql, counts):
+    cursor = multistatement_cursor
+    cursor.execute(sql, skip_non_query_results=True)
+    assert cursor.description is None
+    assert cursor.rowcount == -1
+    assert cursor.skipped_rowcounts == counts
+    assert "skip_terminal" in " ".join(message[1] for message in cursor.messages)
+    assert cursor.nextset() is False
+    assert cursor.skipped_rowcounts == counts
+    cursor.execute("SELECT 42 AS recovered")
+    assert cursor.skipped_rowcounts == ()
+    assert cursor.fetchone().recovered == 42
+
+
+@pytest.mark.parametrize("reset_cursor", [False, True])
+def test_skip_non_query_results_prepared_reuse(multistatement_cursor, reset_cursor):
+    cursor = multistatement_cursor
+    sql = "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (?); SELECT id FROM @items;"
+    for value, skip in [(1, True), (2, True), (3, False), (4, True)]:
+        options = {"reset_cursor": reset_cursor}
+        if skip:
+            options["skip_non_query_results"] = True
+        cursor.execute(sql, value, **options)
+        assert cursor.skipped_rowcounts == ((1,) if skip else ())
+        if not skip:
+            assert cursor.description is None
+            assert cursor.rowcount == 1
+            assert cursor.nextset() is True
+        assert cursor.fetchone().id == value
+
+
+def test_skip_non_query_results_default_does_not_allocate_counts(multistatement_cursor):
+    cursor = multistatement_cursor
+    for options in ({}, {"skip_non_query_results": False}):
+        cursor.execute("SELECT 1 AS id", **options)
+        assert cursor._skipped_rowcounts is None
+        assert cursor.skipped_rowcounts == ()
+        assert cursor.fetchone().id == 1
+
+    cursor.execute(
+        "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (2); SELECT id FROM @items",
+        skip_non_query_results=True,
+    )
+    snapshot = cursor.skipped_rowcounts
+    assert snapshot == (1,)
+    assert cursor.fetchone().id == 2
+
+    cursor.execute("SELECT 3 AS id")
+    assert cursor._skipped_rowcounts is None
+    assert cursor.skipped_rowcounts == ()
+    assert cursor.fetchone().id == 3
+    assert snapshot == (1,)
+
+
+def test_skip_non_query_results_preserves_messages(multistatement_cursor):
+    cursor = multistatement_cursor
+    cursor.execute(
+        """
+        PRINT 'skip_initial';
+        DECLARE @items TABLE (id INT);
+        INSERT INTO @items VALUES (1);
+        PRINT 'skip_between';
+        INSERT INTO @items VALUES (2);
+        RAISERROR ('skip_warning', 10, 1);
+        SELECT id FROM @items ORDER BY id;
+        PRINT 'skip_trailing';
+        """,
+        skip_non_query_results=True,
+    )
+    text = " ".join(message[1] for message in cursor.messages)
+    for message in ("skip_initial", "skip_between", "skip_warning"):
+        assert text.count(message) == 1
+    assert [row.id for row in cursor.fetchall()] == [1, 2]
+    messages = []
+    while True:
+        has_next = cursor.nextset()
+        messages.extend(cursor.messages)
+        if not has_next:
+            break
+        assert cursor.description is None
+    text = " ".join(message[1] for message in messages)
+    assert "skip_trailing" in text
+    assert "skip_initial" not in text
+    assert [count for count in cursor.skipped_rowcounts if count is not None] == [1, 1]
+
+
+@pytest.mark.parametrize("position", ["initial", "before-select", "after-select"])
+def test_skip_non_query_results_errors_and_side_effects(multistatement_cursor, position):
+    cursor = multistatement_cursor
+    cursor.execute("CREATE TABLE #skip_errors (id INT)")
+    error_sql = "RAISERROR ('skip_failure', 16, 1);"
+    insert_sql = "INSERT INTO #skip_errors VALUES (42);"
+    select_sql = "SELECT id FROM #skip_errors;"
+    sql = {
+        "initial": error_sql + select_sql,
+        "before-select": insert_sql + error_sql + select_sql,
+        "after-select": insert_sql + select_sql + error_sql,
+    }[position]
+    if position == "after-select":
+        cursor.execute(sql, skip_non_query_results=True)
+        assert cursor.fetchone().id == 42
+    with pytest.raises(mssql_python.DatabaseError, match="skip_failure") as caught:
+        if position == "after-select":
+            cursor.nextset()
+        else:
+            cursor.execute(sql, skip_non_query_results=True)
+    assert caught.value.sqlstate == "42000"
+    assert caught.value.native_error == 50000
+    assert cursor.skipped_rowcounts == (() if position == "initial" else (1,))
+    if position != "after-select":
+        assert cursor.description is None
+        assert cursor.rowcount == -1
+    cursor.execute("SELECT COUNT(*) FROM #skip_errors")
+    assert cursor.skipped_rowcounts == ()
+    assert cursor.fetchone()[0] == (0 if position == "initial" else 1)
+
+
+def test_skip_non_query_results_captures_terminal_diagnostics(multistatement_cursor):
+    cursor = multistatement_cursor
+    with (
+        patch.object(mssql_python.ddbc_bindings, "DDBCSQLMoreResults", return_value=100),
+        patch.object(
+            mssql_python.ddbc_bindings,
+            "DDBCSQLGetAllDiagRecords",
+            return_value=[("01000", "terminal diagnostic")],
+        ),
+    ):
+        cursor.execute(
+            "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (1);",
+            skip_non_query_results=True,
+        )
+    assert cursor.description is None
+    assert cursor.skipped_rowcounts == (1,)
+    assert cursor.messages == [("01000", "terminal diagnostic")]
+
+
+@pytest.mark.parametrize(
+    "method", ["DDBCSQLNumResultCols", "DDBCSQLDescribeCol", "DDBCSQLRowCount"]
+)
+def test_skip_non_query_results_metadata_failure_propagates(multistatement_cursor, method):
+    cursor = multistatement_cursor
+    cursor.execute("SELECT 99 AS stale")
+    failure = mssql_python.OperationalError("metadata failed", "", sqlstate="HY000", native_error=0)
+    with patch.object(mssql_python.ddbc_bindings, method, side_effect=failure):
+        with pytest.raises(mssql_python.OperationalError) as caught:
+            cursor.execute(
+                "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (1); SELECT id FROM @items;",
+                skip_non_query_results=True,
+            )
+    assert caught.value is failure
+    assert cursor.description is None
+    assert cursor.rowcount == -1
+    assert cursor.skipped_rowcounts == ((1,) if method == "DDBCSQLDescribeCol" else ())
+    cursor.execute("SELECT 42 AS recovered")
+    assert cursor.fetchone().recovered == 42
+
+
+@pytest.mark.parametrize("invalid", [None, 0, 1, "true", [], {}])
+def test_skip_non_query_results_rejects_invalid_flag_without_reset(multistatement_cursor, invalid):
+    cursor = multistatement_cursor
+    cursor.execute(
+        "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (1); "
+        "SELECT id FROM (VALUES (1), (2)) AS items(id) ORDER BY id;",
+        skip_non_query_results=True,
+    )
+    assert cursor.fetchone().id == 1
+    with patch.object(
+        mssql_python.ddbc_bindings,
+        "DDBCSQLResetStmt",
+        wraps=mssql_python.ddbc_bindings.DDBCSQLResetStmt,
+    ) as reset:
+        with pytest.raises(TypeError, match="skip_non_query_results must be a bool"):
+            cursor.execute("SELECT 99", skip_non_query_results=invalid)
+        reset.assert_not_called()
+    with patch.object(cursor.connection, "cursor") as allocate:
+        with pytest.raises(TypeError, match="skip_non_query_results must be a bool"):
+            cursor.connection.execute("SELECT 99", skip_non_query_results=invalid)
+        allocate.assert_not_called()
+    assert cursor.skipped_rowcounts == (1,)
+    assert cursor.fetchone().id == 2
+
+
+def test_skip_non_query_results_connection_convenience(multistatement_cursor):
+    with multistatement_cursor.connection.execute(
+        "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (%(id)s); SELECT id FROM @items;",
+        {"id": 42},
+        skip_non_query_results=True,
+    ) as cursor:
+        assert cursor.skipped_rowcounts == (1,)
+        assert cursor.fetchone().id == 42
+
+
+def test_skip_non_query_results_stops_at_output_and_applies_converters(multistatement_cursor):
+    cursor = multistatement_cursor
+    connection = cursor.connection
+    connection.add_output_converter(
+        mssql_python.SQL_WVARCHAR, lambda raw: "converted:" + raw.decode("utf-16-le")
+    )
+    try:
+        cursor.execute(
+            """
+            DECLARE @items TABLE (id INT);
+            INSERT INTO @items VALUES (1);
+            INSERT INTO @items
+            OUTPUT inserted.id AS output_id, CAST(N'hello' AS NVARCHAR(20)) AS payload
+            VALUES (2);
+            SELECT id FROM @items ORDER BY id;
+            """,
+            skip_non_query_results=True,
+        )
+        assert cursor.skipped_rowcounts == (1,)
+        assert cursor.rowcount == -1
+        row = cursor.fetchone()
+        assert (row.output_id, row.payload) == (2, "converted:hello")
+        rows = []
+        while cursor.nextset():
+            if cursor.description is not None:
+                rows.extend(row.id for row in cursor.fetchall())
+        assert rows == [1, 2]
+        assert cursor.skipped_rowcounts == (1,)
+    finally:
+        connection.clear_output_converters()
+
+
+def test_skip_non_query_results_stored_procedure(multistatement_cursor):
+    cursor = multistatement_cursor
+    cursor.execute("""
+        CREATE PROCEDURE #skip_proc AS
+        BEGIN
+            SET NOCOUNT OFF;
+            DECLARE @items TABLE (id INT);
+            INSERT INTO @items VALUES (42);
+            SELECT id FROM @items;
+            RETURN 7;
+        END
+        """)
+    cursor.execute("EXEC #skip_proc", skip_non_query_results=True)
+    assert cursor.skipped_rowcounts == (1,)
+    assert cursor.fetchone().id == 42
+    while cursor.nextset():
+        assert cursor.description is None
+    assert cursor.skipped_rowcounts == (1,)
+
+
+@pytest.mark.parametrize("cleanup_error", [RuntimeError("cleanup failed"), KeyboardInterrupt()])
+def test_skip_non_query_results_discards_connection_when_recovery_fails(conn_str, cleanup_error):
+    with mssql_python.connect(conn_str, autocommit=True) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SET NOCOUNT OFF")
+            failure = mssql_python.OperationalError("advance failed", "", sqlstate="HY000")
+            with (
+                patch.object(mssql_python.ddbc_bindings, "DDBCSQLMoreResults", side_effect=failure),
+                patch.object(cursor, "_reset_cursor", side_effect=cleanup_error),
+            ):
+                with pytest.raises(mssql_python.OperationalError) as caught:
+                    cursor.execute(
+                        "DECLARE @items TABLE (id INT); INSERT INTO @items VALUES (1);",
+                        skip_non_query_results=True,
+                    )
+            assert caught.value is failure
+            assert cursor.skipped_rowcounts == (1,)
+            assert connection.closed and cursor.closed
+
+
 def _setup_tables(cursor, db_connection):
     """Create test objects for tables method testing"""
     try:
