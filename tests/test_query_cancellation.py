@@ -826,6 +826,75 @@ def test_cancel_active_nextset():
     _run("_nextset_probe")
 
 
+@pytest.mark.parametrize("mode", ["cancel", "timeout"])
+@pytest.mark.parametrize("runtime", ["default", "python-fallback"])
+def test_skip_non_query_results_interrupts_advancement(mode, runtime):
+    _run("_skip_non_query_probe", mode, runtime)
+
+
+def test_skip_non_query_results_checked_rowcount_rejects_failure():
+    _run("_checked_rowcount_probe")
+
+
+def _checked_rowcount_probe():
+    with _connection(autocommit=True) as connection:
+        cursor = connection.cursor()
+        handle = cursor.hstmt
+        cursor.close()
+        # A freed wrapper holds SQL_NULL_HANDLE, never the freed native pointer.
+        for invalid in (handle, None):
+            assert ddbc_bindings.DDBCSQLRowCount(invalid) == -2
+            with pytest.raises(mssql_python.DatabaseError, match="Invalid handle"):
+                ddbc_bindings.DDBCSQLRowCount(invalid, checked=True)
+        with connection.cursor() as recovered:
+            assert recovered.execute("SELECT 99").fetchone()[0] == 99
+
+
+def _skip_non_query_probe(mode, runtime):
+    if runtime == "python-fallback":
+        from mssql_python import _query_operation
+
+        _query_operation._NATIVE_QUERY_RUNTIME = False
+    with _connection(autocommit=True) as connection, _connection(autocommit=True) as observer:
+        connection.timeout = 2 if mode == "timeout" else 0
+        with connection.cursor() as cursor, observer.cursor() as control:
+            session = cursor.execute("SELECT @@SPID").fetchone()[0]
+            worker, done, errors = _worker(
+                lambda: cursor.execute(
+                    "SET NOCOUNT OFF; DECLARE @items TABLE (id INT); "
+                    "INSERT INTO @items VALUES (1); "
+                    "RAISERROR ('skip_flush', 10, 1) WITH NOWAIT; "
+                    "WAITFOR DELAY '00:00:20'; SELECT id FROM @items;",
+                    skip_non_query_results=True,
+                )
+            )
+            try:
+                _blocked(control, session)
+                counts = cursor.skipped_rowcounts
+                assert counts and counts[0] == 1, "execute did not reach result advancement"
+                if mode == "cancel":
+                    with pytest.raises(ProgrammingError):
+                        cursor.nextset()
+                    with pytest.raises(ProgrammingError):
+                        cursor.close()
+                    with pytest.raises(ProgrammingError):
+                        connection.commit()
+                    cursor.cancel()
+                assert done.wait(6), "advancement was not interrupted"
+            finally:
+                if not done.is_set():
+                    cursor.cancel()
+                    assert done.wait(5), "bounded cancellation cleanup failed"
+                worker.join(1)
+                assert not worker.is_alive()
+            assert len(errors) == 1 and isinstance(errors[0], OperationalError), errors
+            assert errors[0].sqlstate in (("HYT00", "HYT01") if mode == "timeout" else ("HY008",))
+            assert cursor.skipped_rowcounts[: len(counts)] == counts
+            assert cursor.description is None
+            assert cursor.rowcount == -1
+            assert cursor.execute("SELECT 99").fetchone()[0] == 99
+
+
 def _nextset_probe():
     with _connection(autocommit=True) as connection, _connection(autocommit=True) as observer:
         with connection.cursor() as cursor, observer.cursor() as control:
