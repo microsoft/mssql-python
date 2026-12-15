@@ -120,6 +120,14 @@ alternate provider, and rebuild with interposition disabled afterward.
 
 ### 1.2 What the Build Does
 
+The CMake configure step downloads a hash-pinned official ODBC 18.7 SDK package
+and extracts its platform-specific `msodbcsql.h` into the private build directory.
+The header is used only for compilation: do not commit it, publish it as an artifact,
+or include it in a wheel. Refresh the package and header hashes in
+`eng/scripts/prepare_odbc_sdk.py` alongside driver upgrades. Linux requires `ar`
+from binutils; Windows administratively extracts the MSI without installing it.
+Configuration fails explicitly if the download or hash verification fails.
+
 1. **Cleans** existing `build/` directory
 2. **Detects** Python version and architecture
 3. **Configures** CMake with correct paths

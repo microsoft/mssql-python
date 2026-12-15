@@ -145,6 +145,29 @@ def receipt_files(provider):
     }
 
 
+def windows_runtime_files(extracted, arch):
+    machines = {"x86": {0x14C}, "x64": {0x8664}}
+
+    def machine(path):
+        data = path.read_bytes()
+        offset = int.from_bytes(data[0x3C:0x40], "little")
+        if data[:2] != b"MZ" or data[offset : offset + 4] != b"PE\0\0":
+            raise ValueError(f"Invalid PE runtime: {path.name}")
+        return int.from_bytes(data[offset + 4 : offset + 6], "little")
+
+    candidates = [
+        path.parent for path in extracted.rglob("msvcp140.dll") if machine(path) in machines[arch]
+    ]
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one official VC runtime directory for {arch}")
+    files = sorted(candidates[0].glob("*.dll"))
+    if not any(path.name == "vcruntime140.dll" for path in files):
+        raise ValueError(f"Official {arch} runtime is missing vcruntime140.dll")
+    if any(machine(path) not in machines[arch] for path in files):
+        raise ValueError(f"Official runtime contains the wrong architecture for {arch}")
+    return files
+
+
 def prepare(platform, output):
     provider = output / "mssql_python_odbc"
     provider.mkdir(parents=True, exist_ok=True)
@@ -188,6 +211,16 @@ def prepare(platform, output):
                 shutil.copy2(
                     system / "1033" / "msodbcsqlr18.rll", target / "1033" / "msodbcsqlr18.rll"
                 )
+                if arch in ("x64", "x86"):
+                    for runtime in windows_runtime_files(extracted, arch):
+                        shutil.copy2(runtime, target / "vcredist" / runtime.name)
+                else:
+                    # The ARM64 driver MSI embeds only x86/x64 VC runtime DLLs.
+                    print(
+                        "ARM64 CRT unchanged: the official driver installer supplies no ARM64 "
+                        "CRT. Clean-machine ARM64 runtime qualification remains outstanding.",
+                        flush=True,
+                    )
                 command = (
                     f"$v=(Get-Item -LiteralPath '{target / 'msodbcsql18.dll'}').VersionInfo; "
                     "if ($v.FileMajorPart -ne 2018 -or $v.FileMinorPart -ne 187 "

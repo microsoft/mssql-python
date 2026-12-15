@@ -137,10 +137,18 @@ def _run_registered_application_interposition(body, conn_str):
 def _require_registered_application_candidate():
     import mssql_python_odbc
 
-    if mssql_python_odbc.__version__ == "18.6.2.2" and os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1":
+    if (
+        mssql_python_odbc.__version__
+        in {
+            "18.6.2.2",
+            "18.7.2.1",
+        }
+        and os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1"
+    ):
         pytest.skip(
-            "ODBC 18.6.2.2 rejects attribute 1406; any other package version runs "
-            "qualification automatically. Set MSSQL_TEST_USER_AGENT_V2=1 for a runtime overlay."
+            f"ODBC package {mssql_python_odbc.__version__} is known to reject attribute 1406; "
+            "User Agent V2 remains release-gated. Set MSSQL_TEST_USER_AGENT_V2=1 "
+            "to explicitly qualify a supporting runtime overlay."
         )
 
 
@@ -151,7 +159,10 @@ def _require_registered_application_candidate():
         ("18.6.2.2", "0", True),
         ("18.6.2.2", "1", False),
         ("18.6.2.3", None, False),
-        ("18.7.2.1", None, False),
+        ("18.7.2.1", None, True),
+        ("18.7.2.1", "0", True),
+        ("18.7.2.1", "1", False),
+        ("18.7.2.2", None, False),
         ("18.6.2.1", None, False),
     ],
 )
@@ -166,7 +177,7 @@ def test_registered_application_candidate_selection(
     else:
         monkeypatch.setenv("MSSQL_TEST_USER_AGENT_V2", preview)
     if should_skip:
-        with pytest.raises(pytest.skip.Exception, match="ODBC 18.6.2.2 rejects attribute 1406"):
+        with pytest.raises(pytest.skip.Exception, match="is known to reject attribute 1406"):
             _require_registered_application_candidate()
     else:
         _require_registered_application_candidate()

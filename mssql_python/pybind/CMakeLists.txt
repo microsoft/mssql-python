@@ -291,6 +291,18 @@ message(STATUS "Using standard source file: ${DDBC_SOURCE}")
 # Include connection module and logger bridge
 add_library(ddbc_bindings MODULE ${DDBC_SOURCE} connection/connection.cpp connection/connection_pool.cpp logger_bridge.cpp)
 
+# SDK source stays in the private build tree, outside redistributable wheels/artifacts.
+set(MSODBCSQL_SDK_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/odbc-sdk")
+execute_process(
+    COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/../../eng/scripts/prepare_odbc_sdk.py"
+            --output "${MSODBCSQL_SDK_INCLUDE_DIR}"
+    RESULT_VARIABLE MSODBCSQL_SDK_RESULT
+)
+if(NOT MSODBCSQL_SDK_RESULT EQUAL 0)
+    message(FATAL_ERROR "Could not prepare the pinned official msodbcsql SDK header")
+endif()
+target_include_directories(ddbc_bindings SYSTEM PRIVATE "${MSODBCSQL_SDK_INCLUDE_DIR}")
+
 # Set the output name to include Python version and architecture
 # Use appropriate file extension based on platform
 if(WIN32)

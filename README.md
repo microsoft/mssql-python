@@ -133,11 +133,12 @@ recovery without a preview runtime or profiler. This is native-logic coverage, n
 qualification of actual User Agent reporting.
 
 Separate real-runtime qualification runs automatically whenever the active
-`mssql_python_odbc.__version__` differs from the known-unsupported `18.6.2.2` baseline,
-including packaging-only version changes. A different version is a candidate, not
+`mssql_python_odbc.__version__` differs from the known-unsupported `18.6.2.2` and
+`18.7.2.1` packages (the latter bundles Windows 18.7.1.1 and Unix 18.7.2.1).
+Other versions, including packaging-only version changes, are candidates, not
 proof of support: rejected attributes fail the tests rather than causing a skip.
-The baseline stays fixed when the dependency pin changes. To test a supporting
-runtime overlay that retains the baseline package version, set
+This explicit list is independent of the dependency pin. To test a supporting
+runtime overlay that retains a known-unsupported package version, set
 `MSSQL_TEST_USER_AGENT_V2=1`. Run
 `python -m pytest tests/test_009_pooling.py -k registered_application -v`.
 These tests enable the private gate only in their subprocesses; this environment

@@ -396,6 +396,10 @@ Run PR validation and the build-package pipeline as NonOfficial builds, never th
 release/publish pipelines. Select that exact build's artifacts for the stress run.
 JUnit properties record the live driver version when a test database is configured.
 Build-only Windows ARM64 and unexecuted macOS ARM64 slices are not runtime coverage.
+Windows x64/x86 candidate staging also refreshes the matching-architecture VC++
+runtime DLLs from the signed official installer. The ARM64 driver installer
+contains only x86/x64 CRT DLLs, so staging retains the existing ARM64 CRT and logs
+that clean-machine ARM64 runtime qualification remains outstanding.
 
 The branch-only `ODBC issue qualification` GitHub workflow uses standard native
 macOS ARM64 runners and the existing `DB_CONNECTION_STRING` secret for read-only

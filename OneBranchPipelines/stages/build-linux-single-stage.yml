@@ -388,7 +388,7 @@ stages:
                     cp /workspace/eng/pipelines/mssql-odbc-daily-validation-pipeline.yml $TEST_DIR/eng/pipelines/;
                     cp -r /workspace/eng/pipelines/. $TEST_DIR/eng/pipelines/;
                     cp /workspace/setup.py /workspace/MANIFEST.in /workspace/PyPI_Description.md $TEST_DIR/;
-                    cp /workspace/eng/scripts/prepare_latest_odbc.py /workspace/eng/scripts/mssql_python_rs.py /workspace/eng/scripts/install_mssql_python_rs.py /workspace/eng/scripts/download_mssql_python_rs_wheels.py /workspace/eng/scripts/mssql_python_build_safety.py $TEST_DIR/eng/scripts/;
+                    cp /workspace/eng/scripts/prepare_latest_odbc.py /workspace/eng/scripts/prepare_odbc_sdk.py /workspace/eng/scripts/qualify_odbc_issues.py /workspace/eng/scripts/mssql_python_rs.py /workspace/eng/scripts/install_mssql_python_rs.py /workspace/eng/scripts/download_mssql_python_rs_wheels.py /workspace/eng/scripts/mssql_python_build_safety.py $TEST_DIR/eng/scripts/;
                     cp -r /workspace/eng/conda_tools $TEST_DIR/eng/;
                     cp -r /workspace/conda $TEST_DIR/;
                     cp -r /workspace/OneBranchPipelines/. $TEST_DIR/OneBranchPipelines/;
@@ -476,7 +476,7 @@ stages:
                     cp /workspace/eng/pipelines/mssql-odbc-daily-validation-pipeline.yml $TEST_DIR/eng/pipelines/;
                     cp -r /workspace/eng/pipelines/. $TEST_DIR/eng/pipelines/;
                     cp /workspace/setup.py /workspace/MANIFEST.in /workspace/PyPI_Description.md $TEST_DIR/;
-                    cp /workspace/eng/scripts/prepare_latest_odbc.py /workspace/eng/scripts/mssql_python_rs.py /workspace/eng/scripts/install_mssql_python_rs.py /workspace/eng/scripts/download_mssql_python_rs_wheels.py /workspace/eng/scripts/mssql_python_build_safety.py $TEST_DIR/eng/scripts/;
+                    cp /workspace/eng/scripts/prepare_latest_odbc.py /workspace/eng/scripts/prepare_odbc_sdk.py /workspace/eng/scripts/qualify_odbc_issues.py /workspace/eng/scripts/mssql_python_rs.py /workspace/eng/scripts/install_mssql_python_rs.py /workspace/eng/scripts/download_mssql_python_rs_wheels.py /workspace/eng/scripts/mssql_python_build_safety.py $TEST_DIR/eng/scripts/;
                     cp -r /workspace/eng/conda_tools $TEST_DIR/eng/;
                     cp -r /workspace/conda $TEST_DIR/;
                     cp -r /workspace/OneBranchPipelines/. $TEST_DIR/OneBranchPipelines/;

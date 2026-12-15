@@ -119,13 +119,18 @@ stages:
           # =========================
           # BUILD TOOLS
           # =========================
-          # Install all Homebrew tooling in one transaction, matching PR validation.
-          # Do not run brew update: hosted runners already provide bottle metadata,
-          # while updating can select formulae that compile Go and Lima from source.
+          # Keep working hosted-runner tools; upgrading can trigger unsupported source builds.
           - script: |
               set -euo pipefail
-              brew uninstall cmake --ignore-dependencies || echo "CMake not installed"
-              brew install cmake docker colima
+              export HOMEBREW_NO_AUTO_UPDATE=1
+              missing=()
+              for tool in cmake docker colima; do
+                if ! command -v "$tool" >/dev/null 2>&1; then missing+=("$tool"); fi
+              done
+              if [ "${#missing[@]}" -gt 0 ]; then brew install "${missing[@]}"; fi
+              cmake --version
+              docker --version
+              colima version
             displayName: 'Install build & container tooling (Homebrew)'
           
           # Match PR validation: keep setup in the same task so it is joined and

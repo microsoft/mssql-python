@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +29,74 @@ def issue_probe():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def sdk():
+    path = Path(__file__).resolve().parents[1] / "eng" / "scripts" / "prepare_odbc_sdk.py"
+    spec = importlib.util.spec_from_file_location("odbc_sdk_staging", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_sdk_package_hash_is_checked_before_extracting(sdk, monkeypatch, tmp_path):
+    package = tmp_path / "package"
+    package.write_bytes(b"corrupt")
+    output = tmp_path / "private-build"
+    with pytest.raises(ValueError, match="Official SDK package SHA256 mismatch"):
+        sdk.prepare(output, package, system="darwin")
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("valid_cache", [False, True])
+def test_sdk_reuses_only_verified_header_bytes(sdk, monkeypatch, tmp_path, valid_cache):
+    content = b"official synthetic SDK header"
+    package = tmp_path / "package"
+    with tarfile.open(package, "w:gz") as archive:
+        member = tarfile.TarInfo("include/msodbcsql.h")
+        member.size = len(content)
+        archive.addfile(member, io.BytesIO(content))
+    digest = hashlib.sha256(content).hexdigest()
+    monkeypatch.setitem(
+        sdk.SDK_PACKAGES,
+        "darwin",
+        ("unused", hashlib.sha256(package.read_bytes()).hexdigest(), digest),
+    )
+    output = tmp_path / "private-build"
+    output.mkdir()
+    header = output / "msodbcsql.h"
+    header.write_bytes(content if valid_cache else b"stale header")
+    if valid_cache:
+        package.unlink()
+    assert sdk.prepare(output, package, system="darwin").read_bytes() == content
+
+
+@pytest.mark.parametrize("wrong_architecture", [False, True])
+def test_windows_runtime_refresh_checks_all_dll_architectures(
+    staging, tmp_path, wrong_architecture
+):
+    def pe(machine):
+        blob = bytearray(80)
+        blob[:2] = b"MZ"
+        blob[0x3C:0x40] = (64).to_bytes(4, "little")
+        blob[64:68] = b"PE\0\0"
+        blob[68:70] = machine.to_bytes(2, "little")
+        return blob
+
+    for folder, machine in (("System", 0x14C), ("System64", 0x8664)):
+        target = tmp_path / folder
+        target.mkdir()
+        (target / "msvcp140.dll").write_bytes(pe(machine))
+        (target / "vcruntime140.dll").write_bytes(pe(machine))
+    if wrong_architecture:
+        (tmp_path / "System64" / "vcruntime140_threads.dll").write_bytes(pe(0x14C))
+        with pytest.raises(ValueError, match="wrong architecture"):
+            staging.windows_runtime_files(tmp_path, "x64")
+    else:
+        assert {file.parent.name for file in staging.windows_runtime_files(tmp_path, "x64")} == {
+            "System64"
+        }
 
 
 @pytest.mark.parametrize(

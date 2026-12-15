@@ -830,21 +830,22 @@ jobs:
     displayName: 'Cache pip packages'
 
   - script: |
-      # Single serialized Homebrew transaction. brew holds a global lock, so
-      # installing cmake, docker, and colima together is both faster than three
-      # separate `brew install` calls and lets the next step overlap the Colima
-      # VM boot + SQL setup with the Python build.
-      # No `brew update` here: the hosted macOS runner ships an up-to-date
-      # Homebrew and a full formula re-sync is ~1-3 min of pure setup overhead.
-      # Uninstall the preinstalled CMake first to avoid tap conflicts.
-      brew uninstall cmake --ignore-dependencies || echo "CMake not installed or already removed"
-      brew install cmake docker colima
+      set -euo pipefail
+      export HOMEBREW_NO_AUTO_UPDATE=1
+      missing=()
+      for tool in cmake docker colima; do
+        if ! command -v "$tool" >/dev/null 2>&1; then missing+=("$tool"); fi
+      done
+      if [ "${#missing[@]}" -gt 0 ]; then brew install "${missing[@]}"; fi
+      cmake --version
+      docker --version
+      colima version
     displayName: 'Install build & container tooling (Homebrew)'
 
   - script: |
       set -e
-      # Only SQL lifecycle is retried. Colima starts once, overlapped with the
-      # unchanged dependency/native build chain. The helper bounds SQL work
+      # Only SQL setup and bounded Colima startup are retried, never tests.
+      # The helper bounds SQL work
       # and redacts output before it reaches this job-private log.
       SQL_LOG="$(Agent.TempDirectory)/sql-setup-$(System.JobId).log"
       SQL_HELPER="$(Build.SourcesDirectory)/eng/scripts/setup_sql_container.py"
@@ -875,7 +876,7 @@ jobs:
 
       echo "Starting container setup (Colima + SQL Server) in the background..."
       python3 "$SQL_HELPER" --name sqlserver --owner "$SQL_OWNER" \
-        --image "$(sqlServerImage)" --colima > "$SQL_LOG" 2>&1 &
+        --image "$(sqlServerImage)" --colima --retry-colima > "$SQL_LOG" 2>&1 &
       SQL_PID=$!
 
       echo "Installing Python dependencies (overlapped with container setup)..."
