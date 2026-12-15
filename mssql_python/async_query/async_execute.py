@@ -11,6 +11,7 @@ from ..constants import SQL_JSON
 from ..logging import logger
 from ..row import Row
 from ..table_valued_parameter import TableValuedParameter
+from ._cancellation import settle_cancelled_operation
 from ._native import json_snapshot_factory, streaming_tvp_factory
 from .exception_translator import translate_py_core_exceptions
 
@@ -132,22 +133,6 @@ def _reconcile_failed_execution(
         logger.debug("Async execution metadata recovery failed: %s", error)
 
 
-async def _settle_tvp_cancellation(operation: object) -> None:
-    settle = getattr(operation, "_cancel_and_settle", None)
-    if not callable(settle):
-        raise NotSupportedError("Streaming TVP runtime lacks cancellation settlement", "")
-    cleanup = asyncio.ensure_future(settle())
-    # A second caller cancellation must not release connection ownership early.
-    while not cleanup.done():
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            continue
-    if cleanup.cancelled():
-        raise OperationalError("Async TVP cancellation settlement was cancelled", "")
-    cleanup.result()
-
-
 async def execute(
     cursor: "_AsyncCursor",
     operation: str,
@@ -183,23 +168,14 @@ async def execute(
             await execute_awaitable
     except BaseException as error:
         settlement_error: Exception | None = None
-        if (
-            isinstance(error, asyncio.CancelledError)
-            and tvp_state.present
-            and tvp_state.error is not error
-        ):
-            try:
-                with translate_py_core_exceptions():
-                    await _settle_tvp_cancellation(execute_awaitable)
-            except Exception as cleanup_error:
-                settlement_error = cleanup_error
-                logger.warning("Async TVP cancellation settlement failed: %s", cleanup_error)
+        if isinstance(error, asyncio.CancelledError) and tvp_state.error is not error:
+            settlement_error = await settle_cancelled_operation(
+                execute_awaitable, error, required=tvp_state.present
+            )
         if tvp_state.started or not _is_non_mutating_rejection(error):
             cursor._execution_json_output = json_output  # pyright: ignore[reportPrivateUsage]
         _reconcile_failed_execution(cursor, error, source_started=tvp_state.started)
-        if settlement_error is not None:
-            raise error from settlement_error
-        if tvp_state.error is not None:
+        if settlement_error is None and tvp_state.error is not None:
             raise tvp_state.error from tvp_state.error.__cause__
         raise
     cursor._execution_json_output = json_output  # pyright: ignore[reportPrivateUsage]
@@ -273,6 +249,8 @@ async def executemany(
                 await executemany_awaitable
         except (Exception, asyncio.CancelledError) as error:
             if iteration_error is None:
+                if isinstance(error, asyncio.CancelledError):
+                    await settle_cancelled_operation(executemany_awaitable, error)
                 if not _is_non_mutating_rejection(error):
                     cursor._execution_json_output = (
                         json_output  # pyright: ignore[reportPrivateUsage]
