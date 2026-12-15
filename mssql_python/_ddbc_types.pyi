@@ -285,7 +285,12 @@ def SQLExecuteMany(
     paramSetSize: int,
     encodingSettings: EncodingSettings,
 ) -> int: ...
-def DDBCSQLRowCount(handle: SqlHandle | None) -> int: ...
+def DDBCSQLRowCount(
+    handle: SqlHandle | None,
+    messages: list[tuple[str, str]] | None = None,
+    *,
+    checked: bool = False,
+) -> int: ...
 def DDBCSQLFetch(handle: SqlHandle | None) -> int: ...
 def DDBCSQLNumResultCols(
     statementHandle: SqlHandle | None, messages: list[tuple[str, str]] | None = None
