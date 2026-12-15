@@ -126,6 +126,7 @@ class _AsyncConnection:
         pool: Optional["_AsyncPool"] = None,
         acquire_timeout: int | float | None = None,
         isolation_level: str | None = None,
+        managed_identity_tenant: str | None = None,
     ) -> "_AsyncConnection":
         """Establish a direct or pooled async connection.
 
@@ -140,7 +141,10 @@ class _AsyncConnection:
         the pool's value, and without one it adds a total budget on top of the
         login timeout. ``isolation_level`` (READ UNCOMMITTED, READ COMMITTED,
         REPEATABLE READ, SERIALIZABLE or SNAPSHOT) is applied to the new or
-        borrowed session; pooled checkouts default to READ COMMITTED. See
+        borrowed session; pooled checkouts default to READ COMMITTED.
+        ``managed_identity_tenant`` is the trusted tenant for pooled
+        user-assigned managed identity (``Authentication=ActiveDirectoryMSI``
+        with the client ID in ``UID``) and requires ``pool``. See
         ``async_pool`` for pool semantics.
         """
         started = _monotonic()
@@ -194,6 +198,8 @@ class _AsyncConnection:
                 native_options["pool"] = pool._native_pool
             if isolation_level is not None:
                 native_options["isolation_level"] = isolation_level
+            if managed_identity_tenant is not None:
+                native_options["managed_identity_tenant"] = managed_identity_tenant
 
             connect: Awaitable["AsyncCoreConnection"] = py_core.PyAsyncConnection.connect(
                 client_context_dict,
