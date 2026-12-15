@@ -137,7 +137,7 @@ async def test_pooled_connect_forwards_native_pool_and_remaining_deadline():
 
 
 @pytest.mark.asyncio
-async def test_pooled_connect_forwards_managed_identity_tenant():
+async def test_pooled_connect_forwards_managed_identity_binding():
     native_connect = AsyncMock(return_value=Mock())
     backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
     pool = object.__new__(_AsyncPool)
@@ -149,13 +149,17 @@ async def test_pooled_connect_forwards_managed_identity_tenant():
         return_value=backend,
     ):
         await _AsyncConnection.connect(
-            "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI;"
-            "UID=11111111-2222-3333-4444-555555555555",
+            "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI",
             pool=pool,
             managed_identity_tenant="trusted-tenant",
+            managed_identity_principal_id="31111111-2222-3333-4444-555555555555",
         )
 
     assert native_connect.await_args.kwargs["managed_identity_tenant"] == "trusted-tenant"
+    assert (
+        native_connect.await_args.kwargs["managed_identity_principal_id"]
+        == "31111111-2222-3333-4444-555555555555"
+    )
 
 
 @pytest.mark.asyncio

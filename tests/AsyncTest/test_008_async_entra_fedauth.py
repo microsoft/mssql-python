@@ -417,7 +417,7 @@ def _native_pools_system_identity():
         version = getattr(load_py_core(), "_ASYNC_POOL_AUTH_VERSION", None)
     except ImportError:
         return False
-    return type(version) is int and version >= 1
+    return type(version) is int and version >= 2
 
 
 requires_pooled_system_identity = pytest.mark.skipif(
@@ -427,6 +427,8 @@ requires_pooled_system_identity = pytest.mark.skipif(
 
 MI_CLIENT_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_MI_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
+MI_PRINCIPAL_ID = "31111111-2222-3333-4444-555555555555"
+OTHER_MI_PRINCIPAL_ID = "41111111-2222-3333-4444-555555555555"
 MI_TENANT = "test-tenant"
 
 
@@ -494,6 +496,7 @@ async def test_pooled_system_assigned_identity_hit_reuses_session_without_client
                     autocommit=True,
                     pool=pool,
                     managed_identity_tenant=MI_TENANT,
+                    managed_identity_principal_id=MI_PRINCIPAL_ID,
                 ),
                 10,
             )
@@ -507,6 +510,27 @@ async def test_pooled_system_assigned_identity_hit_reuses_session_without_client
     assert credential.options == {"_exclude_workload_identity_credential": True}
     assert credential.scopes == ["https://database.windows.net/.default"]
     assert credential.close_calls == 1
+
+
+@requires_pooled_system_identity
+async def test_pooled_system_assigned_identity_partitions_by_principal(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        for principal_id in (MI_PRINCIPAL_ID, OTHER_MI_PRINCIPAL_ID):
+            connection = await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _system_identity(connection_string),
+                    pool=pool,
+                    managed_identity_tenant=MI_TENANT,
+                    managed_identity_principal_id=principal_id,
+                ),
+                10,
+            )
+            await connection.close()
+
+    assert pooled_identity.connection_count() == 2
+    assert len(credentials.instances) == 2
 
 
 @requires_pooled_identity

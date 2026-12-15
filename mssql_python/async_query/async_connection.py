@@ -127,6 +127,7 @@ class _AsyncConnection:
         acquire_timeout: int | float | None = None,
         isolation_level: str | None = None,
         managed_identity_tenant: str | None = None,
+        managed_identity_principal_id: str | None = None,
     ) -> "_AsyncConnection":
         """Establish a direct or pooled async connection.
 
@@ -145,8 +146,10 @@ class _AsyncConnection:
         ``managed_identity_tenant`` is the trusted tenant for pooled
         managed identity (``Authentication=ActiveDirectoryMSI``); omit ``UID``
         for system-assigned identity or set it to the client ID for
-        user-assigned identity. It requires ``pool``. See ``async_pool`` for
-        pool semantics.
+        user-assigned identity. System-assigned identity also requires its
+        trusted current ARM ``principalId`` in
+        ``managed_identity_principal_id``. These options require ``pool``. See
+        ``async_pool`` for pool semantics.
         """
         started = _monotonic()
         if pool is not None:
@@ -201,6 +204,8 @@ class _AsyncConnection:
                 native_options["isolation_level"] = isolation_level
             if managed_identity_tenant is not None:
                 native_options["managed_identity_tenant"] = managed_identity_tenant
+            if managed_identity_principal_id is not None:
+                native_options["managed_identity_principal_id"] = managed_identity_principal_id
 
             connect: Awaitable["AsyncCoreConnection"] = py_core.PyAsyncConnection.connect(
                 client_context_dict,
