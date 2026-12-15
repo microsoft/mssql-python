@@ -1361,15 +1361,6 @@ def test_acquire_token_unsupported_auth_type():
 
 class TestConnectionAuthType:
     @patch("mssql_python.connection.ddbc_bindings.Connection")
-    def test_auth_type_stored_on_connection(self, mock_ddbc_conn):
-        mock_ddbc_conn.return_value = MagicMock()
-        from mssql_python import connect
-
-        conn = connect("Server=test;Database=testdb;Authentication=ActiveDirectoryDefault")
-        assert conn._auth_type == "default"
-        conn.close()
-
-    @patch("mssql_python.connection.ddbc_bindings.Connection")
     def test_credential_kwargs_persisted_for_user_assigned_msi(self, mock_ddbc_conn):
         """Connection.__init__ must capture MSI client_id BEFORE
         remove_sensitive_params strips UID, and persist it on

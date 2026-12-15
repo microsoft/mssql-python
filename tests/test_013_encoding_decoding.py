@@ -333,15 +333,6 @@ def test_setencoding_closed_connection(conn_str):
     ), "Should raise InterfaceError for closed connection"
 
 
-def test_setencoding_constants_access():
-    """Test that SQL_CHAR and SQL_WCHAR constants are accessible."""
-    # Test constants exist and have correct values
-    assert hasattr(mssql_python, "SQL_CHAR"), "SQL_CHAR constant should be available"
-    assert hasattr(mssql_python, "SQL_WCHAR"), "SQL_WCHAR constant should be available"
-    assert mssql_python.SQL_CHAR == 1, "SQL_CHAR should have value 1"
-    assert mssql_python.SQL_WCHAR == -8, "SQL_WCHAR should have value -8"
-
-
 def test_setencoding_with_constants(db_connection):
     """Test setencoding using module constants."""
     # Test with SQL_CHAR constant
@@ -1351,28 +1342,6 @@ def test_encoding_decoding_comprehensive_unicode_characters(db_connection):
         cursor.close()
 
 
-def test_encoding_decoding_sql_wchar_restriction_enforcement(db_connection):
-    """Test that SQL_WCHAR restrictions are properly enforced with errors."""
-
-    # Test cases that should raise errors for SQL_WCHAR
-    non_utf16_encodings = ["utf-8", "latin-1", "ascii", "cp1252", "iso-8859-1"]
-
-    for encoding in non_utf16_encodings:
-        # Test setencoding with SQL_WCHAR ctype should raise error
-        with pytest.raises(ProgrammingError, match="SQL_WCHAR only supports UTF-16 encodings"):
-            db_connection.setencoding(encoding=encoding, ctype=SQL_WCHAR)
-
-        # Test setdecoding with SQL_WCHAR and non-UTF-16 encoding should raise error
-        with pytest.raises(ProgrammingError, match="SQL_WCHAR only supports UTF-16 encodings"):
-            db_connection.setdecoding(SQL_WCHAR, encoding=encoding)
-
-        # Test setdecoding with SQL_WCHAR ctype should raise error
-        with pytest.raises(
-            ProgrammingError, match="SQL_WCHAR ctype only supports UTF-16 encodings"
-        ):
-            db_connection.setdecoding(SQL_CHAR, encoding=encoding, ctype=SQL_WCHAR)
-
-
 def test_encoding_decoding_error_scenarios(db_connection):
     """Test various error scenarios for encoding/decoding."""
 
@@ -1718,8 +1687,9 @@ def test_encoding_decoding_sql_wchar_error_enforcement(conn_str):
         conn.close()
 
 
-def test_encoding_decoding_large_dataset_performance(db_connection):
-    """Test encoding/decoding with larger datasets to check for performance issues."""
+@pytest.mark.parametrize("row_count", [2, pytest.param(100, marks=pytest.mark.stress)])
+def test_encoding_decoding_large_dataset_performance(db_connection, row_count):
+    """Round-trip both encoding configurations at smoke and stress sizes."""
     cursor = db_connection.cursor()
 
     try:
@@ -1755,7 +1725,7 @@ def test_encoding_decoding_large_dataset_performance(db_connection):
 
             start_time = time.time()
 
-            for i in range(100):  # 100 records with large Unicode content
+            for i in range(row_count):
                 cursor.execute(
                     """
                     INSERT INTO #test_large_encoding 
@@ -1777,7 +1747,7 @@ def test_encoding_decoding_large_dataset_performance(db_connection):
             fetch_time = time.time() - start_time
 
             # Verify data integrity
-            assert len(results) == 100, f"Expected 100 records, got {len(results)}"
+            assert len(results) == row_count
 
             for row in results[:5]:  # Check first 5 records
                 assert row[1] == ascii_text, "ASCII data mismatch"
@@ -4732,6 +4702,7 @@ def test_encoding_modification_during_query(db_connection):
     assert len(errors) == 0, f"Errors occurred: {errors}"
 
 
+@pytest.mark.stress
 @timeout_test(60)  # 60-second timeout for stress test
 def test_stress_rapid_encoding_changes(db_connection):
     """Stress test with rapid encoding changes from multiple threads - cross-platform safe."""

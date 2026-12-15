@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.release_contract
+
 ROOT = Path(__file__).resolve().parents[1]
 if (
     not (ROOT / "eng/scripts/download_mssql_python_rs_wheels.py").is_file()

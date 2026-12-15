@@ -89,6 +89,24 @@ Before moving any category, identify the blocking destination and verify that
 the union of its collected test IDs and the remaining jobs preserves coverage
 on the platforms and providers the assertions actually exercise.
 
+### Packaging and stress test ownership
+
+| Category | Destination | What PR validation retains |
+|---|---|---|
+| `conda_contract` | Recipe orchestration, publisher, provenance and synthetic package audits run on Windows LocalDB, macOS and the Ubuntu unified coverage job. The existing path-triggered `conda-audit` workflow also builds a real Linux package. | Windows can exercise `cmd.exe` and publishing PowerShell; Linux exercises QEMU provisioning; macOS exercises Unix recipes. Repeating these tests against other SQL engines or emulated ARM database containers does not test the installed driver. |
+| `release_contract` | The shared Rust wheel staging and pipeline-definition tests use the same representative PR jobs. Release pipeline selection is unchanged. | Packaging and pipeline regressions are still caught before release, including changes to shared inputs outside the Conda workflow paths. Native loader and installed-wheel tests stay in the SQL matrix. |
+| `stress` (encoding and cache) | The scheduled/manual Windows and Linux stress jobs run the 100-row-per-configuration round trip, concurrent encoding churn and 100 cache lifecycle cycles. | The two-row round trip runs with both encodings in every SQL leg. Thread-safety assertions and focused cache invalidation/close tests stay in PR validation. |
+
+Consolidated assertions remain in their original PR suites:
+
+| Contract | Retained test |
+|---|---|
+| Closing a new connection succeeds and changes `closed` | `test_connection_closed_property_reflects_state` |
+| Exported character constants and their values | `test_setdecoding_constants_access` |
+| SQL_WCHAR rejects the five non-UTF-16 encodings across all three setter paths | `test_encoding_decoding_sql_wchar_explicit_error_validation` |
+| Logger file exists at setup, `BOTH` output mode, and DEBUG level | `test_default_output_mode_is_file`, `test_both_mode_creates_file`, `test_setup_logging_enables_debug` |
+| Default Entra auth type is stored without a custom token provider | `test_token_provider_none_uses_existing_flow` |
+
 ### Step 3: Verify Database Connection String
 
 ```bash

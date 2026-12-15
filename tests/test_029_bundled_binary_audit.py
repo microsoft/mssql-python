@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.conda_contract
+
 _ROOT = Path(__file__).resolve().parent.parent
 _TOOLS_DIR = _ROOT / "eng" / "conda_tools"
 

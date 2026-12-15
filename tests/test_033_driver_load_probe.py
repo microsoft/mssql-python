@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.conda_contract
+
 _TOOLS_DIR = Path(__file__).resolve().parent.parent / "eng" / "conda_tools"
 _PROBE_PATH = _TOOLS_DIR / "driver_load_probe.py"
 

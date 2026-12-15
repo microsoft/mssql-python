@@ -17,6 +17,8 @@ import zipfile
 
 import pytest
 
+pytestmark = pytest.mark.release_contract
+
 ROOT = Path(__file__).resolve().parents[1]
 PIPELINES = ROOT / "OneBranchPipelines"
 SOURCE_PREREQUISITES = (

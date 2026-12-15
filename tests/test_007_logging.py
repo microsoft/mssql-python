@@ -539,27 +539,10 @@ class TestThreadID:
 class TestLoggerProperties:
     """Test logger properties and methods"""
 
-    def test_log_file_property(self, cleanup_logger):
-        """log_file property should return current log file path"""
-        setup_logging()
-        log_file = logger.log_file
-        assert log_file is not None
-        assert os.path.exists(log_file)
-
     def test_level_property(self, cleanup_logger):
         """level property should return current log level"""
         setup_logging()
         assert logger.level == logging.DEBUG
-
-    def test_output_property(self, cleanup_logger):
-        """output property should return current output mode"""
-        setup_logging(output=BOTH)
-        assert logger.output == BOTH
-
-    def test_getLevel_method(self, cleanup_logger):
-        """getLevel() should return current level"""
-        setup_logging()
-        assert logger.getLevel() == logging.DEBUG
 
     def test_isEnabledFor_method(self, cleanup_logger):
         """isEnabledFor() should check if level is enabled"""

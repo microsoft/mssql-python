@@ -421,6 +421,7 @@ def test_cache_specific_close_cleanup_validation(db_connection):
             raise
 
 
+@pytest.mark.stress
 def test_high_volume_memory_stress_cache_operations(db_connection):
     """
     Test (f): High-volume memory stress testing with thousands of operations.

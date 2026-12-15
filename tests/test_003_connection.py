@@ -496,13 +496,6 @@ def test_invalid_connection_string():
         Connection("invalid_connection_string")
 
 
-def test_connection_close(conn_str):
-    # Create a separate connection just for this test
-    temp_conn = connect(conn_str)
-    # Check if the database connection can be closed
-    temp_conn.close()
-
-
 def test_connection_closed_property_reflects_state(conn_str):
     """
     Test that the closed property correctly reflects the connection state.

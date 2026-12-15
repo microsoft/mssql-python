@@ -12,6 +12,8 @@ from urllib.parse import urlencode
 
 import pytest
 
+pytestmark = pytest.mark.conda_contract
+
 _PATH = Path(__file__).resolve().parent.parent / "eng" / "conda_tools" / "provenance.py"
 if not _PATH.is_file():
     pytest.skip("Conda release sources are not shipped in wheels.", allow_module_level=True)

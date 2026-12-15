@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.conda_contract
+
 if not (Path(__file__).resolve().parent.parent / "eng/conda_tools/archive.py").is_file():
     pytest.skip("Conda release sources are not shipped in wheels.", allow_module_level=True)
 

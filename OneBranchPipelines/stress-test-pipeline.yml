@@ -42,6 +42,8 @@ variables:
     value: '3.12'
   - name: shortPyVer
     value: '312'
+  - name: encodingCacheStressModules
+    value: 'tests/test_013_encoding_decoding.py tests/test_cache_invalidation.py'
 
 jobs:
 # ============================================================================
@@ -260,6 +262,22 @@ jobs:
       testRunTitle: 'Windows Performance Stress Test Results'
     condition: always()
     displayName: 'Publish Performance Stress Test Results'
+
+  - powershell: |
+      $env:DB_CONNECTION_STRING = "Server=(localdb)\MSSQLLocalDB;Database=StressTestDB;Uid=testuser;Pwd=$env:DB_PASSWORD;TrustServerCertificate=yes"
+      python -m pytest $(encodingCacheStressModules) -m stress --timeout=300 --junitxml=encoding-cache-stress.xml
+      exit $LASTEXITCODE
+    displayName: 'Run encoding and cache stress cases'
+    env:
+      DB_PASSWORD: $(DB_PASSWORD)
+
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFiles: 'encoding-cache-stress.xml'
+      testRunTitle: 'Windows encoding and cache stress'
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
 
 # ============================================================================
 # Linux Stress Tests with SQL Server 2022 (pre-installed on 1ES pool)
@@ -508,6 +526,20 @@ jobs:
       testRunTitle: 'Linux Performance Stress Test Results'
     condition: always()
     displayName: 'Publish Linux Performance Stress Test Results'
+
+  - script: |
+      python -m pytest $(encodingCacheStressModules) -m stress --timeout=300 --junitxml=encoding-cache-stress.xml
+    displayName: 'Run encoding and cache stress cases'
+    env:
+      DB_CONNECTION_STRING: 'Server=localhost;Database=StressTestDB;Uid=testuser;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes'
+
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFiles: 'encoding-cache-stress.xml'
+      testRunTitle: 'Linux encoding and cache stress'
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
 
 # ============================================================================
 # Summary Job

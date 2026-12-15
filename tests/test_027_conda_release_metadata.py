@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.conda_contract
+
 _ROOT = Path(__file__).resolve().parent.parent
 _MODULE_PATH = _ROOT / "eng" / "conda_tools" / "release.py"
 if not _MODULE_PATH.is_file():
