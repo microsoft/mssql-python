@@ -101,6 +101,20 @@ To run the budget cases locally with `DB_CONNECTION_STRING` configured:
 python -m pytest tests/test_004_cursor_arrow.py -v -m stress -k native_budget
 ```
 
+### Pool concurrency tests
+
+The database-free native pool suite runs with `BUILD_NATIVE_POOL_TESTS=ON`.
+It exercises the real connection and pool implementation using fake ODBC
+functions defined only in the test executable, including deterministic
+close/open, disable/checkout, and teardown interleavings. No mock modes or Python test bindings
+are needed in the driver.
+
+```console
+cmake -S mssql_python/pybind -B mssql_python/pybind/build/native-tests -DCMAKE_BUILD_TYPE=Release -DBUILD_NATIVE_POOL_TESTS=ON
+cmake --build mssql_python/pybind/build/native-tests --target pool_sanitation_tests --parallel 2
+ctest --test-dir mssql_python/pybind/build/native-tests --output-on-failure --timeout 120 -R '^pool_sanitation$'
+```
+
 ### Install Local Formatting Hooks
 
 From the repository root, with your Python 3.10+ development virtual environment
