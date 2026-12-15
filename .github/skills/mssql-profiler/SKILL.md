@@ -95,6 +95,10 @@ it selects an optimized configuration without changing the script or coverage
 workflow. Do not use these commands for coverage, or on older CMake versions
 that ignore that default. The environment stays in a child shell.
 
+Current `CMakeLists.txt` also defaults an unset single-configuration Unix build
+to Release. Keep the explicit environment for reproducible comparisons with
+archived revisions that may lack that fallback; verify both effective builds.
+
 On macOS/Linux, from the repository root:
 
 ```bash
@@ -290,6 +294,14 @@ deadlines before running; `--scenarios` allows a bounded registry subset, but
 its report stays incomplete and cannot produce a verdict. Preserve raw
 `base-*.json`, `candidate-*.json`, logs, and `report.json`, including adverse and
 failed attempts; do not retry until results look favorable.
+
+Those are outer worker-pair counts. Selected short tasks also have one
+in-process warmup followed by fixed repetitions from `MEASUREMENT_REPEATS`;
+other tasks remain single-pass. Raw `wall_samples_ms` retains inner timings,
+while `wall_ms` is their mean per original workload, not block elapsed time.
+Raw phase counters aggregate the measured repetitions; the report normalizes
+phase time and call counts per repetition. Preserve the `repetitions` and
+`warmups` metadata and do not count inner timings as independent pairs.
 
 The exported CMake defaults reach both fresh archived builds. Verify Release
 and profiling flags in both retained build logs; environment equality and
