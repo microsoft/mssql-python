@@ -74,10 +74,14 @@ jobs:
         -DBUILD_NATIVE_POOL_TESTS=ON -DPython3_EXECUTABLE="$(command -v python)"
       cmake --build mssql_python/pybind/build/native-tests \
         --config Release --target pool_sanitation_tests --parallel 2
+    displayName: 'Build native pool sanitation tests'
+
+  - bash: |
+      set -euo pipefail
       ctest --test-dir mssql_python/pybind/build/native-tests \
         -C Release --output-on-failure --no-tests=error \
         --timeout 120 -R '^pool_sanitation$'
-    displayName: 'Build and run native pool sanitation tests'
+    displayName: 'Run native pool sanitation tests'
 
 - job: AsyncEntraNative
   dependsOn: SelectRsRuntime
@@ -120,8 +124,26 @@ jobs:
 
   - bash: |
       set -euo pipefail
-      brew install openssl@3 pkgconf
-      echo "##vso[task.setvariable variable=OPENSSL_DIR]$(brew --prefix openssl@3)"
+      probe_openssl() {
+        local prefix
+        prefix=$(brew --prefix openssl@3) &&
+          test -f "$prefix/include/openssl/ssl.h" &&
+          test -f "$prefix/lib/libssl.dylib" &&
+          PKG_CONFIG_PATH="$prefix/lib/pkgconfig" pkg-config --atleast-version=3 openssl &&
+          printf '#include <openssl/ssl.h>\nint main(void){return TLS_method() == 0;}\n' |
+            cc -x c - -I"$prefix/include" -L"$prefix/lib" -lssl -lcrypto -o "$probe" &&
+          "$probe"
+      }
+      probe="$(Agent.TempDirectory)/probe-openssl"
+      trap 'rm -f "$probe"' EXIT
+      if probe_openssl; then
+        echo "Reusing working hosted OpenSSL and pkg-config"
+      else
+        brew install openssl@3 pkgconf
+        probe_openssl
+      fi
+      prefix=$(brew --prefix openssl@3)
+      echo "##vso[task.setvariable variable=OPENSSL_DIR]$prefix"
     condition: and(succeeded(), eq(variables['Agent.OS'], 'Darwin'))
     displayName: 'Install macOS mock-server OpenSSL dependencies'
 
@@ -1966,13 +1988,6 @@ jobs:
 
   steps:
   - script: |
-      # Set up Docker buildx for multi-architecture support
-      docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
-      docker buildx create --name multiarch --driver docker-container --use
-      docker buildx inspect --bootstrap
-    displayName: 'Setup Docker buildx for multi-architecture support'
-
-  - script: |
       # Create a Docker container for testing on x86_64
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-alpine \
         --platform linux/amd64 \
@@ -2767,3 +2782,36 @@ jobs:
     timeoutInMinutes: 3
     env:
       DB_PASSWORD: $(DB_PASSWORD)
+
+- job: ValidationTiming
+  displayName: 'Validation timing report'
+  dependsOn:
+    - SelectRsRuntime
+    - NativePoolSanitation
+    - AsyncEntraNative
+    - CodeQLAnalysis
+    - pytestonwindows
+    - PytestOnMacOS
+    - PytestOnLinux
+    - PytestOnLinux_ARM64
+    - PytestOnLinux_RHEL9
+    - PytestOnLinux_RHEL9_ARM64
+    - PytestOnLinux_Alpine
+    - PytestOnLinux_Alpine_ARM64
+    - CodeCoverageReport
+  condition: succeededOrFailed()
+  pool:
+    vmImage: 'ubuntu-latest'
+  steps:
+  - checkout: self
+    persistCredentials: false
+  - bash: |
+      set -euo pipefail
+      cd "$AGENT_TEMPDIRECTORY"
+      curl --fail --silent --show-error --retry 3 \
+        "${SYSTEM_COLLECTIONURI}${SYSTEM_TEAMPROJECTID}/_apis/build/builds/${BUILD_BUILDID}/timeline?api-version=7.1" \
+        -o timeline.json
+      python3 "$BUILD_SOURCESDIRECTORY/eng/scripts/validation_timing.py" timeline.json > timing.md
+      echo "##vso[task.uploadsummary]$PWD/timing.md"
+    displayName: 'Summarize public ADO timeline by validation leg'
+    continueOnError: true
