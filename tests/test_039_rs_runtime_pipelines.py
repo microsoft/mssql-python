@@ -85,8 +85,11 @@ def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
             "artifact": "rs-runtime-selection",
         }
     ]
-    consumers = [job for job in jobs if job is not selector]
+    timing = next(job for job in jobs if job["job"] == "ValidationTiming")
+    consumers = [job for job in jobs if job is not selector and job is not timing]
     assert len(consumers) == 12
+    assert set(timing["dependsOn"]) == {job["job"] for job in [selector, *consumers]}
+    assert VERSION_ENV not in timing.get("variables", {})
     for job in consumers:
         assert job["dependsOn"] == "SelectRsRuntime", job["job"]
         assert job["variables"][VERSION_ENV] == (

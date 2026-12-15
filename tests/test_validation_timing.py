@@ -1,3 +1,10 @@
+from pathlib import Path
+
+import pytest
+
+if not (Path(__file__).resolve().parents[1] / "eng/scripts/validation_timing.py").is_file():
+    pytest.skip("Timing contracts require a source checkout", allow_module_level=True)
+
 from eng.scripts.validation_timing import durations, report
 
 
