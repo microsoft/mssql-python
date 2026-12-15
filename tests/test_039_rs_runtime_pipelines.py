@@ -519,7 +519,8 @@ def test_runtime_is_verified_after_dependency_setup_before_testing():
 def test_validation_retries_pytest_cases_not_suites():
     pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
     flags = pr["variables"]["pytestRetryArgs"]
-    assert shlex.split(flags) == ["--reruns", "3", "-rfER"]
+    retry_args = "--reruns 3 -rfER"
+    assert shlex.split(flags) == [*retry_args.split(), "--durations=30"]
     for job in pr["jobs"]:
         for step in job["steps"]:
             script = step.get("script", step.get("bash", ""))
@@ -534,7 +535,7 @@ def test_validation_retries_pytest_cases_not_suites():
         commands = [line for line in path.read_text().splitlines() if " -m pytest " in line]
         assert len(commands) == count
         for command in commands:
-            assert flags in command
+            assert retry_args in command
             if platform == "linux":
                 assert "--maxfail=1" in command
 

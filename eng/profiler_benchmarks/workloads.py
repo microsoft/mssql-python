@@ -5,6 +5,9 @@ import time
 
 from profiler import scenarios
 
+NARROW_CONTROL_ROWS = 200_000
+ROW_TO_DICT_ROWS = 10_000
+
 # Fixed counts keep both revisions comparable and extend short steady-state tasks
 # to roughly 100 ms on the hosted Unix controls. Connection opening stays cold.
 MEASUREMENT_REPEATS = {
@@ -375,7 +378,7 @@ def narrow_fetchall_control(conn, ctx, integers=False):
             "FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d e "
             "CROSS JOIN d f CROSS JOIN d g) SELECT "
             + ", ".join(f"{expression} AS c{column}" for column in range(8))
-            + " FROM nums WHERE n < 200000 ORDER BY n"
+            + f" FROM nums WHERE n < {NARROW_CONTROL_ROWS} ORDER BY n"
         )
         ctx.enable()
         try:
@@ -383,7 +386,7 @@ def narrow_fetchall_control(conn, ctx, integers=False):
             rows = cursor.fetchall()
             wall_ms = (time.perf_counter() - start) * 1000
             cpp, py = ctx.collect()
-            assert len(rows) == 200_000
+            assert len(rows) == NARROW_CONTROL_ROWS
             expected_type = int if integers else str
             assert all(
                 tuple(row) == ((index if integers else "control"),) * 8
@@ -397,7 +400,7 @@ def narrow_fetchall_control(conn, ctx, integers=False):
                 cpp=cpp,
                 py=py,
                 detail=(
-                    "Rows: 200000; columns: 8; "
+                    f"Rows: {NARROW_CONTROL_ROWS}; columns: 8; "
                     f"type: {'int' if integers else 'varchar(32)'}; API: fetchall"
                 ),
             )
@@ -408,7 +411,7 @@ def narrow_fetchall_control(conn, ctx, integers=False):
 def row_to_dict(conn, table, ctx):
     """Convert fetched rows with warm mapping metadata; fetch and validation are not timed."""
     names = tuple(f"c{column}" for column in range(32))
-    sql = "SELECT TOP (10000) " + ", ".join(
+    sql = f"SELECT TOP ({ROW_TO_DICT_ROWS}) " + ", ".join(
         f"CASE WHEN int_col % 7 = 0 THEN CAST(NULL AS INT) "
         f"ELSE int_col + {column} END AS {name}"
         for column, name in enumerate(names)
@@ -416,7 +419,7 @@ def row_to_dict(conn, table, ctx):
     sql += f" FROM {table} ORDER BY id"
     expected = [
         tuple(None if value % 7 == 0 else value + column for column in range(32))
-        for value in range(10_000)
+        for value in range(ROW_TO_DICT_ROWS)
     ]
 
     with conn.cursor() as cursor:
@@ -449,7 +452,7 @@ def row_to_dict(conn, table, ctx):
                 cpp=cpp,
                 py=py,
                 detail=(
-                    "Rows: 10000; columns: 32; types: int/NULL; "
+                    f"Rows: {ROW_TO_DICT_ROWS}; columns: 32; types: int/NULL; "
                     "API: dict(row._mapping); mode: warm"
                 ),
             )

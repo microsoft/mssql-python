@@ -1078,9 +1078,11 @@ def test_output_converter_workload_boundaries_and_report(monkeypatch, report, ba
 def test_row_to_dict_workload_times_only_warm_conversion(monkeypatch, report):
     from mssql_python.row import Row
 
+    row_count = 16
+    monkeypatch.setattr(benchmark_workloads, "ROW_TO_DICT_ROWS", row_count)
     names = tuple(f"c{column}" for column in range(32))
     columns = dict(zip(names, range(32)))
-    visits = [0] * 10_000
+    visits = [0] * row_count
     context = MagicMock()
     context.collect.return_value = ({}, {})
     clock = MagicMock()
@@ -1106,13 +1108,13 @@ def test_row_to_dict_workload_times_only_warm_conversion(monkeypatch, report):
             visits[self.index] += 1
             return self.row._mapping
 
-    rows = [ObservedRow(index) for index in range(10_000)]
+    rows = [ObservedRow(index) for index in range(row_count)]
     cursor = MagicMock()
     cursor.fetchall.return_value = rows
     cursor.messages = []
     connection = MagicMock()
     connection.cursor.return_value.__enter__.return_value = cursor
-    sql = "SELECT TOP (10000) " + ", ".join(
+    sql = f"SELECT TOP ({row_count}) " + ", ".join(
         f"CASE WHEN int_col % 7 = 0 THEN CAST(NULL AS INT) "
         f"ELSE int_col + {column} END AS {name}"
         for column, name in enumerate(names)
@@ -1124,7 +1126,7 @@ def test_row_to_dict_workload_times_only_warm_conversion(monkeypatch, report):
         cursor.fetchall.assert_called_once_with()
         context.enable.assert_called_once()
         context.collect.assert_not_called()
-        assert visits == [clock.call_count] * 10_000
+        assert visits == [clock.call_count] * row_count
         return 1.0 if clock.call_count == 1 else 1.1
 
     clock.side_effect = tick
@@ -1132,11 +1134,11 @@ def test_row_to_dict_workload_times_only_warm_conversion(monkeypatch, report):
     result = benchmark_workloads.row_to_dict(connection, "#perf_test", context)
     assert result["wall_ms"] == pytest.approx(100)
     assert result["detail"] == (
-        "Rows: 10000; columns: 32; types: int/NULL; API: dict(row._mapping); mode: warm"
+        f"Rows: {row_count}; columns: 32; types: int/NULL; API: dict(row._mapping); mode: warm"
     )
     assert result["cpp"] == result["py"] == {}
     assert clock.call_count == 2
-    assert visits == [2] * 10_000
+    assert visits == [2] * row_count
     cursor.fetchone.assert_not_called()
     cursor.fetchmany.assert_not_called()
     context.collect.assert_called_once()
@@ -1146,7 +1148,7 @@ def test_row_to_dict_workload_times_only_warm_conversion(monkeypatch, report):
 
     # Equality alone would accept True as the expected integer 1.
     rows[1].row._values[0] = True
-    visits[:] = [0] * 10_000
+    visits[:] = [0] * row_count
     clock.reset_mock()
     context.reset_mock()
     cursor.reset_mock()
@@ -1393,8 +1395,12 @@ def test_text_conversion_rejects_mislabeled_fetch_encoding(sql_type):
 
 @pytest.mark.parametrize("integers", [False, True])
 def test_narrow_controls_validate_all_rows_and_exclude_query(monkeypatch, integers):
+    row_count = 16
+    monkeypatch.setattr(benchmark_workloads, "NARROW_CONTROL_ROWS", row_count)
     cursor = MagicMock()
-    rows = [(index,) * 8 for index in range(200_000)] if integers else [("control",) * 8] * 200_000
+    rows = (
+        [(index,) * 8 for index in range(row_count)] if integers else [("control",) * 8] * row_count
+    )
     cursor.fetchall.return_value = rows
     cursor.messages = []
     connection = MagicMock()
@@ -1411,7 +1417,7 @@ def test_narrow_controls_validate_all_rows_and_exclude_query(monkeypatch, intege
     monkeypatch.setattr(benchmark_workloads.time, "perf_counter", clock)
     result = benchmark_workloads.narrow_fetchall_control(connection, context, integers=integers)
     assert result["wall_ms"] == pytest.approx(100)
-    assert "Rows: 200000; columns: 8;" in result["detail"]
+    assert f"Rows: {row_count}; columns: 8;" in result["detail"]
     rows[-1] = ("wrong",) * 8
     cursor.execute.reset_mock()
     cursor.fetchall.reset_mock()

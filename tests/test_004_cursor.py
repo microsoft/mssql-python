@@ -1803,17 +1803,20 @@ def test_connection_attribute_preserves_pending_arrow_rows(conn_str, sql_type):
         with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as connection:
             with connection.cursor() as cursor:
                 columns = ", ".join(
-                    f"CAST(REPLICATE(N'x', 4000) AS {sys.argv[1]}) AS value{i}"
+                    f"CAST(REPLICATE(NCHAR(20013), 4000) AS {sys.argv[1]}) AS value{i}"
                     for i in range(9)
                 )
                 cursor.execute(
-                    "SELECT TOP (8192) "
-                    "ROW_NUMBER() OVER (ORDER BY a.object_id, b.object_id) AS id, "
+                    "WITH d(n) AS (SELECT n FROM (VALUES (0),(1),(2),(3),(4),"
+                    "(5),(6),(7),(8),(9)) AS digits(n)) "
+                    "SELECT TOP (3072) a.n + 10*b.n + 100*c.n + 1000*e.n AS id, "
                     + columns
-                    + " FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b ORDER BY id"
+                    + " FROM d a CROSS JOIN d b CROSS JOIN d c CROSS JOIN d e ORDER BY id"
                 )
-                batch = cursor.arrow_batch(8192)
-                assert 0 < batch.num_rows < 8192
+                # Each text value expands to 12,000 UTF-8 bytes in Arrow. The result
+                # still crosses the native budget with fewer rows sent by SQL Server.
+                batch = cursor.arrow_batch(3072)
+                assert 0 < batch.num_rows < 3072
                 next_id = batch.column(0)[-1].as_py() + 1
                 del batch
                 connection.set_attr(mssql_python.SQL_ATTR_CONNECTION_TIMEOUT, 30)
