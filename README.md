@@ -202,6 +202,15 @@ interactive/browser, device-code, workload-identity, and certificate-based
 Service Principal authentication are not supported as built-in async modes.
 These restrictions do not change the synchronous authentication modes above.
 
+The internal `_AsyncPool` preview supports SQL password, explicit user-assigned
+managed identity, and client-secret service principal authentication. Pass the
+trusted concrete Azure Public tenant as `entra_tenant`; existing
+`managed_identity_tenant` callers remain supported for managed identity. Pool
+keys separate the Entra mode, tenant, normalized client ID, and a process-keyed
+client-secret fingerprint, so rotating a secret cannot reuse the previous
+physical session. Healthy hits do not acquire a token. Certificate credentials
+and other Entra modes remain unsupported in this private pool.
+
 For a built-in mode, supply the corresponding `Authentication` option in the
 connection string passed to `await _AsyncConnection.connect(...)`. Obtain remote
 connection strings and credentials from environment variables or a secret

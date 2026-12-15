@@ -126,6 +126,7 @@ class _AsyncConnection:
         pool: Optional["_AsyncPool"] = None,
         acquire_timeout: int | float | None = None,
         isolation_level: str | None = None,
+        entra_tenant: str | None = None,
         managed_identity_tenant: str | None = None,
     ) -> "_AsyncConnection":
         """Establish a direct or pooled async connection.
@@ -135,17 +136,17 @@ class _AsyncConnection:
         Py-core acquires tokens and manages built-in azure.identity.aio
         credentials; it never closes a caller-supplied provider.
 
-        ``pool`` borrows a reset session from an internal ``_AsyncPool``
-        (SQL-password authentication only). ``acquire_timeout`` is one absolute
-        deadline in seconds for the whole connect; with a pool it defaults to
-        the pool's value, and without one it adds a total budget on top of the
-        login timeout. ``isolation_level`` (READ UNCOMMITTED, READ COMMITTED,
-        REPEATABLE READ, SERIALIZABLE or SNAPSHOT) is applied to the new or
-        borrowed session; pooled checkouts default to READ COMMITTED.
-        ``managed_identity_tenant`` is the trusted tenant for pooled
-        user-assigned managed identity (``Authentication=ActiveDirectoryMSI``
-        with the client ID in ``UID``) and requires ``pool``. See
-        ``async_pool`` for pool semantics.
+        ``pool`` borrows a reset session from an internal ``_AsyncPool``.
+        ``acquire_timeout`` is one absolute deadline in seconds for the whole
+        connect; with a pool it defaults to the pool's value, and without one it
+        adds a total budget on top of the login timeout. ``isolation_level``
+        (READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE or
+        SNAPSHOT) is applied to the new or borrowed session; pooled checkouts
+        default to READ COMMITTED. ``entra_tenant`` is the trusted tenant for
+        pooled user-assigned managed identity and client-secret service
+        principal authentication. ``managed_identity_tenant`` remains a
+        managed-identity-only compatibility alias. Tenant options require
+        ``pool`` and cannot be combined. See ``async_pool`` for pool semantics.
         """
         started = _monotonic()
         if pool is not None:
@@ -198,6 +199,8 @@ class _AsyncConnection:
                 native_options["pool"] = pool._native_pool
             if isolation_level is not None:
                 native_options["isolation_level"] = isolation_level
+            if entra_tenant is not None:
+                native_options["entra_tenant"] = entra_tenant
             if managed_identity_tenant is not None:
                 native_options["managed_identity_tenant"] = managed_identity_tenant
 

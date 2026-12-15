@@ -405,15 +405,30 @@ def _native_pools_managed_identity():
     return "managed_identity_tenant" in (getattr(connect, "__text_signature__", None) or "")
 
 
+def _native_pools_service_principal():
+    try:
+        connect = load_py_core().PyAsyncConnection.connect
+    except ImportError:
+        return False
+    return "entra_tenant" in (getattr(connect, "__text_signature__", None) or "")
+
+
 # The release build tests the committed native pin, which can predate pooled identity.
 requires_pooled_identity = pytest.mark.skipif(
     not _native_pools_managed_identity(),
     reason="installed mssql-python-rs predates pooled managed identity",
 )
+requires_pooled_service_principal = pytest.mark.skipif(
+    not _native_pools_service_principal(),
+    reason="installed mssql-python-rs predates pooled service principal",
+)
 
 MI_CLIENT_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_MI_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
-MI_TENANT = "test-tenant"
+ENTRA_TENANT = "test-tenant"
+MI_TENANT = ENTRA_TENANT
+SERVICE_PRINCIPAL_ID = "31111111-2222-4333-8444-555555555555"
+OTHER_SERVICE_PRINCIPAL_ID = "41111111-2222-4333-8444-555555555555"
 
 
 @pytest.fixture
@@ -435,6 +450,97 @@ def _identity(connection_string, client_id=MI_CLIENT_ID):
 
 def _identity_pool():
     return _AsyncPool(acquire_timeout=10, cleanup_timeout=10, shutdown_timeout=10, max_size=1)
+
+
+def _service_principal(
+    connection_string,
+    client_id=SERVICE_PRINCIPAL_ID,
+    credential="dummy-secret",
+):
+    return (
+        connection_string
+        + ";Authentication=ActiveDirectoryServicePrincipal;UID="
+        + client_id
+        + ";PWD="
+        + credential
+    )
+
+
+@requires_pooled_service_principal
+async def test_pooled_service_principal_hit_reuses_session_without_a_token(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        for _ in range(2):
+            connection = await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _service_principal(connection_string),
+                    autocommit=True,
+                    pool=pool,
+                    entra_tenant=ENTRA_TENANT,
+                ),
+                10,
+            )
+            await asyncio.wait_for(assert_query(connection), 5)
+            await connection.close()
+
+    assert pooled_identity.connection_count() == 1
+    assert len(credentials.instances) == 1
+    credential = credentials.instances[0]
+    assert credential.name == "ClientSecretCredential"
+    assert credential.options == {
+        "tenant_id": ENTRA_TENANT,
+        "client_id": SERVICE_PRINCIPAL_ID,
+        "client_secret": "dummy-secret",
+        "authority": "login.microsoftonline.com",
+    }
+    assert credential.scopes == ["https://database.windows.net/.default"]
+    assert credential.close_calls == 1
+
+
+@requires_pooled_service_principal
+async def test_pooled_service_principal_partitions_client_and_credential(
+    connection_string, pooled_identity, credentials
+):
+    variants = [
+        _service_principal(connection_string),
+        _service_principal(connection_string, credential="secret123"),
+        _service_principal(connection_string, client_id=OTHER_SERVICE_PRINCIPAL_ID),
+    ]
+    async with _identity_pool() as pool:
+        for value in variants:
+            connection = await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    value,
+                    pool=pool,
+                    entra_tenant=ENTRA_TENANT,
+                ),
+                10,
+            )
+            await connection.close()
+
+    assert pooled_identity.connection_count() == 3
+    assert len(credentials.instances) == 3
+    assert all(credential.close_calls == 1 for credential in credentials.instances)
+
+
+@requires_pooled_service_principal
+async def test_pooled_service_principal_rejects_untrusted_server_tenant(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        with pytest.raises(OperationalError):
+            await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _service_principal(connection_string),
+                    pool=pool,
+                    entra_tenant="other-tenant",
+                ),
+                10,
+            )
+
+    assert not credentials.instances
+    assert pooled_identity.get_last_access_token() is None
 
 
 @requires_pooled_identity
