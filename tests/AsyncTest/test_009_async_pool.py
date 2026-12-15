@@ -137,6 +137,28 @@ async def test_pooled_connect_forwards_native_pool_and_remaining_deadline():
 
 
 @pytest.mark.asyncio
+async def test_pooled_connect_forwards_managed_identity_tenant():
+    native_connect = AsyncMock(return_value=Mock())
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = FakeNativePool()
+    pool._acquire_timeout = 10.0
+
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        await _AsyncConnection.connect(
+            "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI;"
+            "UID=11111111-2222-3333-4444-555555555555",
+            pool=pool,
+            managed_identity_tenant="trusted-tenant",
+        )
+
+    assert native_connect.await_args.kwargs["managed_identity_tenant"] == "trusted-tenant"
+
+
+@pytest.mark.asyncio
 async def test_python_preparation_consumes_the_acquisition_deadline():
     backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=AsyncMock()))
     pool = object.__new__(_AsyncPool)
