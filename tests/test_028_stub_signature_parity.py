@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.source_contract
+
 
 def _package_path(test_root):
     source = test_root / "mssql_python"

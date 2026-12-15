@@ -6,6 +6,8 @@ from textwrap import indent
 
 import pytest
 
+pytestmark = pytest.mark.source_contract
+
 
 def _scope_test_definitions(scope):
     """Descend through control flow, but not into a new Python namespace."""

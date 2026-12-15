@@ -25,10 +25,13 @@ import pytest
 
 _PYBIND_DIR = Path(__file__).resolve().parents[1] / "mssql_python" / "pybind"
 _LOADER_SRC = _PYBIND_DIR / "ddbc_bindings.cpp"
-pytestmark = pytest.mark.skipif(
-    not _PYBIND_DIR.is_dir(),
-    reason="requires a source checkout; isolated wheel tests omit the source tree",
-)
+pytestmark = [
+    pytest.mark.source_contract,
+    pytest.mark.skipif(
+        not _PYBIND_DIR.is_dir(),
+        reason="requires a source checkout; isolated wheel tests omit the source tree",
+    ),
+]
 
 
 def _code_without_comments(text):

@@ -5,7 +5,11 @@ Licensed under the MIT license.
 Unit tests for connection string normalization methods in _ConnectionStringParser.
 """
 
+import pytest
+
 from mssql_python.connection_string_parser import _ConnectionStringParser
+
+pytestmark = pytest.mark.parser_unit
 
 
 class Test_ConnectionStringAllowList:

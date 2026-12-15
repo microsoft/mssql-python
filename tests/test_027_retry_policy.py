@@ -23,6 +23,8 @@ from mssql_python import Connection, RetryPolicy, connect
 from mssql_python.exceptions import InterfaceError, OperationalError, ProgrammingError
 from mssql_python.retry import DEFAULT_RETRIABLE_SQLSTATES
 
+pytestmark = pytest.mark.retry_policy_unit
+
 CONN_STR = "Server=testserver;Database=mydb;Trusted_Connection=yes;"
 DRIVER_PREFIX = "[Microsoft][ODBC Driver 18 for SQL Server]"
 LINK_FAILURE = "SQLSTATE:08S01:" + DRIVER_PREFIX + "Communication link failure"

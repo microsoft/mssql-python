@@ -66,6 +66,29 @@ The typing harness checks only `mssql_python` source/stub files, not `tests` or
 extension, run `python -m pytest tests/test_typing.py -m typing -v`
 without completing the database checks below.
 
+### Select tests by what they exercise
+
+The following markers label audited suites; they do not exclude tests from
+default pytest or any PR matrix job. Run a group with `python -m pytest -m
+parser_unit` (substitute the desired marker). All three groups can run without
+`DB_CONNECTION_STRING`; normal test collection still imports the built driver.
+
+| Marker | Tests under `tests/` | Why this group can run independently |
+|---|---|---|
+| `parser_unit` | `test_010_connection_string_parser.py`, `test_011_connection_string_allowlist.py` | Inputs are strings; assertions cover parsed keys, values and validation errors. The SQL engine never sees them. Public `connect()` integration is separate. |
+| `retry_policy_unit` | `test_027_retry_policy.py`, `test_043_cursor_retry_policy.py` | Fake connection and statement operations supply failures and record attempts. These tests cannot establish what happens to a real transaction; keep `test_043_cursor_retry_live.py` in database validation. |
+| `source_contract` | `test_026_windows_dll_search.py`, `test_028_stub_signature_parity.py`, `test_test_definitions.py` | These inspect C++ text or Python syntax trees. Another SQL version cannot change the result. An actual DLL load, unlike the source guard, must still be tested on Windows. |
+
+For mixed suites, classify individual cases rather than assigning a whole
+file to one job. For example, the pandas and Polars consumer classes in
+`test_018_polars_pandas_integration.py` need those libraries and live SQL;
+the cursor metadata assertions in the same file need SQL but not a dataframe
+library. Likewise, Conda archive checks can use synthetic inputs, whereas
+Windows publishing and batch-recipe checks need an actual Windows runner.
+Before moving any category, identify the blocking destination and verify that
+the union of its collected test IDs and the remaining jobs preserves coverage
+on the platforms and providers the assertions actually exercise.
+
 ### Step 3: Verify Database Connection String
 
 ```bash

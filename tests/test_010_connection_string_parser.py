@@ -11,6 +11,8 @@ from mssql_python.connection_string_parser import (
     ConnectionStringParseError,
 )
 
+pytestmark = pytest.mark.parser_unit
+
 
 class TestConnectionStringParser:
     """Unit tests for _ConnectionStringParser."""

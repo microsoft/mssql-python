@@ -43,6 +43,8 @@ from mssql_python.exceptions import (
 from mssql_python.retry import DEFAULT_RETRIABLE_SQLSTATES
 from mssql_python.table_valued_parameter import TableValuedParameter
 
+pytestmark = pytest.mark.retry_policy_unit
+
 # The real wait, kept before the sleeps fixture replaces it in every test.
 REAL_WAIT = mssql_python.retry._wait
 
