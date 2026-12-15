@@ -1,0 +1,91 @@
+name: ODBC cancellation qualification
+
+on:
+  push:
+    branches: [jahnvi/latest-odbc-testing]
+    paths:
+      - '.github/workflows/odbc-cancellation-qualification.yml'
+      - 'tests/test_query_cancellation.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cancellation:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        driver: [baseline, candidate]
+    env:
+      MSSQL_PYTHON_NATIVE_PROVIDER: msodbcsql18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ unixodbc-dev libarchive-tools patchelf
+          python -m pip install -r requirements.txt
+          python eng/scripts/mssql_python_rs.py --write-version-file "$RUNNER_TEMP/rs.version"
+          python -m pip install "mssql-python-rs==$(cat "$RUNNER_TEMP/rs.version")"
+      - name: Stage verified candidate before compilation
+        if: matrix.driver == 'candidate'
+        run: |
+          set -euo pipefail
+          python eng/scripts/prepare_latest_odbc.py --platform linux --output "$RUNNER_TEMP/candidate"
+          python eng/scripts/prepare_latest_odbc.py --apply "$RUNNER_TEMP/candidate"
+          echo "MSSQL_ODBC_TEST_LATEST=1" >> "$GITHUB_ENV"
+      - name: Build native extension
+        run: |
+          set -euo pipefail
+          cd mssql_python/pybind
+          ./build.sh
+      - name: Enable x64 SQL Server emulation on ARM64
+        if: runner.arch == 'ARM64'
+        run: |
+          docker run --privileged --rm \
+            tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 \
+            --install amd64
+      - name: Start owned disposable SQL Server
+        run: |
+          set -euo pipefail
+          DB_PASSWORD="LocalOnly!$(openssl rand -hex 16)"
+          echo "::add-mask::$DB_PASSWORD"
+          export DB_PASSWORD
+          echo "DB_PASSWORD=$DB_PASSWORD" >> "$GITHUB_ENV"
+          echo "DB_CONNECTION_STRING=Server=localhost,1433;Database=TestDB;UID=sa;PWD=$DB_PASSWORD;Encrypt=yes;TrustServerCertificate=yes" >> "$GITHUB_ENV"
+          python eng/scripts/setup_sql_container.py --name odbc-cancellation \
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB" \
+            --image mcr.microsoft.com/mssql/server:2022-latest --database TestDB
+      - name: Run real cancellation tests without retries
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python -m pytest tests/test_query_cancellation.py --reruns 0 -q \
+            --junitxml=evidence/cancellation.xml
+          for attempt in $(seq 1 30); do
+            echo "Scalar fetch cancellation: $attempt/30, no retries"
+            python -m pytest \
+              'tests/test_query_cancellation.py::test_cancel_blocked_row_fetch[scalar-fetchone]' \
+              --reruns 0 -q --junitxml="evidence/repetition-$attempt.xml"
+          done
+      - name: Clean up owned SQL container
+        if: always()
+        run: |
+          python eng/scripts/setup_sql_container.py --cleanup --name odbc-cancellation \
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cancellation-${{ matrix.os }}-${{ matrix.driver }}
+          path: evidence/
+          if-no-files-found: warn

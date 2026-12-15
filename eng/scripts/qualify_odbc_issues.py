@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -81,6 +82,14 @@ def child(case, expected_version, openssl_major):
             ) as connection,
             connection.cursor() as cursor,
         ):
+            if case in {"shutdown", "active-exit"}:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL SNAPSHOT")
+                level = cursor.execute(
+                    "SELECT transaction_isolation_level FROM sys.dm_exec_sessions "
+                    "WHERE session_id=@@SPID"
+                ).fetchone()[0]
+                if level != 5:
+                    raise AssertionError(f"Expected SNAPSHOT isolation, got {level}")
             barrier.wait()
             lob = case == "fetchall"
             size, count = (50000, 200) if lob else (4000, 4096)
@@ -89,7 +98,8 @@ def child(case, expected_version, openssl_major):
                 f"SELECT TOP ({count}) REPLICATE(CAST('A' AS {sql_type}), {size}) "
                 "FROM sys.all_objects a CROSS JOIN sys.all_objects b"
             )
-            for iteration in range(5):
+            iterations = itertools.count() if case == "active-exit" else range(5)
+            for iteration in iterations:
                 cursor.execute(query)
                 seen = 0
                 while True:

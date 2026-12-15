@@ -407,11 +407,16 @@ hash-pinned official binaries in the job's temporary directory, avoiding
 unsupported Homebrew source builds. This does not retry or suppress test failures.
 
 The branch-only `ODBC issue qualification` GitHub workflow uses standard native
-macOS ARM64 runners and the existing `DB_CONNECTION_STRING` secret for read-only
-SELECT workloads. It compares old/new drivers in fresh subprocesses, records
+macOS ARM64 runners and an owned disposable SQL Server in an emulated x64 Colima
+VM. Only the server is emulated; Python and the tested driver remain ARM64.
+The job generates local-only credentials, enables SNAPSHOT on its disposable
+database, and runs read-only SELECT workloads. No external database secret is used.
+It compares old/new drivers in fresh subprocesses, records
 driver versions/hashes, checks the server reports encryption, and verifies the
 loaded OpenSSL major. It tests encrypted LOB `fetchall`, scalar `fetchmany`, pooled
-shutdown, and active process exit with bounded timeouts. Baseline failures are
+shutdown under SNAPSHOT isolation, and active process exit with bounded timeouts.
+Active-exit workers keep reading until libc exit, instead of potentially completing
+before the teardown stimulus. Baseline failures are
 recorded; a baseline timeout ends that case, and the first candidate failure fails
 the job so repeated hangs cannot exhaust the runner time budget. A clean teardown control on both
 versions does not establish that #685 is fixed. No retry is applied to these probes.
@@ -421,6 +426,11 @@ driver code or relaxing the assertion. A server-side lock wait alone does not
 establish that a client-side fetch is blocked; cancellation timing still needs
 qualification. Do not drain all unlocked rows before starting the worker: the
 driver may wait for the final packet or lock timeout during that drain.
+
+The branch-only `ODBC cancellation qualification` workflow compares baseline and
+candidate drivers on native Linux x64 and ARM64 Python 3.13. Its SQL Server runs
+in a disposable x64 container (emulated on ARM64); all cancellation tests and
+30 additional scalar-fetchone repetitions run without test retries.
 
 ### Common Commands
 

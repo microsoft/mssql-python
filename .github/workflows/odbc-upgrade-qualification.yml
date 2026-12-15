@@ -23,6 +23,7 @@ jobs:
     env:
       MSSQL_PYTHON_NATIVE_PROVIDER: msodbcsql18
       MSSQL_ODBC_TEST_LATEST: '0'
+      DOCKER_CONTEXT: colima
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,19 +36,33 @@ jobs:
         run: |
           set -euo pipefail
           python -c "import platform; assert platform.machine() == 'arm64', platform.machine()"
-          brew install cmake unixodbc openssl@3 openssl@4
+          brew install cmake unixodbc openssl@3 openssl@4 docker colima qemu
           python -m pip install -r requirements.txt
           python eng/scripts/mssql_python_rs.py --write-version-file "$RUNNER_TEMP/rs.version"
           python -m pip install "mssql-python-rs==$(cat "$RUNNER_TEMP/rs.version")"
+      - name: Start disposable SQL Server in an emulated x64 VM
+        run: |
+          set -euo pipefail
+          python -c "import subprocess; subprocess.run(['colima', 'start', '--arch', 'x86_64', '--vm-type', 'qemu', '--mount-type', '9p', '--cpu', '4', '--memory', '8', '--disk', '30', '--dns', '1.1.1.1', '--dns', '8.8.8.8'], check=True, timeout=1200)"
+          DB_PASSWORD="LocalOnly!$(openssl rand -hex 16)"
+          echo "::add-mask::$DB_PASSWORD"
+          export DB_PASSWORD
+          echo "DB_PASSWORD=$DB_PASSWORD" >> "$GITHUB_ENV"
+          echo "SQLCMDPASSWORD=$DB_PASSWORD" >> "$GITHUB_ENV"
+          echo "DB_CONNECTION_STRING=Server=localhost,1433;Database=TestDB;UID=sa;PWD=$DB_PASSWORD;Encrypt=yes;TrustServerCertificate=yes" >> "$GITHUB_ENV"
+          python eng/scripts/setup_sql_container.py --name odbc-issues \
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB" \
+            --image mcr.microsoft.com/mssql/server:2022-latest --database TestDB
+          export SQLCMDPASSWORD="$DB_PASSWORD"
+          docker exec -e SQLCMDPASSWORD odbc-issues /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -C -b \
+            -Q "ALTER DATABASE TestDB SET ALLOW_SNAPSHOT_ISOLATION ON"
       - name: Build current main with baseline driver
         run: |
           set -euo pipefail
           cd mssql_python/pybind
           ./build.sh
       - name: Baseline OpenSSL 4 lookup control
-        env:
-          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           set -euo pipefail
           unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
@@ -55,9 +70,6 @@ jobs:
             --expected-version 18.06.0002 --label baseline-openssl4 \
             --output evidence/baseline-openssl4.json
       - name: Baseline encrypted fetch and shutdown controls
-        env:
-          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           set -euo pipefail
           export DYLD_LIBRARY_PATH="$(brew --prefix openssl@3)/lib"
@@ -73,9 +85,6 @@ jobs:
           python eng/scripts/prepare_latest_odbc.py --platform macos --output "$RUNNER_TEMP/candidate"
           python eng/scripts/prepare_latest_odbc.py --apply "$RUNNER_TEMP/candidate"
       - name: Candidate OpenSSL 4 without a lookup workaround
-        env:
-          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           set -euo pipefail
           unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
@@ -83,9 +92,6 @@ jobs:
           python eng/scripts/qualify_odbc_issues.py --require-arm64 --cases openssl \
             --expected-version 18.07.0002 --openssl-major 4 --output evidence/openssl4.json
       - name: Candidate encrypted fetch and shutdown regressions
-        env:
-          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           set -euo pipefail
           unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH
@@ -93,14 +99,16 @@ jobs:
             --expected-version 18.07.0002 --openssl-major 4 --repetitions 50 \
             --output evidence/candidate.json
       - name: Candidate OpenSSL 3 compatibility
-        env:
-          DB_CONNECTION_STRING: ${{ secrets.DB_CONNECTION_STRING }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           set -euo pipefail
           export DYLD_LIBRARY_PATH="$(brew --prefix openssl@3)/lib"
           python eng/scripts/qualify_odbc_issues.py --require-arm64 --cases openssl \
             --expected-version 18.07.0002 --openssl-major 3 --output evidence/openssl3.json
+      - name: Clean up owned SQL container
+        if: always()
+        run: |
+          python eng/scripts/setup_sql_container.py --cleanup --name odbc-issues \
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
