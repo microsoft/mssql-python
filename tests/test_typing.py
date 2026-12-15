@@ -49,9 +49,12 @@ def test_cursor_consumer_call_shapes(tmp_path: Path, module: str) -> None:
     usage = tmp_path / "cursor_consumer.py"
     usage.write_text(
         f"""\
-from {module} import Cursor, Json, SQL_JSON, SQL_SS_JSON, SQL_INTEGER, TableValuedParameter
+from {module} import Connection, Cursor, Json, SQL_JSON, SQL_SS_JSON, SQL_INTEGER, TableValuedParameter
 
 def supported_calls(cursor: Cursor) -> None:
+    cursor.execute("SELECT ?", 1, skip_non_query_results=True)
+    skipped: tuple[int | None, ...] = cursor.skipped_rowcounts
+    cursor.execute("SELECT 1", skip_non_query_results=False, use_prepare=False, reset_cursor=False)
     cursor.json_output = "objects"
     cursor.execute("SELECT CAST(? AS JSON)", Json({{"items": [1, None]}}))
     cursor.execute("SELECT ?", Json('{{"items":[1,null]}}'))
@@ -72,6 +75,14 @@ def supported_calls(cursor: Cursor) -> None:
         "SELECT * FROM ?",
         TableValuedParameter("dbo.Documents", [("id", SQL_INTEGER), ("doc", SQL_JSON)], documents),
     )
+
+def connection_execute(connection: Connection) -> Cursor:
+    return connection.execute("SELECT ?", 1, skip_non_query_results=True)
+
+def rejected_calls(cursor: Cursor, connection: Connection) -> None:
+    cursor.execute("SELECT 1", skip_non_query_results=1)  # type: ignore[arg-type]
+    connection.execute("SELECT 1", skip_non_query_results=1)  # type: ignore[arg-type]
+    cursor.skipped_rowcounts = ()  # type: ignore[misc]
 """,
         encoding="utf-8",
     )
