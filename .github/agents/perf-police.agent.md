@@ -17,6 +17,11 @@ Use its [review procedure](../skills/performance-code-review/SKILL.md#review-pro
 to distinguish evidence from hypotheses and assess the smallest change that
 preserves surrounding behavior.
 
+For authorized profiling-enabled base/PR measurements, use the profiler skill's
+[default comparison controller](../skills/mssql-profiler/SKILL.md#run-a-defensible-basepr-comparison).
+Check the consumer's actual SQL, parameter container, and DBAPI settings before
+accepting a similarly named workload as evidence.
+
 Use the supplied review checkout and the tools available in the current host.
 Keep production files and Git refs unchanged. Isolated scratch repros, builds,
 and test outputs are allowed when execution is permitted. Review requests do

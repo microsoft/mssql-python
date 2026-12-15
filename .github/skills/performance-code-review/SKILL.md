@@ -280,12 +280,27 @@ requested and the runtime is available, use the
 profiler. Otherwise review the available artifacts and state the evidence gaps;
 do not start an unrelated benchmark merely because a review is running.
 
+For authorized profiling-enabled base/PR comparisons, default to
+`eng.profiler_benchmarks.controller` using the profiler skill's
+[comparison workflow](../mssql-profiler/SKILL.md#run-a-defensible-basepr-comparison).
+Reserve manual comparisons for workloads its registry cannot express and the
+separate profiling-OFF latency control; a controller result is not that control.
+
 ### Workload validity
 
 - Read the requirement and confirm that the benchmark reaches the changed path.
   An override optimization needs declared overrides; a cache benefit needs hits.
   Existing benchmarks can be excellent fallback controls while never using the
   proposed fast path.
+- For consumer-reported performance, use the actual consumer or reproduce its
+  exact emitted SQL, parameter container (including batch cardinality and value
+  types), and DBAPI settings. Record consumer/dialect versions, `paramstyle`,
+  `execute` versus `executemany`, `setinputsizes`, and transaction/fetch behavior
+  where relevant. Preserve this contract when reducing a reproducer.
+  The built-in `insertmanyvalues` uses qmark SQL and a positional list; it is not
+  evidence for an ORM's pyformat/dict conversion path. Nor does a one-parameter
+  named query cover a large named batch. A clean proxy cannot exonerate a path
+  it did not exercise; leave that consumer claim unverified.
 - Map changed branches to the public operations that reach them: scalar,
   rowwise, batched, Arrow, or catalog fetching as applicable. A SELECT-only
   benchmark does not cover a SQLColumns-specific branch. If a shared loop
@@ -360,6 +375,8 @@ do not start an unrelated benchmark merely because a review is running.
   significance test. Below-threshold results do not establish equivalence.
 - Same-code A/A variation can reveal unstable conditions, but does not explain
   away adverse A/B observations or justify subtracting "noise" from a result.
+  Do not retry until a favorable pair or median appears. Retain every attempt
+  and apply the same predeclared exclusion rule to both revisions.
 - For normalized scores, show the numerator and denominator and confirm
   comparability. A moving pyodbc denominator is a warning, not an automatic
   verdict at a fixed percentage. Uncontrolled cross-run raw times do not repair
@@ -436,6 +453,8 @@ Bind CI evidence to the actual head/base or tested merge, build, job, attempt,
 and configuration. Separate reruns at the same head; a later green run does not
 diagnose an earlier failure. Distinguish generated artifacts from verified
 publication, and reconcile stale check summaries with the underlying run.
+Even an exact-head green report cannot clear a consumer path absent from its
+workloads; describe that gap as unverified, not "no regression."
 
 - **Confirmed correctness/parity defects:** caller-visible impact, minimal
   reproducer and actual result, current file/line anchor, PR-versus-base status,
