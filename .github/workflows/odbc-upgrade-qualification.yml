@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           python -c "import platform; assert platform.machine() == 'arm64', platform.machine()"
-          brew install cmake unixodbc openssl@3 openssl@4 docker colima qemu
+          brew install cmake unixodbc openssl@3 openssl@4 docker colima qemu lima-additional-guestagents
           python -m pip install -r requirements.txt
           python eng/scripts/mssql_python_rs.py --write-version-file "$RUNNER_TEMP/rs.version"
           python -m pip install "mssql-python-rs==$(cat "$RUNNER_TEMP/rs.version")"
