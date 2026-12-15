@@ -323,7 +323,8 @@ struct ErrorInfo;
 class SqlHandle {
   public:
     SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle,
-              std::shared_ptr<ConnectionCleanupState> cleanupState = nullptr);
+              std::shared_ptr<ConnectionCleanupState> cleanupState = nullptr,
+              std::shared_ptr<SqlHandle> parent = nullptr);
     ~SqlHandle();
     SQLHANDLE get() const;
     SQLSMALLINT type() const;
@@ -427,6 +428,8 @@ class SqlHandle {
     bool cursorAttrsApplied = false;
 
   private:
+    // Keep an ENV alive until its DBC handles have finished native cleanup.
+    std::shared_ptr<SqlHandle> _parent;
     mutable std::mutex _pendingRowsMutex;
     uint64_t _pendingRowsGeneration = 0;
     std::shared_ptr<PendingArrowRows> _pendingArrowRows;

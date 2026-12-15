@@ -2346,8 +2346,10 @@ SQLRETURN StatementOperation::checkResult(SQLHSTMT statement, SQLRETURN result, 
 }
 
 SqlHandle::SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle,
-                     std::shared_ptr<ConnectionCleanupState> cleanupState)
-    : _type(type), _handle(rawHandle), _cleanupState(std::move(cleanupState)) {
+                     std::shared_ptr<ConnectionCleanupState> cleanupState,
+                     std::shared_ptr<SqlHandle> parent)
+    : _parent(std::move(parent)),
+      _type(type), _handle(rawHandle), _cleanupState(std::move(cleanupState)) {
     if (_type == SQL_HANDLE_STMT && _cleanupState) {
         ++_cleanupState->childStatementCount;
     }

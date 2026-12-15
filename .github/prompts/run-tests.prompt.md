@@ -431,6 +431,9 @@ On macOS, an active-exit probe also schedules a bounded native `sample` before
 its deadline, retaining the native stack report alongside the JSON evidence.
 Select individual cases through `probe_cases` for diagnosis without redoing the
 other workloads; this does not establish full repeated qualification.
+DBC wrappers retain their ENV owner until DBC cleanup completes. This prevents
+the static ENV owner from freeing the environment while connections still exist;
+it does not establish that the driver's separate `iconv_close` teardown is fixed.
 The ARM64 Debian PR legs also repeat the previously retried scalar-fetchone
 cancellation case 20 times with `--reruns 0`; investigate a failure before changing
 driver code or relaxing the assertion. A server-side lock wait alone does not

@@ -67,7 +67,7 @@ jobs:
           echo "DB_CONNECTION_STRING=Server=tcp:127.0.0.1,1433;Database=TestDB;UID=sa;PWD=$DB_PASSWORD;Encrypt=yes;TrustServerCertificate=yes" >> "$GITHUB_ENV"
           python eng/scripts/setup_sql_container.py --name odbc-issues \
             --owner "$GITHUB_RUN_ID.$GITHUB_JOB" \
-            --image mcr.microsoft.com/mssql/server:2022-latest --database TestDB
+            --image mcr.microsoft.com/mssql/server:2022-latest --database TestDB --colima
           export SQLCMDPASSWORD="$DB_PASSWORD"
           docker exec -e SQLCMDPASSWORD odbc-issues /opt/mssql-tools18/bin/sqlcmd \
             -S localhost -U sa -C -b \
@@ -130,7 +130,7 @@ jobs:
         if: always()
         run: |
           python eng/scripts/setup_sql_container.py --cleanup --name odbc-issues \
-            --owner "$GITHUB_RUN_ID.$GITHUB_JOB"
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB" --colima
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
