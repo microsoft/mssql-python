@@ -162,7 +162,8 @@ class RetryPolicy:
         retriable_sqlstates (frozenset): The SQLSTATE codes that are retried, uppercased and
             each exactly five ASCII letters or digits. Defaults to
             ``DEFAULT_RETRIABLE_SQLSTATES``; a custom set replaces the default entirely rather
-            than extending it.
+            than extending it. At statement scope, including HYT00 also enables SQL Server
+            lock timeout (native error 1222), even when its SQLSTATE is 42000 or HY000.
 
     Example:
         >>> import mssql_python as ms
@@ -261,7 +262,9 @@ class RetryPolicy:
             return False
         return sqlstate.upper() in self.retriable_sqlstates
 
-    def is_retriable_on_same_connection(self, sqlstate: Optional[str]) -> bool:
+    def is_retriable_on_same_connection(
+        self, sqlstate: Optional[str], native_error: Optional[int] = None
+    ) -> bool:
         """Return True when a statement may run again on the connection it failed on.
 
         This is the test ``Cursor.execute()`` applies. It is ``is_retriable(sqlstate)`` narrowed
@@ -270,19 +273,26 @@ class RetryPolicy:
         help, plus ``HYT01`` (connection timeout) and ``40003`` (statement completion unknown).
         Those codes are refused here even when the policy lists them. ``Cursor.execute()`` also
         never runs a cancelled statement (``HY008``) again, even when the policy lists it.
+        SQL Server lock timeout (native error 1222) is also accepted when HYT00 is selected,
+        without accepting other errors that share its SQLSTATE.
 
         Args:
             sqlstate (str, optional): SQLSTATE code from the failed statement, or None when the
                 failure carried no SQLSTATE. None is never retriable.
+            native_error (int, optional): Native number from the same diagnostic record.
 
         Returns:
-            bool: True only when ``is_retriable(sqlstate)`` is True and the upper cased code is
-                neither a class 08 code nor ``HYT01`` or ``40003``.
+            bool: True for a selected SQLSTATE or a lock timeout enabled by HYT00, unless the
+                code is a class 08 code, HYT01 or 40003.
         """
-        if not isinstance(sqlstate, str) or not self.is_retriable(sqlstate):
+        if not isinstance(sqlstate, str):
             return False
         code = sqlstate.upper()
-        return not (code.startswith("08") or code in _NEVER_RETRIED_ON_SAME_CONNECTION)
+        if code.startswith("08") or code in _NEVER_RETRIED_ON_SAME_CONNECTION:
+            return False
+        return self.is_retriable(code) or (
+            native_error == 1222 and code != "HY008" and self.is_retriable("HYT00")
+        )
 
     def compute_delay(self, attempt: int) -> float:
         """Return how long to wait, in seconds, after a failed attempt.

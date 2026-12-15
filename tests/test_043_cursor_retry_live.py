@@ -244,6 +244,48 @@ def test_parameterized_retry_prepares_again_on_a_fresh_handle(conn_str, monkeypa
             owner.close()
 
 
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+def test_lock_timeout_retries_after_the_lock_is_released(conn_str, monkeypatch, prepared):
+    table = "##retry_lock_" + uuid.uuid4().hex
+    with connect(conn_str, autocommit=True) as owner:
+        try:
+            owner.execute(f"CREATE TABLE {table} (id INT PRIMARY KEY, n INT NOT NULL)")
+            owner.execute(f"INSERT INTO {table} (id, n) VALUES (1, 0)")
+            with connect(conn_str, autocommit=True) as worker:
+                # The query timeout is disabled: only SET LOCK_TIMEOUT can end this attempt.
+                worker.timeout = 0
+                worker.execute("SET LOCK_TIMEOUT 100")
+                try:
+                    owner.autocommit = False
+                    owner.execute(f"UPDATE {table} SET n = 1 WHERE id = 1")
+                    delays = []
+
+                    def release_lock(wake, delay):
+                        delays.append(delay)
+                        owner.rollback()
+                        return False
+
+                    monkeypatch.setattr(mssql_python.retry, "_wait", release_lock)
+                    with worker.cursor(
+                        retry_policy=RetryPolicy(max_attempts=2, jitter=False)
+                    ) as cursor:
+                        first_handle = cursor.hstmt
+                        if prepared:
+                            cursor.execute(f"UPDATE {table} SET n = ? WHERE id = 1", 2)
+                        else:
+                            cursor.execute(f"UPDATE {table} SET n = 2 WHERE id = 1")
+                        assert cursor.rowcount == 1
+                        assert cursor.hstmt is not first_handle
+                    assert delays == [1.0]
+                    assert worker.execute(f"SELECT n FROM {table} WHERE id = 1").fetchone()[0] == 2
+                finally:
+                    worker.execute("SET LOCK_TIMEOUT -1")
+        finally:
+            owner.rollback()
+            owner.autocommit = True
+            owner.execute(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_autocommit_off_makes_a_single_attempt(conn_str, sleeps, driver_log):
     conn = connect(conn_str)
     try:

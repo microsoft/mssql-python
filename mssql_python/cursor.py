@@ -2153,6 +2153,7 @@ class Cursor:
         attempt: int,
         max_attempts: int,
         sqlstate: Optional[str],
+        native_error: Optional[int] = None,
     ) -> Optional[str]:
         """Return why the statement that just failed may not run again, or None if it may.
 
@@ -2168,10 +2169,12 @@ class Cursor:
         # A cancelled statement never runs again, even when the policy lists HY008.
         if sqlstate is not None and sqlstate.upper() == "HY008":
             return "the statement was cancelled"
-        if not policy.is_retriable(sqlstate):
-            return "the policy does not list the SQLSTATE"
-        if not policy.is_retriable_on_same_connection(sqlstate):
-            return "the SQLSTATE is never retried on the same connection"
+        if not policy.is_retriable_on_same_connection(sqlstate, native_error):
+            return (
+                "the SQLSTATE is never retried on the same connection"
+                if policy.is_retriable(sqlstate)
+                else "the policy does not list the SQLSTATE"
+            )
         try:
             autocommit = self._connection.autocommit
         except Exception:  # pylint: disable=broad-exception-caught
@@ -2216,16 +2219,20 @@ class Cursor:
             return False
         if isinstance(error, Error) and getattr(error, "_from_diagnostics", False):
             sqlstate = error.sqlstate
+            native_error = error.native_error
             if refusal is None and sqlstate is None:
                 refusal = f"{type(error).__name__} carries no SQLSTATE"
         else:
             sqlstate = None
+            native_error = None
             if refusal is None:
                 refusal = f"{type(error).__name__} was not raised by the driver for this statement"
         reason = (
             refusal
             if refusal is not None
-            else self._statement_retry_refusal(policy, attempt, max_attempts, sqlstate)
+            else self._statement_retry_refusal(
+                policy, attempt, max_attempts, sqlstate, native_error
+            )
         )
         announced = attempt > 1
         message = "Statement failed on attempt %d of %d with SQLSTATE %s; not retrying because %s"
@@ -2248,7 +2255,9 @@ class Cursor:
                     "Cancellation requested for the active operation",
                     sqlstate="HY008",
                 ) from error
-            reason = self._statement_retry_refusal(policy, attempt, max_attempts, sqlstate)
+            reason = self._statement_retry_refusal(
+                policy, attempt, max_attempts, sqlstate, native_error
+            )
             if reason is None:
                 return True
             reason += " (checked again after the delay)"
@@ -2256,7 +2265,9 @@ class Cursor:
         details = (attempt, max_attempts, sqlstate or "none", reason)
         if announced:
             logger.warning(message, *details)
-        elif policy.is_retriable(sqlstate):
+        elif policy.is_retriable(sqlstate) or policy.is_retriable_on_same_connection(
+            sqlstate, native_error
+        ):
             logger.debug(message, *details)
         return False
 
@@ -2298,8 +2309,11 @@ class Cursor:
 
             Only codes accepted by ``RetryPolicy.is_retriable_on_same_connection()`` are
             retried: class 08, HYT01 and 40003 never are, even if the policy lists them. The
-            code is the ``sqlstate`` of an error the driver raised for this statement. Any
-            other exception is never retried, such as a parameter conversion error raised
+            code is the ``sqlstate`` of an error the driver raised for this statement.
+            SQL Server lock timeout (native error 1222) is also retried when the policy lists
+            HYT00, without retrying other failures that share its SQLSTATE. The SQLSTATE and
+            native number must come from this statement's diagnostic record. Any other
+            exception is never retried, such as a parameter conversion error raised
             before the statement was sent, or a driver exception that a conversion callback (a
             ``time.isoformat`` override, for example) raised itself or let escape from another
             statement, even with a SQLSTATE the policy lists.

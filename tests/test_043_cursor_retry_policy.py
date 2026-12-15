@@ -629,6 +629,65 @@ def test_is_retriable_on_same_connection_with_a_custom_set():
     assert survivors == {"HYT00", "40001"}
 
 
+@pytest.mark.parametrize(
+    "sqlstate, native_error, codes, expected",
+    [
+        ("42000", 1222, None, True),
+        ("HY000", 1222, None, True),
+        ("42000", 102, None, False),
+        ("42000", None, None, False),
+        ("42000", 1222, {"HYT00"}, True),
+        ("42000", 1222, {"40001"}, False),
+        ("42000", 1222, set(), False),
+        ("08S01", 1222, None, False),
+        ("HYT01", 1222, None, False),
+        ("40003", 1222, None, False),
+        ("HY008", 1222, None, False),
+        (None, 1222, None, False),
+    ],
+)
+def test_lock_timeout_classification_respects_timeout_selection_and_safety_filters(
+    sqlstate, native_error, codes, expected
+):
+    policy = RetryPolicy(retriable_sqlstates=codes)
+    assert policy.is_retriable_on_same_connection(sqlstate, native_error) is expected
+    # Native lock timeout classification is statement-only, not a broader SQLSTATE retry.
+    assert not policy.is_retriable("42000")
+
+
+@pytest.mark.parametrize(
+    "sql, parameters",
+    [
+        pytest.param("UPDATE t SET n = 2", (), id="direct"),
+        pytest.param("UPDATE t SET n = ?", (2,), id="prepared"),
+    ],
+)
+@pytest.mark.parametrize(
+    "autocommit, codes, expected_calls",
+    [(True, None, 2), (False, None, 1), (True, {"40001"}, 1)],
+)
+def test_native_lock_timeout_uses_the_statement_retry_guards(
+    native, sleeps, raised, monkeypatch, sql, parameters, autocommit, codes, expected_calls
+):
+    native.failures = 1
+    native.sqlstate = "42000"
+    monkeypatch.setitem(NATIVE_ERRORS, "42000", 1222)
+    monkeypatch.setitem(MESSAGES, "42000", "Lock request time out period exceeded.")
+    connection = FakeConnection(autocommit=autocommit)
+    cur = make_cursor(
+        connection, RetryPolicy(max_attempts=2, jitter=False, retriable_sqlstates=codes)
+    )
+    if expected_calls == 2:
+        cur.execute(sql, *parameters)
+    else:
+        with pytest.raises(ProgrammingError) as exc_info:
+            cur.execute(sql, *parameters)
+        assert exc_info.value is (raised if not parameters else native.raised)[0]
+        assert exc_info.value.sqlstate == "42000" and exc_info.value.native_error == 1222
+    assert len(native.calls) == expected_calls
+    assert sleeps == ([1.0] if expected_calls == 2 else [])
+
+
 def test_policy_does_not_retry_a_code_it_does_not_list(native, sleeps, driver_log):
     native.failures = 1
     native.sqlstate = "42000"
@@ -766,11 +825,16 @@ def test_only_errors_the_driver_raised_are_retried(
     assert connection.handles[0].freed
 
 
-def test_driver_exception_from_a_conversion_callback_is_not_retried(native, sleeps, driver_log):
+@pytest.mark.parametrize("sqlstate, native_error", [("HYT00", None), ("42000", 1222)])
+def test_driver_exception_from_a_conversion_callback_is_not_retried(
+    native, sleeps, driver_log, sqlstate, native_error
+):
     # The native type detector calls isoformat on a time parameter inside the native execute,
     # and an exception the callback raises leaves that call unchanged. This one carries a
     # SQLSTATE the policy lists, but the driver did not build it from a diagnostic record.
-    error = OperationalError("Raised by isoformat", "", sqlstate="HYT00")
+    error = OperationalError(
+        "Raised by isoformat", "", sqlstate=sqlstate, native_error=native_error
+    )
     calls = []
 
     class TimeoutFromIsoformat(datetime.time):
@@ -782,7 +846,7 @@ def test_driver_exception_from_a_conversion_callback_is_not_retried(native, slee
     cur = make_cursor(connection, RetryPolicy(max_attempts=3, jitter=False))
     with pytest.raises(OperationalError) as exc_info:
         cur.execute("SELECT ?", TimeoutFromIsoformat(1, 2, 3))
-    assert exc_info.value is error and exc_info.value.sqlstate == "HYT00"
+    assert exc_info.value is error and exc_info.value.sqlstate == sqlstate
     assert calls == ["microseconds"]
     assert len(native.calls) == 1
     assert sleeps == []
@@ -1216,8 +1280,9 @@ def test_wait_ends_when_woken_and_waits_in_short_slices(monkeypatch):
     "sql, parameters",
     [pytest.param("SELECT 1", (), id="direct"), pytest.param("SELECT ?", (1,), id="prepared")],
 )
+@pytest.mark.parametrize("cancel_requests", [1, 2], ids=["once", "twice"])
 def test_cancel_during_the_delay_ends_the_execute_at_once(
-    native, operations, driver_log, raised, monkeypatch, sql, parameters
+    native, operations, driver_log, raised, monkeypatch, sql, parameters, cancel_requests
 ):
     native.failures = 1
     native.sqlstate = "HYT00"
@@ -1228,9 +1293,11 @@ def test_cancel_during_the_delay_ends_the_execute_at_once(
     cur.rowcount = 7
     cur.last_executed_stmt = "SELECT 0"
     waiting = threading.Event()
+    start_wait = threading.Event()
 
     def wait(wake, delay):
         waiting.set()
+        assert start_wait.wait(5), "cancel() calls did not finish"
         return REAL_WAIT(wake, delay)
 
     monkeypatch.setattr(mssql_python.retry, "_wait", wait)
@@ -1249,9 +1316,14 @@ def test_cancel_during_the_delay_ends_the_execute_at_once(
     worker.start()
     try:
         assert waiting.wait(5), "execute never reached the retry delay"
-        cur.cancel()
+        for _ in range(cancel_requests):
+            cur.cancel()
+        # Both cancels run before the worker acquires the released lock, exercising the
+        # already-released fallback on the second call.
+        start_wait.set()
         assert done.wait(5), "execute kept waiting after cancel()"
     finally:
+        start_wait.set()
         worker.join(5)
     # What a cancelled statement raises, caused by the failure that asked for the retry.
     assert len(errors) == 1 and type(errors[0]) is OperationalError
