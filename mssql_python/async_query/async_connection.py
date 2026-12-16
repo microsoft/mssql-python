@@ -136,20 +136,23 @@ class _AsyncConnection:
         Py-core acquires tokens and manages built-in azure.identity.aio
         credentials; it never closes a caller-supplied provider.
 
-        ``pool`` borrows a reset session from an internal ``_AsyncPool`` using
-        SQL-password or managed identity authentication. ``acquire_timeout`` is
-        one absolute deadline in seconds for the whole connect; with a pool it
-        defaults to the pool's value, and without one it adds a total budget on
-        top of the login timeout. ``isolation_level`` (READ UNCOMMITTED, READ
-        COMMITTED, REPEATABLE READ, SERIALIZABLE or SNAPSHOT) is applied to the
-        new or borrowed session; pooled checkouts default to READ COMMITTED.
-        ``managed_identity_tenant`` is the trusted tenant for pooled
-        managed identity (``Authentication=ActiveDirectoryMSI``); omit ``UID``
-        for system-assigned identity or set it to the client ID for
-        user-assigned identity. System-assigned identity also requires its
-        trusted current ARM ``principalId`` in
-        ``managed_identity_principal_id``. These options require ``pool``. See
-        ``async_pool`` for pool semantics.
+        ``pool`` borrows a reset SQL-password session from an internal
+        ``_AsyncPool``. A native runtime exposing the managed identity connect
+        arguments also accepts managed identity when
+        ``Authentication=ActiveDirectoryMSI`` and
+        ``managed_identity_tenant`` is the trusted tenant. Set ``UID`` to the
+        client ID for user-assigned identity. Omit ``UID`` for system-assigned
+        identity and pass its trusted current ARM ``principalId`` in
+        ``managed_identity_principal_id``. The committed ``0.5.0`` native pin
+        predates this support. These modes require a ``pool``; other Entra modes
+        remain unpooled and are rejected when a pool is supplied.
+
+        ``acquire_timeout`` is one absolute deadline in seconds for the whole
+        connect; with a pool it defaults to the pool's value, and without one it
+        adds a total budget on top of the login timeout. ``isolation_level``
+        (READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE or
+        SNAPSHOT) is applied to the new or borrowed session; pooled checkouts
+        default to READ COMMITTED. See ``async_pool`` for pool semantics.
         """
         started = _monotonic()
         if pool is not None:

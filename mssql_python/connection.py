@@ -520,7 +520,8 @@ class Connection:
                     credentials in server contexts.
             retry_policy (RetryPolicy, optional): Policy for retrying the native connect when
                 it fails with a transient SQLSTATE (a login or connection timeout, a lost link
-                and similar; see ``mssql_python.retry.DEFAULT_RETRIABLE_SQLSTATES``). None
+                and similar; see ``mssql_python.retry.DEFAULT_RETRIABLE_SQLSTATES``) or a
+                supported Azure SQL native error (see ``RetryPolicy``). None
                 (default) makes a single attempt, exactly as before. The connection string is
                 parsed once, before the first attempt, and a token acquired on the Python side
                 (``token_provider=``, ``Authentication=ActiveDirectoryDefault`` or a raw
@@ -531,7 +532,9 @@ class Connection:
                 separately, so the total wall clock time is roughly the attempt timeouts plus
                 the delays. Each retry, and the final failure after a retry, is logged at
                 warning level through the driver logger, which shows these lines once
-                ``setup_logging()`` has been called.
+                ``setup_logging()`` has been called. The policy covers the connect only;
+                statement retry needs its own policy, passed to ``cursor()`` or to a single
+                ``Cursor.execute()`` call.
             **kwargs: Additional key/value pairs for the connection string.
 
         Returns:
@@ -1003,18 +1006,24 @@ class Connection:
                 break
             except RuntimeError as e:
                 sqlstate = _sqlstate_from_runtime_error(e)
+                native_error = (
+                    e.native_error
+                    if isinstance(e, ddbc_bindings.NativeDatabaseError) and e.map_sqlstate
+                    else None
+                )
                 if (
                     retry_policy is not None
                     and attempt < max_attempts
-                    and retry_policy.is_retriable(sqlstate)
+                    and retry_policy.is_retriable(sqlstate, native_error)
                 ):
                     delay = retry_policy.compute_delay(attempt)
                     logger.warning(
-                        "Connection attempt %d of %d failed with SQLSTATE %s; "
+                        "Connection attempt %d of %d failed with SQLSTATE %s (native error %s); "
                         "retry in %.2f seconds",
                         attempt,
                         max_attempts,
                         sqlstate,
+                        native_error,
                         delay,
                     )
                     retry._sleep(delay)  # pylint: disable=protected-access
@@ -1835,7 +1844,7 @@ class Connection:
         return self._searchescape
 
     @connection_operation
-    def cursor(self) -> Cursor:
+    def cursor(self, retry_policy: Optional[retry.RetryPolicy] = None) -> Cursor:
         """
         Return a new Cursor object using the connection.
 
@@ -1843,12 +1852,22 @@ class Connection:
         execute SQL queries and fetch results. The cursor is associated with the
         current connection and allows interaction with the database.
 
+        Args:
+            retry_policy (RetryPolicy, optional): Policy for retrying a statement that
+                ``execute()`` runs on the new cursor when it fails with a transient SQLSTATE
+                while this connection is in autocommit mode. None (default) makes each
+                statement a single attempt, exactly as before. Statement retry is opted into
+                here or per ``execute()`` call; the ``retry_policy`` given to ``connect()``
+                covers only the connect and is never inherited by cursors. See
+                ``Cursor.execute`` for what a statement retry does and does not guarantee.
+
         Returns:
             Cursor: A new cursor object for executing SQL queries.
 
         Raises:
             DatabaseError: If there is an error while creating the cursor.
             InterfaceError: If there is an error related to the database interface.
+            TypeError: If ``retry_policy`` is neither None nor a ``RetryPolicy``.
         """
         logger.debug(
             "cursor: Creating new cursor - timeout=%d, total_cursors=%d",
@@ -1863,7 +1882,7 @@ class Connection:
                 ddbc_error="Cannot create cursor on closed connection",
             )
 
-        cursor = Cursor(self, timeout=self._timeout)
+        cursor = Cursor(self, timeout=self._timeout, retry_policy=retry_policy)
         self._cursors.add(cursor)  # Track the cursor
         logger.debug("cursor: Cursor created successfully - total_cursors=%d", len(self._cursors))
         return cursor
