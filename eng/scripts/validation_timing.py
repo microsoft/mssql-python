@@ -24,7 +24,8 @@ def phase(name):
         return "Test steps"
     if name.startswith(("Install ", "Uninstall ", "Use Python", "UsePythonVersion", "Create ",
                         "Cache pip", "Setup Docker", "Verify and configure compilers",
-                        "Verify native configuration", "Resolve nightly", "Checkout ")):
+                        "Verify native configuration", "Prepare CMake, Docker and Colima",
+                        "Resolve nightly", "Checkout ")):
         return "Setup"
     return "Other"
 

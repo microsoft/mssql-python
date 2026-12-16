@@ -24,7 +24,7 @@ def test_partitions_overlap_and_gaps():
         interval("Start SQL Server container", 1, 10),
         interval("Build pybind bindings", 5, 15),
         interval("Run pytest with coverage", 15, 35),
-        interval("Install dependencies", 35, 38),
+        interval("Prepare CMake, Docker and Colima", 35, 38),
     ]
     assert durations(job, tasks) == {
         "Other": 3,
