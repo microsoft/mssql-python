@@ -663,7 +663,8 @@ async def test_pooled_managed_identity_rejects_invalid_arguments_before_io(
         writer.close()
         await writer.wait_closed()
 
-    server = await asyncio.start_server(accept, "127.0.0.1", 0)
+    loopback = "127.0.0.1"  # DevSkim: ignore DS162092 - loopback-only preflight probe
+    server = await asyncio.start_server(accept, loopback, 0)
     port = server.sockets[0].getsockname()[1]
     pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
 
@@ -674,7 +675,7 @@ async def test_pooled_managed_identity_rejects_invalid_arguments_before_io(
     try:
         with pytest.raises(InterfaceError):
             await _AsyncConnection.connect(
-                f"Server=127.0.0.1,{port};Database=master;{authentication}",
+                f"Server={loopback},{port};Database=master;{authentication}",
                 pool=None if provider == "without-pool" else pool,
                 managed_identity_tenant=tenant,
                 token_provider=ForbiddenProvider() if provider is True else None,
