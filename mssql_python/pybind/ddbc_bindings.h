@@ -335,6 +335,12 @@ struct ParamBindSignature {
     bool operator!=(const ParamBindSignature& other) const { return !(*this == other); }
 };
 
+struct ParamBindAddress {
+    SQLPOINTER data;
+    SQLLEN length;
+    SQLLEN* indicator;
+};
+
 struct ConnectionCleanupState {
     std::mutex mutex;
     bool disconnected = false;  // Protected by mutex, shared with every child.
@@ -449,6 +455,9 @@ class SqlHandle {
     bool paramsBound = false;
     std::vector<ParamBindSignature> boundParamSignature;
     std::vector<std::shared_ptr<void>> boundParamBuffers;
+    // Address reuse additionally requires a matching nonempty signature.
+    std::vector<ParamBindAddress> boundParamAddresses;
+    std::string boundParamEncoding;
     // SQL_ATTR_CURSOR_TYPE / SQL_ATTR_CONCURRENCY were set to forward-only /
     // read-only on this statement. They persist for the handle's lifetime.
     bool cursorAttrsApplied = false;

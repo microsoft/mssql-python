@@ -10,6 +10,7 @@
 #include "logger_bridge.hpp"
 #include "performance_counter.hpp"
 #include "param_detect.hpp"
+#include "param_buffer.hpp"
 #include "py_ref.hpp"
 #include "py_type_cache.hpp"
 #include "fetch_temporal.hpp"
@@ -334,18 +335,6 @@ std::string MakeParamMismatchErrorStr(const SQLSMALLINT cType, const int paramIn
                               std::to_string(paramIndex) + ", C type - " +
                               GetSqlCTypeAsString(cType);
     return errorString;
-}
-
-// This function allocates a buffer of ParamType, stores it as a void* in
-// paramBuffers for book-keeping and then returns a ParamType* to the allocated
-// memory. ctorArgs are the arguments to ParamType's constructor used while
-// creating/allocating ParamType
-template <typename ParamType, typename... CtorArgs>
-ParamType* AllocateParamBuffer(std::vector<std::shared_ptr<void>>& paramBuffers,
-                               CtorArgs&&... ctorArgs) {
-    paramBuffers.emplace_back(new ParamType(std::forward<CtorArgs>(ctorArgs)...),
-                              std::default_delete<ParamType>());
-    return static_cast<ParamType*>(paramBuffers.back().get());
 }
 
 template <typename ParamType>
@@ -779,6 +768,8 @@ static SQLRETURN StreamDAEParameter(const ParamInfo& info,
 // replace the server-side prepared handle during SQLExecute.
 static SQLRETURN ResetParamBindings(SqlHandle& handle, SQLHANDLE hStmt) {
     handle.boundParamSignature.clear();
+    handle.boundParamAddresses.clear();
+    handle.boundParamEncoding.clear();
     SQLRETURN rc = SQLFreeStmt_ptr(hStmt, SQL_RESET_PARAMS);
     if (SQL_SUCCEEDED(rc)) {
         handle.paramsBound = false;
@@ -980,8 +971,9 @@ static SQLRETURN PreResolveUdtTypes(SqlHandle& handle, SQLHANDLE hStmt,
     return SQL_SUCCESS;
 }
 
+template <typename Buffers>
 static void PrepareParamBuffer(const py::handle& param, ParamInfo& paramInfo,
-                               std::vector<std::shared_ptr<void>>& paramBuffers,
+                               Buffers& paramBuffers,
                                const std::string& charEncoding, int paramIndex,
                                void*& dataPtr, SQLLEN& bufferLength, SQLLEN*& strLenOrIndPtr,
                                bool tableCell = false) {
@@ -1407,6 +1399,43 @@ static void PrepareParamBuffer(const py::handle& param, ParamInfo& paramInfo,
 
 namespace {
 
+static bool CanReuseParamBuffers(const std::vector<ParamInfo>& infos) {
+    if (infos.empty() || infos.size() > 2100)
+        return false;
+    for (const auto& info : infos) {
+        if (info.isDAE || info.isTVP || info.inputOutputType != SQL_PARAM_INPUT ||
+            info.vectorBinding || info.jsonOutputBinding || info.paramSQLType == SQL_SS_UDT ||
+            info.paramSQLType == SQL_SS_JSON)
+            return false;
+        switch (info.paramCType) {
+            case SQL_C_CHAR:
+            case SQL_C_WCHAR:
+            case SQL_C_BINARY:
+                if (info.columnSize > MAX_INLINE_BINARY)
+                    return false;
+                break;
+            case SQL_C_BIT:
+            case SQL_C_STINYINT:
+            case SQL_C_TINYINT:
+            case SQL_C_SSHORT:
+            case SQL_C_SHORT:
+            case SQL_C_UTINYINT:
+            case SQL_C_USHORT:
+            case SQL_C_SBIGINT:
+            case SQL_C_SLONG:
+            case SQL_C_LONG:
+            case SQL_C_UBIGINT:
+            case SQL_C_ULONG:
+            case SQL_C_FLOAT:
+            case SQL_C_DOUBLE:
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
 // Given a list of parameters and their ParamInfo, calls SQLBindParameter on
 // each of them with appropriate arguments
 SQLRETURN BindParameters(const SqlHandlePtr& statementHandle, SQLHANDLE hStmt, const py::list& params,
@@ -1446,8 +1475,19 @@ SQLRETURN BindParameters(const SqlHandlePtr& statementHandle, SQLHANDLE hStmt, c
         SQLRETURN resetRc = ResetParamBindings(handle, hStmt);
         if (!SQL_SUCCEEDED(resetRc)) return resetRc;
     }
+    bool retainAddresses = reuseMatchingBindings && CanReuseParamBuffers(paramInfos);
+    const bool reuseBuffers =
+        retainAddresses && signature == handle.boundParamSignature &&
+        handle.boundParamEncoding == charEncoding &&
+        handle.boundParamAddresses.size() == paramInfos.size();
+    auto previousAddresses = std::move(handle.boundParamAddresses);
+    handle.boundParamEncoding.clear();
     handle.boundParamSignature.clear();
     handle.paramsBound = true;
+    ExecuteParamBuffers buffers{paramBuffers, reuseBuffers ? &handle.boundParamBuffers : nullptr};
+    std::vector<ParamBindAddress> addresses;
+    if (retainAddresses)
+        addresses.reserve(paramInfos.size());
 
     for (int paramIndex = 0; paramIndex < params.size(); paramIndex++) {
         const auto& param = params[paramIndex];
@@ -1472,8 +1512,23 @@ SQLRETURN BindParameters(const SqlHandlePtr& statementHandle, SQLHANDLE hStmt, c
             continue;
         }
 
-        PrepareParamBuffer(param, paramInfo, paramBuffers, charEncoding, paramIndex,
-                           dataPtr, bufferLength, strLenOrIndPtr);
+        if (reuseBuffers) {
+            PrepareParamBuffer(param, paramInfo, buffers, charEncoding, paramIndex,
+                               dataPtr, bufferLength, strLenOrIndPtr);
+        } else {
+            PrepareParamBuffer(param, paramInfo, paramBuffers, charEncoding, paramIndex,
+                               dataPtr, bufferLength, strLenOrIndPtr);
+        }
+        if (bufferLength > MAX_INLINE_BINARY)
+            retainAddresses = false;
+        if (retainAddresses)
+            addresses.push_back({dataPtr, bufferLength, strLenOrIndPtr});
+        if (reuseBuffers) {
+            const auto& previous = previousAddresses[paramIndex];
+            if (previous.data == dataPtr && previous.length == bufferLength &&
+                previous.indicator == strLenOrIndPtr)
+                continue;
+        }
         assert(SQLBindParameter_ptr && SQLGetStmtAttr_ptr && SQLSetDescField_ptr);
         RETCODE rc;
         {
@@ -1554,6 +1609,10 @@ SQLRETURN BindParameters(const SqlHandlePtr& statementHandle, SQLHANDLE hStmt, c
         (void*)hStmt, params.size());
     if (reuseMatchingBindings) {
         handle.boundParamSignature = std::move(signature);
+    }
+    if (retainAddresses) {
+        handle.boundParamAddresses = std::move(addresses);
+        handle.boundParamEncoding = charEncoding;
     }
     return SQL_SUCCESS;
 }
@@ -2415,6 +2474,8 @@ void SqlHandle::markImplicitlyFreed() {
     paramsBound = false;
     boundParamSignature.clear();
     boundParamBuffers.clear();
+    boundParamAddresses.clear();
+    boundParamEncoding.clear();
 }
 
 /*
@@ -2471,6 +2532,8 @@ SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
             paramsBound = false;
             boundParamSignature.clear();
             boundParamBuffers.clear();
+            boundParamAddresses.clear();
+            boundParamEncoding.clear();
             if (_failedBindingBuffers) _failedBindingBuffers->release();
         } else {
             if (_type == SQL_HANDLE_STMT && _cleanupState) {
@@ -9237,6 +9300,14 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     m.def("_test_retained_binding_storage", [](const SqlHandlePtr& handle) {
         auto storage = handle->bindingStorageForTest();
         return py::cpp_function([storage] { return !storage.expired(); });
+    });
+    m.def("_test_bound_binding_storage", [](const SqlHandlePtr& handle) {
+        py::list probes;
+        for (const auto& buffer : handle->boundParamBuffers) {
+            std::weak_ptr<void> storage = buffer;
+            probes.append(py::cpp_function([storage] { return !storage.expired(); }));
+        }
+        return probes;
     });
     py::dict arrowTestPointers;
     arrowTestPointers["SQLFetch_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFetch_ptr);
