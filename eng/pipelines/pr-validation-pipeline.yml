@@ -845,12 +845,7 @@ jobs:
       fi
       cmake --version
 
-      missing=()
-      docker --version || missing+=(docker)
-      colima version || missing+=(colima)
-      if [ "${#missing[@]}" -gt 0 ]; then
-        brew install "${missing[@]}"
-      fi
+      bash eng/scripts/prepare-macos-container-tools.sh
     displayName: 'Prepare CMake, Docker and Colima'
 
   - script: |
