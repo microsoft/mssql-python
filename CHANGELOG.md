@@ -125,6 +125,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   (on by default; `jitter=False` gives exact delays). `max_attempts` counts
   total tries including the first; without a policy
   `connect()` behaves exactly as before.
+- **GH-682:** The default connect retry policy also recognizes Azure SQL native
+  errors `10928`, `10929`, `40197`, `40501`, `40613`, `49918`, `49919`, and
+  `49920` from structured diagnostics. A custom `retriable_sqlstates` set
+  replaces the defaults and disables this native-error fallback. These Azure
+  errors are never replayed on the same connection, even with a custom
+  SQLSTATE set; applications must establish a fresh connection and determine
+  whether the operation is safe to repeat. No transparent reconnect is added.
 - **GH-682:** `Cursor.execute()` can now retry a statement on the same
   connection: pass a `RetryPolicy` as `retry_policy=` to `Connection.cursor()`
   or to a single `execute()` call. A cursor never inherits the policy given to
