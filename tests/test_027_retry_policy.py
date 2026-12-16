@@ -8,6 +8,7 @@ nothing sleeps and every delay sequence is asserted exactly. Neither the db_conn
 cursor fixture is requested, so the file runs with DB_CONNECTION_STRING unset.
 """
 
+import ast
 import gc
 import logging
 from types import SimpleNamespace
@@ -237,6 +238,34 @@ def test_native_connect_classification_does_not_trust_runtime_error_attributes_o
     assert caught.value.native_error is None
 
 
+@pytest.mark.parametrize("sqlstate", ["4200", "420000"])
+def test_native_connect_fallback_rejects_malformed_sqlstate_lengths(sqlstate):
+    assert not RetryPolicy().is_retriable(sqlstate, 40501)
+
+
+def test_connect_rechecks_native_number_after_a_transient_failure(monkeypatch, sleeps):
+    bindings = mssql_python.connection.ddbc_bindings
+    errors = []
+    for number in (40501, 4060):
+        error = bindings.NativeDatabaseError("Connection operation failed")
+        error.sqlstate = "42000"
+        error.native_error = number
+        error.ddbc_error = f"Diagnostic for native error {number}"
+        error.map_sqlstate = True
+        errors.append(error)
+    native = MagicMock(side_effect=errors)
+    monkeypatch.setattr(bindings, "Connection", native)
+
+    with pytest.raises(ProgrammingError) as caught:
+        connect(CONN_STR, retry_policy=RetryPolicy(max_attempts=3, jitter=False))
+
+    assert native.call_count == 2
+    assert sleeps == [1.0]
+    assert caught.value.sqlstate == "42000"
+    assert caught.value.native_error == 4060
+    assert caught.value.ddbc_error == errors[1].ddbc_error
+
+
 def test_policy_does_not_retry_permanent_failure(native, sleeps):
     native.failures = 1
     native.message = LOGIN_FAILURE
@@ -453,7 +482,13 @@ def test_default_settings_match_the_issue_proposal():
 @pytest.mark.parametrize("codes", [None, (), {"42000"}, DEFAULT_RETRIABLE_SQLSTATES])
 def test_repr_preserves_native_classification_selection(codes):
     policy = RetryPolicy(retriable_sqlstates=codes)
-    restored = eval(repr(policy), {"RetryPolicy": RetryPolicy})
+    expression = ast.parse(repr(policy), mode="eval").body
+    assert isinstance(expression, ast.Call)
+    assert isinstance(expression.func, ast.Name) and expression.func.id == "RetryPolicy"
+    assert not expression.args
+    assert all(keyword.arg is not None for keyword in expression.keywords)
+    settings = {keyword.arg: ast.literal_eval(keyword.value) for keyword in expression.keywords}
+    restored = RetryPolicy(**settings)
     for sqlstate in ("42000", "HYT00", "08S01"):
         assert restored.is_retriable(sqlstate, 40501) == policy.is_retriable(sqlstate, 40501)
 

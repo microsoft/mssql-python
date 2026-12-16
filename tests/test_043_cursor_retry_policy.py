@@ -690,6 +690,35 @@ def test_azure_statement_errors_are_not_replayed_or_reconnected(
     assert len(debug) == 1 and "never retried on the same connection" in debug[0]
 
 
+@pytest.mark.parametrize("parameters", [(), (2,)], ids=["direct", "prepared"])
+def test_azure_error_on_a_later_attempt_stops_statement_retries(
+    native, sleeps, raised, monkeypatch, parameters
+):
+    native.failures = 2
+    native.sqlstate = "HYT00"
+    original_check_error = native.check_error
+
+    def check_error(*args):
+        info = original_check_error(*args)
+        info.nativeError = 0 if len(native.calls) == 1 else 40501
+        return info
+
+    monkeypatch.setattr(native, "check_error", check_error)
+    native.install(monkeypatch)
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
+
+    with pytest.raises(OperationalError) as caught:
+        cur.execute("SELECT ?" if parameters else "SELECT 2", *parameters)
+
+    errors = native.raised if parameters else raised
+    assert len(native.calls) == 2
+    assert sleeps == [1.0]
+    assert errors[0].sqlstate == caught.value.sqlstate == "HYT00"
+    assert errors[0].native_error == 0
+    assert caught.value is errors[1]
+    assert caught.value.native_error == 40501
+
+
 @pytest.mark.parametrize(
     "sql, parameters",
     [
