@@ -145,6 +145,12 @@ entire CRT installer payload. The ARM64 VC runtime
 remains the existing ARM64 payload: the driver MSI contains no ARM64 CRT, and
 clean-machine ARM64 runtime qualification remains outstanding.
 
+The seven Linux driver license copies are losslessly transcoded from the vendor's
+Windows-1252 encoding to UTF-8 for correct display. Preserve the exact decoded text
+and CRLF line endings; do not use replacement decoding or manually repair characters.
+After refreshing a license, verify that encoding its UTF-8 text back to Windows-1252
+reproduces the original vendor bytes.
+
 `mssql_python_odbc/__init__.py` is the provider version source; `setup.py`
 derives its exact dependency pin automatically. Build the seven platform wheels
 with the existing `setup_odbc.py` / ODBC Build All flow before any authorized
