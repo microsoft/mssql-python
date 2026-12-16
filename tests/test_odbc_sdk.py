@@ -83,7 +83,8 @@ def test_archive_rejects_header_symlink(sdk):
         sdk.archive_header(buffer.getvalue())
 
 
-def test_wrapper_uses_verified_header_despite_normal_include_path(tmp_path):
+@pytest.mark.parametrize("existing_macros", [False, True])
+def test_wrapper_uses_verified_header_despite_normal_include_path(tmp_path, existing_macros):
     wrapper = (
         Path(__file__).resolve().parents[1] / "mssql_python" / "pybind" / "sql_server_odbc.hpp"
     )
@@ -105,13 +106,27 @@ def test_wrapper_uses_verified_header_despite_normal_include_path(tmp_path):
     header = verified / "msodbcsql.h"
     header.write_text(
         "static int vendor_function(int unused) { return 18; }\n"
-        "#define VERIFIED_SDK_SELECTED 1\n",
+        "#define VERIFIED_SDK_SELECTED 1\n"
+        "#define SUCCEED 1\n#define FAIL 0\n"
+        "#define SUCCEED_ABORT 2\n#define SUCCEED_ASYNC 3\n",
         encoding="utf-8",
     )
+    macros = ("SUCCEED", "FAIL", "SUCCEED_ABORT", "SUCCEED_ASYNC")
+    before = ""
+    after = ""
+    for index, name in enumerate(macros, start=10):
+        if existing_macros:
+            before += f"#define {name} {index}\n"
+            after += f'static_assert({name} == {index}, "Original macro must be restored");\n'
+        else:
+            after += f'#ifdef {name}\n#error "SDK macro leaked"\n#endif\n'
+            after += f"int {name} = {index};\n"
     source = tmp_path / "probe.cpp"
     source.write_text(
-        f'#include "{wrapper.as_posix()}"\n'
-        'static_assert(VERIFIED_SDK_SELECTED == 1, "Expected verified SDK");\n',
+        before
+        + f'#include "{wrapper.as_posix()}"\n'
+        + 'static_assert(VERIFIED_SDK_SELECTED == 1, "Expected verified SDK");\n'
+        + after,
         encoding="utf-8",
     )
     result = subprocess.run(

@@ -267,6 +267,14 @@ setup(
     package_data={
         PACKAGE_NAME: _LIBS_GLOBS,
     },
+    # These x64/x86 build inputs duplicate the app-local driver runtime and
+    # the license already included in wheel metadata. ARM64 has no app-local copy.
+    exclude_package_data={
+        PACKAGE_NAME: [
+            "libs/windows/x64/vcredist/*",
+            "libs/windows/x86/vcredist/*",
+        ],
+    },
     # include_package_data MUST stay False: the committed libs/ tree holds EVERY
     # platform, so SCM-based inclusion would sweep them all into every wheel. We
     # rely solely on the target-specific _LIBS_GLOBS above to ship one platform.
