@@ -1001,10 +1001,12 @@ def _binding_reuse_probe(scenario):
                         "@g UNIQUEIDENTIFIER, @x XML, @d DECIMAL(10,2) AS "
                         "SELECT @b, @g, @x, @d"
                     )
+                    procedure_bind_start = len(bindings)
                     for _ in range(2):
                         cur.setinputsizes([(-3, 20, 0), (-11, 36, 0), (-152, 100, 0), (3, 10, 2)])
-                        cur.callproc("#null_binding_proc", [None] * 4)
+                        cur.execute("{CALL #null_binding_proc(?,?,?,?)}", [None] * 4)
                         assert tuple(cur.fetchone()) == (None,) * 4
+                        assert len(bindings) == procedure_bind_start + 4, bindings
                 elif scenario == "length":
                     for hint, values in [
                         ((-9, 100, 0), ["\u03bb" * 60, "\U0001f600\x00x", "z" * 4, "", "y" * 60]),
