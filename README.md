@@ -175,10 +175,11 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 ### Asynchronous Entra ID authentication (preview)
 
 The internal `_AsyncConnection` API supports Entra authentication through
-`mssql_py_core.PyAsyncConnection.connect`, using direct, **unpooled** connections.
-This does not change synchronous authentication, synchronous query execution,
-or synchronous connection pooling. The async API remains under development and
-is not intended for production use.
+`mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
+connections. The only pooling exception is explicit user-assigned managed identity,
+described below. This does not change synchronous authentication, synchronous query
+execution, or synchronous connection pooling. The async API remains under development
+and is not intended for production use.
 
 Install the optional async Azure Identity dependencies:
 
@@ -197,19 +198,32 @@ Built-in async modes use `azure.identity.aio`:
 The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
 
+Explicit user-assigned managed identity and client-secret service principal
+authentication can opt into the internal `_AsyncPool` only when the installed
+native `mssql-python-rs` runtime exposes that support. The committed `0.5.0`
+native pin predates both paths, so pinned release validation skips them.
+
+For managed identity, supply `Authentication=ActiveDirectoryMSI`, the non-nil
+client UUID in `UID`, the trusted concrete tenant in
+`managed_identity_tenant` or `entra_tenant`, and an explicit `_AsyncPool`.
+For service principal authentication, supply
+`Authentication=ActiveDirectoryServicePrincipal`, the client UUID in `UID`,
+the client secret in `PWD`, the trusted tenant in `entra_tenant`, and the pool.
+
+The native key separates the Entra mode, tenant, normalized client ID, and a
+process-keyed client-secret fingerprint. Rotating a secret cannot reuse the
+previous physical session, and healthy hits acquire no token.
+
+System-assigned managed identity, certificate credentials, other Entra modes,
+`token_provider`, `Trusted_Connection=Yes` and a nonzero `ConnectRetryCount`
+remain unsupported with the async pool and fail before network I/O. Pooled
+user-assigned managed identity also rejects a password. Direct, unpooled Entra
+connections keep the behavior described above.
+
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
 Service Principal authentication are not supported as built-in async modes.
 These restrictions do not change the synchronous authentication modes above.
-
-The internal `_AsyncPool` preview supports SQL password, explicit user-assigned
-managed identity, and client-secret service principal authentication. Pass the
-trusted concrete Azure Public tenant as `entra_tenant`; existing
-`managed_identity_tenant` callers remain supported for managed identity. Pool
-keys separate the Entra mode, tenant, normalized client ID, and a process-keyed
-client-secret fingerprint, so rotating a secret cannot reuse the previous
-physical session. Healthy hits do not acquire a token. Certificate credentials
-and other Entra modes remain unsupported in this private pool.
 
 For a built-in mode, supply the corresponding `Authentication` option in the
 connection string passed to `await _AsyncConnection.connect(...)`. Obtain remote
@@ -469,6 +483,51 @@ Existing exception types, two-argument constructors, messages, and `args` are
 unchanged. Constructors also accept optional keyword-only `sqlstate` and
 `native_error` arguments, and both survive pickling and copying. Neither
 attribute alone guarantees that retrying an operation is safe.
+
+### Azure SQL transient retries
+
+Retries are opt-in. Passing `RetryPolicy()` to `connect()` retries the existing
+transient SQLSTATEs and these Azure SQL native error numbers from structured
+ODBC diagnostics: `10928`, `10929` (resource limits), `40197` (service/failover),
+`40501` (service busy), `40613` (database unavailable), and `49918`, `49919`,
+`49920` (resource/operation limits). Other errors sharing `42000` or `HY000`
+are not enabled by these native numbers. Error messages are never parsed to
+find a native number. Ambiguous errors such as `4060` (database/login failure)
+are not classified by native number.
+
+```python
+import os
+from mssql_python import RetryPolicy, connect
+
+policy = RetryPolicy(max_attempts=4, base_delay=10, max_delay=60, jitter=False)
+with connect(os.environ["DB_CONNECTION_STRING"], retry_policy=policy) as conn:
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT 1")
+```
+
+The example waits 10, 20, then 40 seconds between failed connection attempts.
+The existing delay defaults are unchanged. Azure SQL recommends exponential
+backoff with an initial wait of at least 5 seconds; error `40501` specifically
+requests a 10-second wait. Full jitter can shorten a configured delay, so the
+example disables it to respect that minimum.
+
+A custom `retriable_sqlstates` set replaces the default classification,
+including disabling the native-number fallback. An empty set disables all
+connect retries. `RetryPolicy.is_retriable(sqlstate, native_error)` exposes
+the connect classification; its original one-argument form still tests only
+the SQLSTATE.
+
+These Azure native errors are **never retried by `Cursor.execute()` on the
+same connection**, even if a custom policy includes their SQLSTATE. The
+driver neither reconnects a live cursor nor transparently replays its work.
+The application must establish a fresh connection, determine transaction
+outcome, and ensure the whole operation is safe to repeat (for example with
+an idempotency key). A connect policy is not inherited by cursors; existing
+explicit statement policies, autocommit checks, lock-timeout retries and
+cancellation behavior are unchanged.
+
+See Microsoft's [Azure SQL transient error list](https://learn.microsoft.com/azure/azure-sql/database/troubleshoot-common-errors-issues#transient-fault-error-messages-40197-40613-and-others)
+and [connection-versus-command recovery guidance](https://learn.microsoft.com/azure/azure-sql/database/troubleshoot-common-connectivity-issues#connection-vs-command).
 
 ### Enhanced Pythonic Features
  
