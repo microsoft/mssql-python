@@ -36,37 +36,10 @@ using py::literals::operator""_a;
 #define IS_WINDOWS 0
 #endif
 
-#include <sql.h>
-#include <sqlext.h>
+#include "sql_server_odbc.hpp"
 #include "result_metadata.hpp"
 
-//-------------------------------------------------------------------------------------------------
-// SQL Server specific ODBC constants
-//
-// These are not exposed via sql.h / sqlext.h, so they are defined here. They live in this shared
-// header rather than in a single .cpp because both the parameter-detection path
-// (param_detect.hpp) and the fetch paths in ddbc_bindings.cpp need them.
-//-------------------------------------------------------------------------------------------------
-
-#define SQL_SS_TIME2 (-154)
-#define SQL_SS_TIMESTAMPOFFSET (-155)
-#define SQL_C_SS_TIME2 (0x4000)
-#define SQL_C_SS_TIMESTAMPOFFSET (0x4001)
 #define MAX_DIGITS_IN_NUMERIC 64
-#define SQL_MAX_NUMERIC_LEN 16
-#define SQL_SS_XML (-152)
-#ifndef SQL_SS_JSON
-#define SQL_SS_JSON (-157)
-#endif
-#define SQL_SS_UDT (-151)
-#define SQL_SS_VARIANT (-150)
-#define SQL_SS_TABLE (-153)
-#define SQL_CA_SS_VARIANT_TYPE (1215)
-#define SQL_SS_VECTOR (-156)
-#define SQL_C_SS_VECTOR (0x4002)
-#define SQL_SOPT_SS_PARAM_FOCUS (1236)
-#define SQL_CA_SS_SCHEMA_NAME (1226)
-#define SQL_CA_SS_TYPE_NAME (1227)
 
 // Include logger bridge for LOG macros
 #include "logger_bridge.hpp"
@@ -350,7 +323,8 @@ struct ErrorInfo;
 class SqlHandle {
   public:
     SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle,
-              std::shared_ptr<ConnectionCleanupState> cleanupState = nullptr);
+              std::shared_ptr<ConnectionCleanupState> cleanupState = nullptr,
+              std::shared_ptr<SqlHandle> parent = nullptr);
     ~SqlHandle();
     SQLHANDLE get() const;
     SQLSMALLINT type() const;
@@ -454,6 +428,8 @@ class SqlHandle {
     bool cursorAttrsApplied = false;
 
   private:
+    // Keep an ENV alive until its DBC handles have finished native cleanup.
+    std::shared_ptr<SqlHandle> _parent;
     mutable std::mutex _pendingRowsMutex;
     uint64_t _pendingRowsGeneration = 0;
     std::shared_ptr<PendingArrowRows> _pendingArrowRows;
@@ -630,26 +606,7 @@ void DDBCSetDecimalSeparator(const std::string& separator);
 // (Used internally by ddbc_bindings.cpp - not part of public API)
 //-------------------------------------------------------------------------------------------------
 
-// Struct to hold the SQL Server TIME2 structure (SQL_C_SS_TIME2)
-struct SQL_SS_TIME2_STRUCT {
-    SQLUSMALLINT hour;
-    SQLUSMALLINT minute;
-    SQLUSMALLINT second;
-    SQLUINTEGER fraction;  // Nanoseconds
-};
-
-// Struct to hold the DateTimeOffset structure
-struct DateTimeOffset {
-    SQLSMALLINT year;
-    SQLUSMALLINT month;
-    SQLUSMALLINT day;
-    SQLUSMALLINT hour;
-    SQLUSMALLINT minute;
-    SQLUSMALLINT second;
-    SQLUINTEGER fraction;         // Nanoseconds
-    SQLSMALLINT timezone_hour;    // Offset hours from UTC
-    SQLSMALLINT timezone_minute;  // Offset minutes from UTC
-};
+using DateTimeOffset = SQL_SS_TIMESTAMPOFFSET_STRUCT;
 
 // Struct to hold data buffers and indicators for each column
 struct ColumnBuffers {

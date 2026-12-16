@@ -16,9 +16,9 @@ The driver is compatible with all the Python versions >= 3.10
 >
 > - Package: `mssql-python-odbc`
 > - Import name: `mssql_python_odbc`
-> - Source dependency version (release preparation): **18.6.2.2**
+> - Source dependency version (release preparation): **18.7.2.1**
 >
-> Builds from this source pin `mssql-python-odbc==18.6.2.2`, a packaging-only revision that separates glibc (manylinux) and Alpine/musl (musllinux) wheel contents without changing the native driver binaries. This release preparation does not publish the package. Already-published `mssql-python` releases that pin `mssql-python-odbc==18.6.2.1` retain that dependency; they do not automatically adopt the new revision. The ODBC driver is loaded lazily when the first connection is created. `pip install mssql-python` transparently pulls the companion version required by the selected release — no separate install step is required.
+> Builds from this source pin `mssql-python-odbc==18.7.2.1`, which bundles Windows ODBC **18.7.1.1** and Linux/macOS ODBC **18.7.2.1**. glibc (manylinux) and Alpine/musl (musllinux) wheel contents remain separate. This release preparation does not publish the package; the matching provider wheels must be made available before distributing a dependent `mssql-python` release. Already-published releases retain their existing dependency pins. The ODBC driver is loaded lazily when the first connection is created. `pip install mssql-python` transparently pulls the companion version required by the selected release — no separate install step is required.
 >
 > Starting with v1.13.0, the bundled `libs/` fallback that shipped in v1.12.0 has been removed. For pip installations, creating a connection will fail if `mssql-python-odbc` is not installed. If you install `mssql-python` from a private index or with `--no-deps`, make sure the exact `mssql-python-odbc` version specified in that release's dependency metadata is installed alongside it.
 >
@@ -133,11 +133,12 @@ recovery without a preview runtime or profiler. This is native-logic coverage, n
 qualification of actual User Agent reporting.
 
 Separate real-runtime qualification runs automatically whenever the active
-`mssql_python_odbc.__version__` differs from the known-unsupported `18.6.2.2` baseline,
-including packaging-only version changes. A different version is a candidate, not
+`mssql_python_odbc.__version__` differs from the known-unsupported `18.6.2.2` and
+`18.7.2.1` packages (the latter bundles Windows 18.7.1.1 and Unix 18.7.2.1).
+Other versions, including packaging-only version changes, are candidates, not
 proof of support: rejected attributes fail the tests rather than causing a skip.
-The baseline stays fixed when the dependency pin changes. To test a supporting
-runtime overlay that retains the baseline package version, set
+This explicit list is independent of the dependency pin. To test a supporting
+runtime overlay that retains a known-unsupported package version, set
 `MSSQL_TEST_USER_AGENT_V2=1`. Run
 `python -m pytest tests/test_009_pooling.py -k registered_application -v`.
 These tests enable the private gate only in their subprocesses; this environment
@@ -867,9 +868,10 @@ ODBC Driver 18.6.1.1+; FLOAT16 requires **18.7.1.1+** and a server that
 supports FLOAT16 vectors. FLOAT16 is generally available in Azure SQL Database,
 Azure SQL Managed Instance and SQL database in Fabric; in SQL Server 2025 it is a
 preview feature that requires `ALTER DATABASE SCOPED CONFIGURATION SET
-PREVIEW_FEATURES = ON`. FLOAT32 works on all of these. The currently published `mssql-python-odbc` 18.6.2.2
-package does not meet the FLOAT16 requirement. These Python changes do not
-upgrade the bundled driver or add support to the alternate Rust ODBC provider.
+PREVIEW_FEATURES = ON`. FLOAT32 works on all of these. The source provider
+upgrade to `mssql-python-odbc` 18.7.2.1 meets the driver's FLOAT16 version minimum;
+the older 18.6.2.2 package does not. This does not add support to the alternate
+Rust ODBC provider or remove the server-side requirements.
 
 | Connection setting | Native FLOAT32 | Native FLOAT16 |
 |---|---|---|

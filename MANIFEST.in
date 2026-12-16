@@ -1,2 +1,3 @@
 include eng/versions/mssql-python-rs.version
 include eng/scripts/mssql_python_rs.py
+include eng/scripts/prepare_odbc_sdk.py

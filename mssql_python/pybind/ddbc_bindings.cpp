@@ -2346,8 +2346,10 @@ SQLRETURN StatementOperation::checkResult(SQLHSTMT statement, SQLRETURN result, 
 }
 
 SqlHandle::SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle,
-                     std::shared_ptr<ConnectionCleanupState> cleanupState)
-    : _type(type), _handle(rawHandle), _cleanupState(std::move(cleanupState)) {
+                     std::shared_ptr<ConnectionCleanupState> cleanupState,
+                     std::shared_ptr<SqlHandle> parent)
+    : _parent(std::move(parent)),
+      _type(type), _handle(rawHandle), _cleanupState(std::move(cleanupState)) {
     if (_type == SQL_HANDLE_STMT && _cleanupState) {
         ++_cleanupState->childStatementCount;
     }
@@ -9233,6 +9235,11 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         .def("request_close", &ArrowReaderState::requestClose);
 
 #ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    m.def("_test_sql_handle", [](SQLSMALLINT type, std::uintptr_t handle,
+                                 const SqlHandlePtr& parent) {
+        return std::make_shared<SqlHandle>(type, reinterpret_cast<SQLHANDLE>(handle),
+                                           nullptr, parent);
+    });
     m.def("_test_checked_fetch_buffer_bytes", &CheckedFetchBufferBytes);
     m.def("_test_retained_binding_storage", [](const SqlHandlePtr& handle) {
         auto storage = handle->bindingStorageForTest();

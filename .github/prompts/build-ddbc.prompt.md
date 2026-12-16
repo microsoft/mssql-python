@@ -120,6 +120,37 @@ alternate provider, and rebuild with interposition disabled afterward.
 
 ### 1.2 What the Build Does
 
+The CMake configure step downloads a hash-pinned official ODBC 18.7 SDK package
+and extracts its platform-specific `msodbcsql.h` into the private build directory.
+The header is used only for compilation: do not commit it, publish it as an artifact,
+or include it in a wheel. Refresh the package and header hashes in
+`eng/scripts/prepare_odbc_sdk.py` alongside driver upgrades. Linux requires `ar`
+from binutils; Windows administratively extracts the MSI without installing it.
+Configuration fails explicitly if the download or hash verification fails.
+
+The 18.7 provider payload was prepared by
+[ADO build 200162](https://dev.azure.com/sqlclientdrivers/mssql-python/_build/results?buildId=200162)
+from source `6a1ad1c96785d4515d9e33fb44803ce00d1d7bbb`. Its retained
+`drop_ODBC_BuildAll_BuildWheel/provider/mssql_python_odbc` inputs were verified
+against all three `drop_ODBC_BuildAll_LatestODBC_*` platform receipts before
+updating the source payload. Preserve the Linux `$ORIGIN` loader paths, both
+prepared macOS architectures, driver resources/licenses, and architecture-matched
+Windows VC runtime files when refreshing these inputs. The ARM64 VC runtime
+remains the existing ARM64 payload: the driver MSI contains no ARM64 CRT, and
+clean-machine ARM64 runtime qualification remains outstanding.
+
+`mssql_python_odbc/__init__.py` is the provider version source; `setup.py`
+derives its exact dependency pin automatically. Build the seven platform wheels
+with the existing `setup_odbc.py` / ODBC Build All flow before any authorized
+publication. A source change or local wheel build does not publish a provider.
+
+Each DBC now retains its ENV owner through native cleanup rather than relying
+on static destruction order. This addresses the reproduced teardown hang,
+not the separate, unproven `iconv_close` crash in issue #685. The isolated,
+no-database regression requires a test-interposition build and runs with
+`python -m pytest tests/test_009_pooling.py -k dbc_retains_environment -v`.
+Rebuild with interposition disabled before producing release wheels.
+
 1. **Cleans** existing `build/` directory
 2. **Detects** Python version and architecture
 3. **Configures** CMake with correct paths
