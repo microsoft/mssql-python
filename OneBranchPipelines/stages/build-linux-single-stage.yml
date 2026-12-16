@@ -380,7 +380,7 @@ stages:
                     # required by the mssql-odbc runner contract tests.
                     mkdir -p $TEST_DIR/eng/scripts $TEST_DIR/eng/pipelines $TEST_DIR/eng/versions;
                     mkdir -p $TEST_DIR/OneBranchPipelines/stages;
-                    cp /workspace/eng/scripts/run-mssql-odbc-tests.sh /workspace/eng/scripts/verify_mssql_odbc_provider.py $TEST_DIR/eng/scripts/;
+                    cp /workspace/eng/scripts/run-mssql-odbc-tests.sh /workspace/eng/scripts/verify_mssql_odbc_provider.py /workspace/eng/scripts/prepare_odbc_sdk.py $TEST_DIR/eng/scripts/;
                     cp /workspace/eng/pipelines/mssql-odbc-daily-validation-pipeline.yml $TEST_DIR/eng/pipelines/;
                     cp -r /workspace/eng/pipelines/. $TEST_DIR/eng/pipelines/;
                     cp /workspace/setup.py /workspace/MANIFEST.in /workspace/PyPI_Description.md $TEST_DIR/;
@@ -468,7 +468,7 @@ stages:
                     # required by the mssql-odbc runner contract tests.
                     mkdir -p $TEST_DIR/eng/scripts $TEST_DIR/eng/pipelines $TEST_DIR/eng/versions;
                     mkdir -p $TEST_DIR/OneBranchPipelines/stages;
-                    cp /workspace/eng/scripts/run-mssql-odbc-tests.sh /workspace/eng/scripts/verify_mssql_odbc_provider.py $TEST_DIR/eng/scripts/;
+                    cp /workspace/eng/scripts/run-mssql-odbc-tests.sh /workspace/eng/scripts/verify_mssql_odbc_provider.py /workspace/eng/scripts/prepare_odbc_sdk.py $TEST_DIR/eng/scripts/;
                     cp /workspace/eng/pipelines/mssql-odbc-daily-validation-pipeline.yml $TEST_DIR/eng/pipelines/;
                     cp -r /workspace/eng/pipelines/. $TEST_DIR/eng/pipelines/;
                     cp /workspace/setup.py /workspace/MANIFEST.in /workspace/PyPI_Description.md $TEST_DIR/;
