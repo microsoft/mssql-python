@@ -34,6 +34,14 @@ if ! limactl --version; then
         5749c82356f6e6daedd1490b56ec74351df724789ba81c80eaee5b2e0e96bb99
     tar -xzf lima.tgz
     (
+        if ! command -v go >/dev/null; then
+            fetch https://go.dev/dl/go1.27.4.darwin-amd64.tar.gz go.tgz \
+                2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43
+            tar -xzf go.tgz
+            export GOROOT="$tools/go"
+            export PATH="$GOROOT/bin:$PATH"
+        fi
+        go version
         cd lima-2.3.1
         go mod download
         go mod verify
