@@ -520,7 +520,8 @@ class Connection:
                     credentials in server contexts.
             retry_policy (RetryPolicy, optional): Policy for retrying the native connect when
                 it fails with a transient SQLSTATE (a login or connection timeout, a lost link
-                and similar; see ``mssql_python.retry.DEFAULT_RETRIABLE_SQLSTATES``). None
+                and similar; see ``mssql_python.retry.DEFAULT_RETRIABLE_SQLSTATES``) or a
+                supported Azure SQL native error (see ``RetryPolicy``). None
                 (default) makes a single attempt, exactly as before. The connection string is
                 parsed once, before the first attempt, and a token acquired on the Python side
                 (``token_provider=``, ``Authentication=ActiveDirectoryDefault`` or a raw
@@ -1005,18 +1006,24 @@ class Connection:
                 break
             except RuntimeError as e:
                 sqlstate = _sqlstate_from_runtime_error(e)
+                native_error = (
+                    e.native_error
+                    if isinstance(e, ddbc_bindings.NativeDatabaseError) and e.map_sqlstate
+                    else None
+                )
                 if (
                     retry_policy is not None
                     and attempt < max_attempts
-                    and retry_policy.is_retriable(sqlstate)
+                    and retry_policy.is_retriable(sqlstate, native_error)
                 ):
                     delay = retry_policy.compute_delay(attempt)
                     logger.warning(
-                        "Connection attempt %d of %d failed with SQLSTATE %s; "
+                        "Connection attempt %d of %d failed with SQLSTATE %s (native error %s); "
                         "retry in %.2f seconds",
                         attempt,
                         max_attempts,
                         sqlstate,
+                        native_error,
                         delay,
                     )
                     retry._sleep(delay)  # pylint: disable=protected-access

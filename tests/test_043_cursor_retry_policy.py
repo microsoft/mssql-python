@@ -655,6 +655,70 @@ def test_lock_timeout_classification_respects_timeout_selection_and_safety_filte
     assert not policy.is_retriable("42000")
 
 
+@pytest.mark.parametrize("native_error", [10928, 10929, 40197, 40501, 40613, 49918, 49919, 49920])
+@pytest.mark.parametrize("sqlstate", ["42000", "HY000", "HYT00", "40001"])
+def test_azure_native_errors_require_a_fresh_connection_even_with_custom_sqlstates(
+    native_error, sqlstate
+):
+    assert not RetryPolicy().is_retriable_on_same_connection(sqlstate, native_error)
+    assert not RetryPolicy(retriable_sqlstates={sqlstate}).is_retriable_on_same_connection(
+        sqlstate, native_error
+    )
+
+
+@pytest.mark.parametrize("parameters", [(), (2,)], ids=["direct", "prepared"])
+@pytest.mark.parametrize("sqlstate", ["42000", "HYT00", "40001"])
+@pytest.mark.parametrize("custom_policy", [False, True], ids=["default", "custom"])
+def test_azure_statement_errors_are_not_replayed_or_reconnected(
+    native, sleeps, raised, monkeypatch, driver_log, parameters, sqlstate, custom_policy
+):
+    native.failures = 1
+    native.sqlstate = sqlstate
+    monkeypatch.setitem(NATIVE_ERRORS, sqlstate, 40501)
+    connection = FakeConnection()
+    policy = RetryPolicy(max_attempts=3, retriable_sqlstates={sqlstate} if custom_policy else None)
+    cur = make_cursor(connection, policy)
+    with pytest.raises(DatabaseError) as caught:
+        cur.execute("SELECT ?" if parameters else "SELECT 2", *parameters)
+    assert caught.value is (native.raised if parameters else raised)[0]
+    assert caught.value.sqlstate == sqlstate
+    assert caught.value.native_error == 40501
+    assert len(native.calls) == 1
+    assert connection.autocommit_reads == 0
+    assert sleeps == []
+    debug = retry_lines(driver_log, logging.DEBUG)
+    assert len(debug) == 1 and "never retried on the same connection" in debug[0]
+
+
+@pytest.mark.parametrize("parameters", [(), (2,)], ids=["direct", "prepared"])
+def test_azure_error_on_a_later_attempt_stops_statement_retries(
+    native, sleeps, raised, monkeypatch, parameters
+):
+    native.failures = 2
+    native.sqlstate = "HYT00"
+    original_check_error = native.check_error
+
+    def check_error(*args):
+        info = original_check_error(*args)
+        info.nativeError = 0 if len(native.calls) == 1 else 40501
+        return info
+
+    monkeypatch.setattr(native, "check_error", check_error)
+    native.install(monkeypatch)
+    cur = make_cursor(retry_policy=RetryPolicy(max_attempts=3, jitter=False))
+
+    with pytest.raises(OperationalError) as caught:
+        cur.execute("SELECT ?" if parameters else "SELECT 2", *parameters)
+
+    errors = native.raised if parameters else raised
+    assert len(native.calls) == 2
+    assert sleeps == [1.0]
+    assert errors[0].sqlstate == caught.value.sqlstate == "HYT00"
+    assert errors[0].native_error == 0
+    assert caught.value is errors[1]
+    assert caught.value.native_error == 40501
+
+
 @pytest.mark.parametrize(
     "sql, parameters",
     [
