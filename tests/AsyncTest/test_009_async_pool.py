@@ -173,7 +173,10 @@ async def test_pooled_connect_forwards_managed_identity_tenant():
 @pytest.mark.asyncio
 async def test_pooled_connect_forwards_system_identity_binding():
     native_connect = AsyncMock(return_value=Mock())
-    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+    backend = SimpleNamespace(
+        _ASYNC_POOL_AUTH_VERSION=2,
+        PyAsyncConnection=SimpleNamespace(connect=native_connect),
+    )
     pool = object.__new__(_AsyncPool)
     pool._native_pool = FakeNativePool()
     pool._acquire_timeout = 10.0
@@ -194,6 +197,42 @@ async def test_pooled_connect_forwards_system_identity_binding():
         native_connect.await_args.kwargs["managed_identity_principal_id"]
         == "31111111-2222-3333-4444-555555555555"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_version", "principal_id", "error"),
+    (
+        (1, "31111111-2222-3333-4444-555555555555", "auth contract v2"),
+        (2, None, "managed_identity_principal_id"),
+    ),
+    ids=("v1-contract", "missing-principal"),
+)
+async def test_pooled_system_identity_rejects_incomplete_native_binding(
+    auth_version, principal_id, error
+):
+    native_connect = AsyncMock()
+    backend = SimpleNamespace(
+        _ASYNC_POOL_AUTH_VERSION=auth_version,
+        PyAsyncConnection=SimpleNamespace(connect=native_connect),
+    )
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = FakeNativePool()
+    pool._acquire_timeout = 10.0
+
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        with pytest.raises(InterfaceError, match=error):
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI",
+                pool=pool,
+                managed_identity_tenant="trusted-tenant",
+                managed_identity_principal_id=principal_id,
+            )
+
+    native_connect.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -306,8 +345,12 @@ async def test_late_delivered_connection_is_discarded_before_timeout():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("acquire_timeout", (None, 10))
-async def test_cancellation_racing_delivery_returns_the_connection(acquire_timeout):
-    native_connection = Mock(close=AsyncMock())
+@pytest.mark.parametrize("close_fails", (False, True), ids=("close-succeeds", "close-fails"))
+async def test_cancellation_racing_delivery_returns_the_connection(acquire_timeout, close_fails):
+    close_error = (
+        OperationalError("Async operation failed", "return cleanup failed") if close_fails else None
+    )
+    native_connection = Mock(close=AsyncMock(side_effect=close_error))
     delivered = asyncio.get_running_loop().create_future()
     backend = SimpleNamespace(
         PyAsyncConnection=SimpleNamespace(connect=Mock(return_value=delivered))
@@ -412,13 +455,19 @@ async def test_connect_rejects_non_pool_object():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", (True, 0, -1, float("inf"), float("nan")))
+@pytest.mark.parametrize(
+    "value",
+    (True, 0, -1, float("inf"), float("nan"), 10**1000, -(10**1000)),
+)
 async def test_connect_rejects_invalid_acquire_timeout(value):
-    with pytest.raises(InterfaceError, match="finite positive"):
-        await _AsyncConnection.connect(
-            "Server=test-server.example.invalid",
-            acquire_timeout=value,
-        )
+    with patch("mssql_python.async_query.async_connection.load_py_core") as load_backend:
+        with pytest.raises(InterfaceError, match="finite positive"):
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                acquire_timeout=value,
+            )
+
+    load_backend.assert_not_called()
 
 
 @pytest.mark.asyncio
