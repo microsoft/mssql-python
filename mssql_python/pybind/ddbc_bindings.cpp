@@ -9301,6 +9301,14 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         auto storage = handle->bindingStorageForTest();
         return py::cpp_function([storage] { return !storage.expired(); });
     });
+    m.def("_test_bound_binding_storage", [](const SqlHandlePtr& handle) {
+        py::list probes;
+        for (const auto& buffer : handle->boundParamBuffers) {
+            std::weak_ptr<void> storage = buffer;
+            probes.append(py::cpp_function([storage] { return !storage.expired(); }));
+        }
+        return probes;
+    });
     py::dict arrowTestPointers;
     arrowTestPointers["SQLFetch_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFetch_ptr);
     arrowTestPointers["SQLCancel_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLCancel_ptr);

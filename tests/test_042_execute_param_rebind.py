@@ -466,11 +466,13 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
             diagnostic_text = "injected original rebind failure"
 
             def snapshot():
-                first, second = installed[1], installed[2]
+                first, second, third = installed[1], installed[2], installed[3]
                 snapshots.append((
                     ct.c_int.from_address(first[0]).value,
                     ct.string_at(second[0], second[1]).decode("utf-16-le"),
                     second[2][0],
+                    ct.string_at(third[0], third[1]).decode("utf-16-le"),
+                    third[2][0],
                 ))
 
             @bind_type
@@ -535,6 +537,12 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
                     assert binds == []
                     assert len(executions) == 2
                     failed_statement = current.hstmt
+                    owners = ddbc.module._test_bound_binding_storage(failed_statement)
+                    assert len(owners) == 5, "Expected int, then two payload/indicator pairs"
+                    old_third_payload, old_third_indicator = owners[-2:]
+                    assert old_third_payload() and old_third_indicator()
+                    assert ct.string_at(installed[3][0], installed[3][1]).decode("utf-16-le") == "jkl"
+                    assert installed[3][2][0] == 6
                     pointers["SQLGetDiagRec_ptr"].value = ct.cast(diagnostic, ct.c_void_p).value
                     inject = True
                     try:
@@ -550,14 +558,22 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
                     assert binds == [2, 3], binds
                     assert len(executions) == 2, executions
                     assert installed[1][0] == first_address
-                    assert snapshots and all(item == (56, "longer", 12) for item in snapshots)
+                    # The indicator is reused and updated before the third bind fails;
+                    # the previous payload remains installed in the ODBC descriptor.
+                    assert snapshots and all(
+                        item == (56, "longer", 12, "jkl", 14) for item in snapshots
+                    )
                     if fail_cleanup:
                         retained = ddbc.module._test_retained_binding_storage(failed_statement)
                         assert retained(), "Failed reset/free released reusable storage"
+                        assert old_third_payload(), "Failed reset/free released old-only payload"
+                        assert old_third_indicator(), "Failed reset/free released old indicator"
                         snapshot()
-                        assert snapshots[-1] == (56, "longer", 12)
+                        assert snapshots[-1] == (56, "longer", 12, "jkl", 14)
                         failed_statement._free_checked()
                         assert not retained(), "Successful native free retained failed bindings"
+                        assert not old_third_payload(), "Successful native free retained old payload"
+                        assert not old_third_indicator(), "Successful native free retained old indicator"
                     assert run([78, "recovered", "safely"]) == (78, "recovered", "safely")
                     assert run([90, "different", "latest"]) == (90, "different", "latest")
             finally:
