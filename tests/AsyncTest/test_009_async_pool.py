@@ -674,7 +674,7 @@ async def test_pooled_managed_identity_rejects_invalid_arguments_before_io(
     try:
         with pytest.raises(InterfaceError):
             await _AsyncConnection.connect(
-                f"Server=127.0.0.1,{port};Database=master;Encrypt=no;{authentication}",
+                f"Server=127.0.0.1,{port};Database=master;{authentication}",
                 pool=None if provider == "without-pool" else pool,
                 managed_identity_tenant=tenant,
                 token_provider=ForbiddenProvider() if provider is True else None,
