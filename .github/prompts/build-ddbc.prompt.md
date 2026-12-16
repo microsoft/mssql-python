@@ -135,7 +135,13 @@ from source `6a1ad1c96785d4515d9e33fb44803ce00d1d7bbb`. Its retained
 against all three `drop_ODBC_BuildAll_LatestODBC_*` platform receipts before
 updating the source payload. Preserve the Linux `$ORIGIN` loader paths, both
 prepared macOS architectures, driver resources/licenses, and architecture-matched
-Windows VC runtime files when refreshing these inputs. The ARM64 VC runtime
+Windows VC runtime files when refreshing these inputs. On Windows x64, keep only
+`msvcp140.dll`, `vcruntime140.dll`, and `vcruntime140_1.dll` beside the driver;
+x86 needs only the first two. The existing constrained DLL loader searches the
+driver's directory for these dependencies, not its `vcredist` subdirectory.
+Keep the separate `vcredist/msvcp140.dll` build input and VS license:
+`build.bat` copies that runtime beside the Python extension. Do not copy the
+entire CRT installer payload. The ARM64 VC runtime
 remains the existing ARM64 payload: the driver MSI contains no ARM64 CRT, and
 clean-machine ARM64 runtime qualification remains outstanding.
 

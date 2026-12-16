@@ -4,6 +4,8 @@ import hashlib
 import importlib.util
 import io
 from pathlib import Path
+import shutil
+import subprocess
 import tarfile
 
 import pytest
@@ -79,3 +81,54 @@ def test_archive_rejects_header_symlink(sdk):
         archive.addfile(entry)
     with pytest.raises(ValueError, match="exactly one regular SDK header"):
         sdk.archive_header(buffer.getvalue())
+
+
+def test_wrapper_uses_verified_header_despite_normal_include_path(tmp_path):
+    wrapper = (
+        Path(__file__).resolve().parents[1] / "mssql_python" / "pybind" / "sql_server_odbc.hpp"
+    )
+    if not wrapper.is_file():
+        pytest.skip("Native source headers are not included in isolated wheel-test fixtures")
+    compiler = shutil.which("clang++") or shutil.which("g++")
+    if not compiler:
+        pytest.skip("This source-build regression requires Clang or GCC")
+
+    installed = tmp_path / "installed"
+    verified = tmp_path / "verified SDK"
+    installed.mkdir()
+    verified.mkdir()
+    for name in ("sql.h", "sqlext.h"):
+        (installed / name).write_text("", encoding="utf-8")
+    (installed / "msodbcsql.h").write_text(
+        '#error "Unverified installed header was selected"\n', encoding="utf-8"
+    )
+    header = verified / "msodbcsql.h"
+    header.write_text(
+        "static int vendor_function(int unused) { return 18; }\n"
+        "#define VERIFIED_SDK_SELECTED 1\n",
+        encoding="utf-8",
+    )
+    source = tmp_path / "probe.cpp"
+    source.write_text(
+        f'#include "{wrapper.as_posix()}"\n'
+        'static_assert(VERIFIED_SDK_SELECTED == 1, "Expected verified SDK");\n',
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            compiler,
+            "-fsyntax-only",
+            "-Werror",
+            "-Wunused-parameter",
+            "-I",
+            str(installed),
+            "-isystem",
+            str(verified),
+            f'-DMSSQL_PYTHON_ODBC_SDK_HEADER="{header.as_posix()}"',
+            str(source),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

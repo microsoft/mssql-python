@@ -302,6 +302,8 @@ if(NOT MSODBCSQL_SDK_RESULT EQUAL 0)
     message(FATAL_ERROR "Could not prepare the pinned official msodbcsql SDK header")
 endif()
 target_include_directories(ddbc_bindings SYSTEM PRIVATE "${MSODBCSQL_SDK_INCLUDE_DIR}")
+target_compile_definitions(ddbc_bindings PRIVATE
+    MSSQL_PYTHON_ODBC_SDK_HEADER="${MSODBCSQL_SDK_INCLUDE_DIR}/msodbcsql.h")
 
 # Set the output name to include Python version and architecture
 # Use appropriate file extension based on platform

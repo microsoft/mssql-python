@@ -5,11 +5,15 @@
 #include <sql.h>
 #include <sqlext.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC system_header
+#endif
+
 // We use only ODBC, not the SDK's BCP entry points or generic SUCCEED/FAIL macros.
 #pragma push_macro("SQLNCLI_NO_BCP")
 #define SQLNCLI_NO_BCP
 #pragma pack(push)
-#include <msodbcsql.h>
+#include MSSQL_PYTHON_ODBC_SDK_HEADER
 #pragma pack(pop)
 #pragma pop_macro("SQLNCLI_NO_BCP")
 
