@@ -8,8 +8,13 @@
 #include <pybind11/embed.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
 #include <functional>
+#include <future>
 #include <iostream>
+#include <thread>
 #include <unordered_map>
 
 SQLSMALLINT SQLNumResultCols_wrap(SqlHandlePtr statementHandle, py::handle messages);
@@ -31,8 +36,12 @@ struct Handle {
 };
 
 std::unordered_map<SQLHANDLE, std::unique_ptr<Handle>> handles;
+std::recursive_mutex fakeMutex;
+// Keep addresses unique within a scenario so stale-handle checks cannot match a new allocation.
+std::vector<std::unique_ptr<Handle>> retiredHandles;
 std::vector<std::string> calls;
 std::string failNext;
+int disconnectFailures = 0;
 int commits = 0;
 int logins = 0;
 std::vector<SQLULEN> loginTimeouts;
@@ -41,6 +50,8 @@ std::vector<SQLULEN> validationTimeouts;
 std::function<void()> duringFree;
 std::function<void()> duringRollbackBatch;
 std::function<void()> duringReset;
+std::function<void()> duringLogin;
+std::function<void()> duringDisconnect;
 bool rejectReadCommitted = false;
 
 struct CallbackScope {
@@ -58,6 +69,7 @@ void require(bool condition, const std::string& message) {
 }
 
 SQLRETURN record(const std::string& operation) {
+    std::lock_guard<std::recursive_mutex> lock(fakeMutex);
     calls.push_back(operation);
     if (operation == failNext) {
         failNext.clear();
@@ -67,6 +79,7 @@ SQLRETURN record(const std::string& operation) {
 }
 
 SQLRETURN SQL_API allocate(SQLSMALLINT type, SQLHANDLE parent, SQLHANDLE* out) {
+    std::lock_guard<std::recursive_mutex> lock(fakeMutex);
     auto ret = record(type == SQL_HANDLE_STMT ? "allocate_statement" : "allocate");
     if (!SQL_SUCCEEDED(ret)) {
         return ret;
@@ -79,9 +92,14 @@ SQLRETURN SQL_API allocate(SQLSMALLINT type, SQLHANDLE parent, SQLHANDLE* out) {
 
 SQLRETURN SQL_API freeHandle(SQLSMALLINT, SQLHANDLE handle) {
     if (duringFree) duringFree();
+    std::lock_guard<std::recursive_mutex> lock(fakeMutex);
     auto ret = record("free");
     if (SQL_SUCCEEDED(ret)) {
-        handles.erase(handle);
+        auto it = handles.find(handle);
+        if (it != handles.end()) {
+            retiredHandles.push_back(std::move(it->second));
+            handles.erase(it);
+        }
     }
     return ret;
 }
@@ -92,12 +110,17 @@ SQLRETURN SQL_API setEnv(SQLHENV, SQLINTEGER, SQLPOINTER, SQLINTEGER) {
 
 SQLRETURN SQL_API login(SQLHDBC dbc, SQLHWND, SQLWCHAR*, SQLSMALLINT,
                        SQLWCHAR*, SQLSMALLINT, SQLSMALLINT*, SQLUSMALLINT) {
-    ++logins;
-    loginTimeouts.push_back(handles.at(dbc)->loginTimeout);
+    {
+        std::lock_guard<std::recursive_mutex> lock(fakeMutex);
+        ++logins;
+        loginTimeouts.push_back(handles.at(dbc)->loginTimeout);
+    }
+    if (duringLogin) duringLogin();
     return record("login");
 }
 
 SQLRETURN SQL_API setAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value, SQLINTEGER length) {
+    std::unique_lock<std::recursive_mutex> lock(fakeMutex);
     if (attribute == SQL_ATTR_CONNECTION_TIMEOUT) {
         handles.at(dbc)->connectionTimeout = reinterpret_cast<SQLULEN>(value);
         connectionTimeouts.push_back(handles.at(dbc)->connectionTimeout);
@@ -126,7 +149,9 @@ SQLRETURN SQL_API setAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value, S
         }
         handle.autocommit = value != nullptr;
     } else if (attribute == SQL_ATTR_RESET_CONNECTION) {
+        lock.unlock();
         if (duringReset) duringReset();
+        lock.lock();
         handle.resetPending = true;
     } else if (attribute == SQL_ATTR_LOGIN_TIMEOUT && length == SQL_IS_INTEGER) {
         handle.loginTimeout = reinterpret_cast<SQLULEN>(value);
@@ -137,6 +162,7 @@ SQLRETURN SQL_API setAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value, S
 
 SQLRETURN SQL_API getAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value,
                          SQLINTEGER, SQLINTEGER*) {
+    std::lock_guard<std::recursive_mutex> lock(fakeMutex);
     if (attribute == SQL_ATTR_CONNECTION_TIMEOUT) {
         *static_cast<SQLULEN*>(value) = handles.at(dbc)->connectionTimeout;
         return SQL_SUCCESS;
@@ -151,6 +177,7 @@ SQLRETURN SQL_API getAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLPOINTER value,
 }
 
 SQLRETURN SQL_API endTran(SQLSMALLINT, SQLHANDLE dbc, SQLSMALLINT completion) {
+    std::lock_guard<std::recursive_mutex> lock(fakeMutex);
     auto ret = record(completion == SQL_ROLLBACK ? "rollback" : "commit");
     if (SQL_SUCCEEDED(ret) && !handles.at(dbc)->autocommit) {
         auto& handle = *handles.at(dbc);
@@ -171,6 +198,7 @@ SQLRETURN SQL_API executeDirect(SQLHSTMT statement, SQLWCHAR* query, SQLINTEGER)
     }
     const auto sql = dupeSqlWCharAsUtf16Le(query, length);
     if (duringRollbackBatch) duringRollbackBatch();
+    std::lock_guard<std::recursive_mutex> lock(fakeMutex);
     auto& handle = *handles.at(handles.at(statement)->parent);
     if (handle.resetPending) {
         handle.transaction = handle.pendingWork = false;
@@ -188,13 +216,23 @@ SQLRETURN SQL_API executeDirect(SQLHSTMT statement, SQLWCHAR* query, SQLINTEGER)
 }
 
 SQLRETURN SQL_API disconnect(SQLHDBC dbc) {
-    record("disconnect");
+    if (duringDisconnect) duringDisconnect();
+    std::lock_guard<std::recursive_mutex> lock(fakeMutex);
+    auto ret = record("disconnect");
+    if (disconnectFailures > 0) {
+        --disconnectFailures;
+        return SQL_ERROR;
+    }
+    if (!SQL_SUCCEEDED(ret)) {
+        return ret;
+    }
     if (handles.at(dbc)->pendingWork) {
         return SQL_ERROR;
     }
     handles.at(dbc)->transaction = handles.at(dbc)->pendingWork = false;
     for (auto it = handles.begin(); it != handles.end();) {
         if (it->second->parent == dbc) {
+            retiredHandles.push_back(std::move(it->second));
             it = handles.erase(it);
         } else {
             ++it;
@@ -367,6 +405,102 @@ void expectFailure(const std::function<void()>& action) {
     throw std::runtime_error("Expected native failure");
 }
 
+void expectPoolFull(const std::function<void()>& action) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        require(std::string(error.what()).find("pool size limit reached") != std::string::npos,
+                "Unexpected error instead of pool capacity rejection");
+        return;
+    }
+    throw std::runtime_error("Acquire exceeded the pool capacity");
+}
+
+struct OdbcGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool proceed = false;
+
+    void block() {
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = true;
+        cv.notify_all();
+        require(cv.wait_for(lock, std::chrono::seconds(5), [&] { return proceed; }),
+                "Timed out waiting to resume an ODBC call");
+    }
+
+    void waitUntilEntered() {
+        py::gil_scoped_release release;
+        std::unique_lock<std::mutex> lock(mutex);
+        require(cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; }),
+                "Worker did not enter the expected ODBC call");
+    }
+
+    void resume() {
+        std::lock_guard<std::mutex> lock(mutex);
+        proceed = true;
+        cv.notify_all();
+    }
+};
+
+struct PoolWorker {
+    std::future<std::shared_ptr<Connection>> result;
+    std::thread thread;
+
+    explicit PoolWorker(std::function<std::shared_ptr<Connection>()> action) {
+        std::packaged_task<std::shared_ptr<Connection>()> task([action = std::move(action)] {
+            py::gil_scoped_acquire gil;
+            return action();
+        });
+        result = task.get_future();
+        thread = std::thread(std::move(task));
+    }
+
+    void join() {
+        if (!thread.joinable()) return;
+        py::gil_scoped_release release;
+        // A lock-order regression must fail the executable, not strand a worker
+        // referencing a fixture that is already being destroyed.
+        if (result.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+            std::cerr << "Timed out joining a native pool worker\n";
+            std::abort();
+        }
+        thread.join();
+    }
+
+    std::shared_ptr<Connection> finish() {
+        join();
+        return result.get();
+    }
+
+    ~PoolWorker() { join(); }
+};
+
+struct ScenarioDeadline {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool finished = false;
+    std::thread watchdog;
+
+    ScenarioDeadline() : watchdog([this] {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!cv.wait_for(lock, std::chrono::seconds(30), [&] { return finished; })) {
+            std::cerr << "Timed out in a native pool race scenario\n";
+            std::abort();
+        }
+    }) {}
+
+    ~ScenarioDeadline() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            finished = true;
+            cv.notify_all();
+        }
+        watchdog.join();
+    }
+};
+
 std::unique_ptr<ConnectionHandle> acquire(bool pooled = true,
                                           const py::dict& attrs = py::dict()) {
     return std::make_unique<ConnectionHandle>(u"native pool test", pooled, attrs);
@@ -395,10 +529,12 @@ void startWork(const SqlHandlePtr& statement) {
 
 void resetScenario() {
     failNext.clear();
+    disconnectFailures = 0;
     auto& manager = ConnectionPoolManager::getInstance();
     manager.closePools();
     manager.configure(1, 30);
     manager.setAccepting(true);
+    retiredHandles.clear();
     calls.clear();
     commits = logins = 0;
     loginTimeouts.clear();
@@ -1359,6 +1495,627 @@ int main() {
             require(statement->isImplicitlyFreed() && sibling->isImplicitlyFreed(),
                     "Successful disconnect did not invalidate children");
         });
+        for (bool validation : {false, true}) {
+            for (bool success : {false, true}) {
+                run("open and validation completion across close preserve newer reservations",
+                    [validation, success] {
+                    ScenarioDeadline deadline;
+                    ConnectionPool pool(2, 600);
+                    std::shared_ptr<Connection> candidate;
+                    SQLHANDLE staleDbc = nullptr;
+                    if (validation) {
+                        candidate = pool.acquire(u"native generation race");
+                        staleDbc = candidate->getDbcHandle()->get();
+                        pool.release(candidate);
+                    }
+                    OdbcGate first, second;
+                    std::atomic<int> loginEntries{0};
+                    CallbackScope loginCallback(duringLogin, [&] {
+                        const int entry = loginEntries.fetch_add(1);
+                        if (!validation && entry == 0) first.block();
+                        if (entry == (validation ? 0 : 1)) second.block();
+                    });
+                    CallbackScope resetCallback(duringReset, [&] {
+                        if (validation) first.block();
+                    });
+                    py::object retryFactory = py::none();
+                    if (validation && !success) {
+                        retryFactory = py::cpp_function([]() -> py::dict {
+                            throw std::runtime_error("expected reopen failure");
+                        });
+                    }
+                    PoolWorker a([&] {
+                        return pool.acquire(u"native generation race", py::dict(), retryFactory);
+                    });
+                    first.waitUntilEntered();
+                    require(pool.current_size() == 1 && pool.in_flight() == 1,
+                            "First operation did not reserve a slot");
+                    pool.close();
+                    require(pool.current_size() == 1 && pool.in_flight() == 1 &&
+                                pool.generation() == 1,
+                            "Close lost an in-flight reservation");
+                    PoolWorker b([&] { return pool.acquire(u"native generation race"); });
+                    second.waitUntilEntered();
+                    require(pool.current_size() == 2 && pool.in_flight() == 2,
+                            "New generation did not retain both reservations");
+                    expectPoolFull([&] { pool.acquire(u"native generation race"); });
+                    if (success) {
+                        second.resume();
+                        auto newer = b.finish();
+                        require(pool.current_size() == 2 && pool.checked_out() == 1 &&
+                                    pool.in_flight() == 1,
+                                "New open consumed the old reservation");
+                        first.resume();
+                        auto retried = a.finish();
+                        require(retried->matchesPoolOrigin(pool.pool_id(), 1) &&
+                                    newer->matchesPoolOrigin(pool.pool_id(), 1),
+                                "Stale operation was published into the new generation");
+                        require(logins == 3 && pool.current_size() == 2 &&
+                                    pool.checked_out() == 2 && pool.in_flight() == 0,
+                                "Stale completion did not disconnect and retry exactly once");
+                        require(std::count(calls.begin(), calls.end(), "disconnect") == 1,
+                                "Stale physical connection was not disconnected");
+                        if (validation) {
+                            require(!candidate->getDbcHandle() && handles.count(staleDbc) == 0,
+                                    "Stale candidate was reused instead of replaced");
+                        }
+                        pool.discard(retried);
+                        pool.discard(newer);
+                    } else {
+                        {
+                            std::lock_guard<std::recursive_mutex> lock(fakeMutex);
+                            failNext = validation ? "isolation" : "login";
+                        }
+                        first.resume();
+                        bool failed = false;
+                        try {
+                            a.finish();
+                        } catch (const py::error_already_set& error) {
+                            require(validation && error.matches(PyExc_RuntimeError) &&
+                                        std::string(error.what()).find("expected reopen failure") !=
+                                            std::string::npos,
+                                    "Unexpected validation/reopen exception");
+                            failed = true;
+                        } catch (const std::runtime_error& error) {
+                            require(!validation &&
+                                        std::string(error.what()).find("failed") != std::string::npos,
+                                    "Unexpected open exception");
+                            failed = true;
+                        }
+                        {
+                            std::lock_guard<std::recursive_mutex> lock(fakeMutex);
+                            require(failed && failNext.empty(),
+                                    "Expected open or validation failure was not exercised");
+                        }
+                        require(pool.current_size() == 1 && pool.in_flight() == 1 &&
+                                    pool.checked_out() == 0,
+                                "Old failure cancelled the newer in-flight reservation");
+                        {
+                            std::lock_guard<std::recursive_mutex> lock(fakeMutex);
+                            failNext = "login";
+                        }
+                        second.resume();
+                        bool secondFailed = false;
+                        try {
+                            b.finish();
+                        } catch (const std::runtime_error& error) {
+                            require(std::string(error.what()).find("failed") != std::string::npos,
+                                    "Unexpected second open exception");
+                            secondFailed = true;
+                        }
+                        require(secondFailed && failNext.empty(),
+                                "Second failed open was not exercised");
+                    }
+                    pool.close();
+                    require(pool.current_size() == 0 && pool.in_flight() == 0 &&
+                                pool.checked_out() == 0 && pool.canEvict(),
+                            "Race cleanup leaked capacity");
+                });
+            }
+            run("max-size-one retains open and validation reservations across close", [validation] {
+                ScenarioDeadline deadline;
+                ConnectionPool pool(1, 600);
+                if (validation) {
+                    auto candidate = pool.acquire(u"native single reservation");
+                    pool.release(candidate);
+                }
+                bool observed = false;
+                bool first = true;
+                auto interleave = [&] {
+                    if (!first) return;
+                    first = false;
+                    py::gil_scoped_acquire gil;
+                    pool.close();
+                    require(pool.current_size() == 1 && pool.in_flight() == 1 &&
+                                !pool.canEvict(),
+                            "Close released a live reservation");
+                    expectPoolFull([&] { pool.acquire(u"native single reservation"); });
+                    observed = true;
+                };
+                {
+                    CallbackScope callback(validation ? duringReset : duringLogin, interleave);
+                    auto connection = pool.acquire(u"native single reservation");
+                    require(observed && connection->matchesPoolOrigin(pool.pool_id(), 1),
+                            "Stale open or validation bypassed the generation retry");
+                    require(logins == 2 && pool.checked_out() == 1 && pool.in_flight() == 0,
+                            "Size-one retry did not retain exactly one live connection");
+                    pool.discard(connection);
+                }
+                pool.close();
+                require(pool.canEvict(), "Size-one retry leaked capacity");
+            });
+        }
+        run("stale checked-out release cannot repopulate the next generation", [] {
+            ScenarioDeadline deadline;
+            ConnectionPool pool(1, 600);
+            auto old = pool.acquire(u"native stale release");
+            pool.close();
+            expectPoolFull([&] { pool.acquire(u"native stale release"); });
+            pool.release(old);
+            require(!old->getDbcHandle() && pool.canEvict(),
+                    "Stale release retained its physical connection or reservation");
+            auto replacement = pool.acquire(u"native stale release");
+            const auto dbc = replacement->getDbcHandle()->get();
+            require(replacement->matchesPoolOrigin(pool.pool_id(), 1),
+                    "Replacement has the wrong generation");
+            pool.release(replacement);
+            auto reused = pool.acquire(u"native stale release");
+            require(reused->getDbcHandle()->get() == dbc && logins == 2,
+                    "New-generation idle connection was not reused");
+            pool.discard(reused);
+            pool.close();
+        });
+        run("foreign pool release cannot adopt a lease or consume replacement capacity", [] {
+            ScenarioDeadline deadline;
+            ConnectionPool original(1, 600), replacement(1, 600);
+            auto old = original.acquire(u"native recreated pool");
+            require(replacement.pool_id() > original.pool_id(), "Pool identity was reused");
+            replacement.release(old);
+            require(!old->getDbcHandle() && replacement.current_size() == 0 &&
+                        replacement.checked_out() == 0,
+                    "Replacement adopted a foreign lease");
+            auto current = replacement.acquire(u"native recreated pool");
+            replacement.release(old);
+            require(replacement.current_size() == 1 && replacement.checked_out() == 1 &&
+                        current->isAlive(),
+                    "Repeated foreign release corrupted replacement capacity");
+            expectPoolFull([&] { replacement.acquire(u"native recreated pool"); });
+            original.discard(old);
+            replacement.discard(current);
+            original.close();
+            replacement.close();
+            require(original.canEvict() && replacement.canEvict(),
+                    "Foreign-release fixture did not retire both pools");
+        });
+        run("disable rejects acquisition through a previously selected empty pool", [] {
+            ScenarioDeadline deadline;
+            auto& manager = ConnectionPoolManager::getInstance();
+            const std::u16string key = u"native disable selected pool";
+            std::weak_ptr<ConnectionPool> origin;
+            auto connection = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+            manager.returnConnection(key, origin, connection);
+            auto selected = origin.lock();
+            manager.setAccepting(false);
+            manager.closePools();
+            require(selected && selected->current_size() == 0,
+                    "Disable did not close the selected pool's idle connection");
+            auto raced = selected->acquire(key);
+            require(!raced && logins == 1 && selected->canEvict(),
+                    "A previously selected pool opened a connection after disable");
+            selected.reset();
+            manager.closePools();
+            require(origin.expired(), "Disable retained an empty pool");
+        });
+        for (bool validation : {false, true}) {
+            run("disable prevents publication of an in-flight open or validation", [validation] {
+                ScenarioDeadline deadline;
+                auto& manager = ConnectionPoolManager::getInstance();
+                const std::u16string key = u"native disable in-flight checkout";
+                std::weak_ptr<ConnectionPool> origin;
+                std::shared_ptr<Connection> candidate;
+                if (validation) {
+                    candidate = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+                    manager.returnConnection(key, origin, candidate);
+                }
+                OdbcGate blocked;
+                CallbackScope callback(validation ? duringReset : duringLogin,
+                                       [&] { blocked.block(); });
+                PoolWorker worker([&] {
+                    return manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+                });
+                blocked.waitUntilEntered();
+                auto pool = origin.lock();
+                require(pool && pool->current_size() == 1 && pool->in_flight() == 1,
+                        "Checkout did not retain its reservation");
+                manager.setAccepting(false);
+                // Do not advance the generation: admission must stop as soon as
+                // disable starts, not only after closePools reaches this pool.
+                blocked.resume();
+                auto raced = worker.finish();
+                require(!raced && logins == 1 && pool->current_size() == 0 &&
+                            pool->in_flight() == 0 && pool->checked_out() == 0,
+                        "Disabled checkout published or retried a pooled connection");
+                if (candidate) {
+                    require(!candidate->getDbcHandle(), "Disabled validation leaked its DBC");
+                }
+                pool.reset();
+                manager.closePools();
+                require(origin.expired(), "Disable retained a completed checkout's pool");
+            });
+        }
+        run("return after disable disconnects before the pool generation advances", [] {
+            ScenarioDeadline deadline;
+            auto& manager = ConnectionPoolManager::getInstance();
+            const std::u16string key = u"native disable checked-out return";
+            std::weak_ptr<ConnectionPool> origin;
+            auto connection = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+            auto pool = origin.lock();
+            manager.setAccepting(false);
+            manager.returnConnection(key, origin, connection);
+            require(!connection->getDbcHandle() && pool->current_size() == 0 &&
+                        pool->checked_out() == 0 && pool->in_flight() == 0,
+                    "Return cached a connection after admission was disabled");
+            pool.reset();
+            manager.closePools();
+            require(origin.expired(), "Disable retained a returned lease's pool");
+        });
+        run("manager defers replacement while old-generation leases are checked out", [] {
+            ScenarioDeadline deadline;
+            auto& manager = ConnectionPoolManager::getInstance();
+            manager.configure(2, 600);
+            const std::u16string key = u"native manager checked-out replacement";
+            std::weak_ptr<ConnectionPool> oldOrigin, newerOrigin, finalOrigin;
+            auto old = manager.acquireConnection(key, py::dict(), key, py::none(), &oldOrigin);
+            const auto poolId = old->originPoolId();
+            manager.setAccepting(false);
+            manager.closePools();
+            manager.setAccepting(true);
+            auto newer = manager.acquireConnection(key, py::dict(), key, py::none(), &newerOrigin);
+            require(newer->matchesPoolOrigin(poolId, 1),
+                    "Manager replaced a pool with a checked-out connection");
+            expectPoolFull([&] { manager.acquireConnection(key); });
+            manager.returnConnection(key, oldOrigin, old);
+            require(!old->getDbcHandle(), "Manager returned a stale lease to idle storage");
+            auto final = manager.acquireConnection(key, py::dict(), key, py::none(), &finalOrigin);
+            require(final->matchesPoolOrigin(poolId, 1), "Manager lost the retained pool");
+            manager.returnConnection(key, newerOrigin, newer);
+            manager.returnConnection(key, finalOrigin, final);
+            manager.closePools();
+            require(oldOrigin.expired() && newerOrigin.expired() && finalOrigin.expired(),
+                    "Manager retained a pool after all physical connections closed");
+        });
+        for (int path = 0; path < 4; ++path) {
+            run("release close prune and discard retain capacity during physical disconnect", [path] {
+                ScenarioDeadline deadline;
+                ConnectionPool pool(1, path == 2 ? -1 : 600);
+                auto connection = pool.acquire(u"native disconnect reservation");
+                if (path == 0) pool.close();
+                if (path == 1 || path == 2) pool.release(connection);
+                bool observed = false;
+                std::shared_ptr<Connection> replacement;
+                {
+                    CallbackScope callback(duringDisconnect, [&] {
+                        py::gil_scoped_acquire gil;
+                        require(pool.current_size() == 1 && pool.in_flight() == 1 &&
+                                    pool.checked_out() == 0 && !pool.canEvict(),
+                                "Disconnect released its reservation too early");
+                        expectPoolFull([&] { pool.acquire(u"native disconnect reservation"); });
+                        observed = true;
+                    });
+                    if (path == 0) pool.release(connection);
+                    if (path == 1) pool.close();
+                    if (path == 2) replacement = pool.acquire(u"native disconnect reservation");
+                    if (path == 3) pool.discard(connection);
+                }
+                require(observed && !connection->getDbcHandle(),
+                        "Physical disconnect did not exercise retained capacity");
+                if (!replacement) replacement = pool.acquire(u"native disconnect reservation");
+                require(logins == 2 && pool.current_size() == 1 &&
+                            pool.checked_out() == 1 && pool.in_flight() == 0,
+                        "Disconnect did not free exactly one reservation");
+                pool.discard(replacement);
+                pool.close();
+                require(pool.canEvict(), "Disconnect scenario leaked a reservation");
+            });
+        }
+        run("manager discard retains the originating pool capacity until disconnect", [] {
+            ScenarioDeadline deadline;
+            auto& manager = ConnectionPoolManager::getInstance();
+            const std::u16string key = u"native manager discard reservation";
+            std::weak_ptr<ConnectionPool> origin;
+            auto connection = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+            bool observed = false;
+            {
+                CallbackScope callback(duringDisconnect, [&] {
+                    py::gil_scoped_acquire gil;
+                    auto pool = origin.lock();
+                    require(pool && pool->current_size() == 1 && pool->in_flight() == 1 &&
+                                pool->checked_out() == 0,
+                            "Manager discard released capacity before disconnect");
+                    expectPoolFull([&] { manager.acquireConnection(key); });
+                    observed = true;
+                });
+                manager.discardConnection(origin, connection);
+            }
+            require(observed && !connection->getDbcHandle(),
+                    "Manager discard did not retire the connection");
+            std::weak_ptr<ConnectionPool> replacementOrigin;
+            auto replacement = manager.acquireConnection(key, py::dict(), key,
+                                                         py::none(), &replacementOrigin);
+            require(logins == 2, "Manager discard leaked capacity");
+            manager.discardConnection(replacementOrigin, replacement);
+            manager.closePools();
+            require(origin.expired() && replacementOrigin.expired(),
+                    "Manager discard fixture retained a live pool");
+        });
+        run("manager serializes same-key replacement until old physical teardown finishes", [] {
+            ScenarioDeadline deadline;
+            auto& manager = ConnectionPoolManager::getInstance();
+            // A negative timeout makes real idle connections immediately evictable.
+            manager.configure(1, -1);
+            const std::u16string key = u"native manager same-key replacement";
+            std::weak_ptr<ConnectionPool> oldOrigin, aOrigin, bOrigin;
+            auto old = manager.acquireConnection(key, py::dict(), key, py::none(), &oldOrigin);
+            const auto oldId = old->originPoolId();
+            manager.returnConnection(key, oldOrigin, old);
+            OdbcGate closing;
+            std::atomic<int> disconnectEntries{0};
+            CallbackScope callback(duringDisconnect, [&] {
+                if (disconnectEntries.fetch_add(1) == 0) closing.block();
+            });
+            PoolWorker a([&] {
+                return manager.acquireConnection(key, py::dict(), key, py::none(), &aOrigin);
+            });
+            closing.waitUntilEntered();
+            std::promise<void> bStarted;
+            auto started = bStarted.get_future();
+            PoolWorker b([&] {
+                bStarted.set_value();
+                return manager.acquireConnection(key, py::dict(), key, py::none(), &bOrigin);
+            });
+            bool waitedForTeardown = false;
+            {
+                py::gil_scoped_release release;
+                require(started.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                        "Competing same-key acquire did not start");
+                // This is a bounded negative assertion, not a scheduling sleep:
+                // B must be unable to return either a lease or a capacity error.
+                waitedForTeardown =
+                    b.result.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+            }
+            closing.resume();
+            std::shared_ptr<Connection> winner;
+            std::weak_ptr<ConnectionPool> winnerOrigin;
+            int successes = 0, capacityErrors = 0;
+            for (auto* worker : {&a, &b}) {
+                try {
+                    auto connection = worker->finish();
+                    ++successes;
+                    winner = connection;
+                    winnerOrigin = worker == &a ? aOrigin : bOrigin;
+                } catch (const std::runtime_error& error) {
+                    require(std::string(error.what()).find("pool size limit reached") !=
+                                std::string::npos, "Unexpected same-key replacement failure");
+                    ++capacityErrors;
+                }
+            }
+            require(waitedForTeardown, "Same-key acquire escaped before old teardown finished");
+            require(successes == 1 && capacityErrors == 1 && logins == 2,
+                    "Concurrent callers opened competing replacement pools");
+            require(!old->getDbcHandle() && oldOrigin.expired() &&
+                        winner->originPoolId() != oldId,
+                    "Replacement did not retire the old pool and physical connection");
+            require(!aOrigin.owner_before(bOrigin) && !bOrigin.owner_before(aOrigin),
+                    "Same-key callers selected different replacement pools");
+            // Keep the new pool selected while checking reuse, even though its
+            // immediately-expiring idle policy would otherwise permit eviction.
+            auto retained = winnerOrigin.lock();
+            const auto winnerId = winner->originPoolId();
+            manager.returnConnection(key, winnerOrigin, winner);
+            std::weak_ptr<ConnectionPool> afterOrigin;
+            auto after = manager.acquireConnection(key, py::dict(), key, py::none(), &afterOrigin);
+            require(after->originPoolId() == winnerId,
+                    "A later acquire did not use the published replacement pool");
+            manager.discardConnection(afterOrigin, after);
+            retained.reset();
+            manager.closePools();
+            require(aOrigin.expired() && bOrigin.expired() && afterOrigin.expired(),
+                    "Same-key replacement fixture retained a pool");
+        });
+        for (int path = 0; path < 6; ++path) {
+            run("failed pool disconnect retains capacity until a successful retry", [path] {
+                ConnectionPool pool(1, path == 5 ? -1 : 30);
+                auto connection = pool.acquire(u"native pool test");
+                const auto dbc = connection->getDbcHandle()->get();
+                disconnectFailures = 2;
+                if (path == 0) {
+                    pool.release(connection);
+                    pool.close();
+                } else if (path == 1) {
+                    pool.discard(connection);
+                } else if (path == 2) {
+                    pool.close();
+                    pool.release(connection);
+                } else {
+                    pool.release(connection);
+                    if (path == 3) {
+                        failNext = "reset";
+                        expectFailure([&] { pool.acquire(u"native pool test"); });
+                    } else if (path == 4) {
+                        bool closedDuringReset = false;
+                        CallbackScope closing(duringReset, [&] {
+                            closedDuringReset = true;
+                            pool.close();
+                        });
+                        expectFailure([&] { pool.acquire(u"native pool test"); });
+                        require(closedDuringReset && pool.generation() == 1,
+                                "Checkout did not close the pool during reset");
+                    } else {
+                        expectFailure([&] { pool.acquire(u"native pool test"); });
+                    }
+                }
+                require(disconnectFailures == 1, "First teardown failure was not exercised");
+                require(connection->getDbcHandle() && handles.count(dbc) == 1,
+                        "Failed teardown lost ownership of the DBC");
+                require(pool.current_size() == 1 && pool.in_flight() == 1 &&
+                            pool.checked_out() == 0 && !pool.canEvict(),
+                        "Failed teardown released capacity or allowed pool eviction");
+                expectFailure([&] { pool.acquire(u"native pool test"); });
+                require(disconnectFailures == 0 && logins == 1,
+                        "Repeated teardown failure opened a replacement");
+                require(pool.current_size() == 1 && pool.in_flight() == 1,
+                        "Repeated teardown failure changed accounting");
+                auto replacement = pool.acquire(u"native pool test");
+                require(!connection->getDbcHandle() && handles.count(dbc) == 0,
+                        "Successful retry did not retire the old handle");
+                require(logins == 2 && pool.current_size() == 1 &&
+                            pool.checked_out() == 1 && pool.in_flight() == 0,
+                        "Successful retry did not release exactly one reservation");
+                const auto live = std::count_if(handles.begin(), handles.end(),
+                    [](const auto& item) { return item.second->type == SQL_HANDLE_DBC; });
+                require(live == 1, "Retry exceeded max_size");
+                pool.discard(replacement);
+                pool.close();
+                require(pool.current_size() == 0 && pool.in_flight() == 0 && pool.canEvict(),
+                        "Final cleanup did not restore empty-pool accounting");
+            });
+        }
+        run("failed DBC release retains capacity and retries only the free", [] {
+            ConnectionPool pool(1, 30);
+            auto connection = pool.acquire(u"native pool test");
+            const auto dbc = connection->getDbcHandle()->get();
+            calls.clear();
+            failNext = "free";
+            pool.discard(connection);
+            require(failNext.empty() && handles.count(dbc) == 1,
+                    "Did not exercise the failed DBC free");
+            require(pool.current_size() == 1 && pool.in_flight() == 1 &&
+                        pool.checked_out() == 0 && !pool.canEvict(),
+                    "Failed DBC free released the reservation");
+            require(std::count(calls.begin(), calls.end(), "disconnect") == 1,
+                    "Initial teardown did not disconnect once");
+
+            failNext = "free";
+            expectFailure([&] { pool.acquire(u"native pool test"); });
+            require(failNext.empty() && logins == 1 && handles.count(dbc) == 1,
+                    "Repeated free failure released the original handle or opened another");
+            auto replacement = pool.acquire(u"native pool test");
+            require(handles.count(dbc) == 0 && logins == 2,
+                    "Successful retry did not free the old DBC and open one replacement");
+            require(std::count(calls.begin(), calls.end(), "disconnect") == 1,
+                    "Free retry tried to disconnect a disconnected connection");
+            pool.discard(replacement);
+            require(pool.canEvict(), "Final teardown retained an unnecessary reservation");
+        });
+        for (bool failBeforeLogin : {false, true}) {
+            run("failed open retains its reservation when DBC free fails", [failBeforeLogin] {
+                ConnectionPool pool(1, 30);
+                py::object tokenFactory = py::none();
+                if (failBeforeLogin) {
+                    tokenFactory = py::cpp_function([] { throw std::runtime_error("token failure"); });
+                } else {
+                    failNext = "login";
+                }
+                {
+                    CallbackScope failFree(duringFree, [] { failNext = "free"; });
+                    if (failBeforeLogin) {
+                        try {
+                            pool.acquire(u"native pool test", py::dict(), tokenFactory);
+                            throw std::runtime_error("Expected token failure");
+                        } catch (const py::error_already_set& error) {
+                            require(error.matches(PyExc_RuntimeError) &&
+                                        std::string(error.what()).find("token failure") != std::string::npos,
+                                    "Cleanup replaced the token factory error");
+                        }
+                    } else {
+                        expectFailure([&] { pool.acquire(u"native pool test"); });
+                    }
+                    const int failedLogins = failBeforeLogin ? 0 : 1;
+                    require(logins == failedLogins && failNext.empty(),
+                            "Did not exercise open and free failure");
+                    require(pool.current_size() == 1 && pool.in_flight() == 1 && !pool.canEvict(),
+                            "Failed open lost its handle reservation");
+                    expectFailure([&] { pool.acquire(u"native pool test"); });
+                    require(logins == failedLogins,
+                            "Opened a replacement before the failed handle was freed");
+                }
+                require(std::count(calls.begin(), calls.end(), "disconnect") == 0,
+                        "Tried to disconnect a handle that did not connect");
+                auto replacement = pool.acquire(u"native pool test");
+                require(pool.current_size() == 1 && pool.in_flight() == 0 &&
+                            pool.checked_out() == 1 && logins == (failBeforeLogin ? 1 : 2),
+                        "Successful free did not allow one replacement");
+                pool.discard(replacement);
+                require(pool.canEvict(), "Final teardown left a reservation");
+            });
+        }
+        for (bool retryViaClose : {false, true}) {
+            run("retired connection retries a failed rollback before disconnect", [retryViaClose] {
+                ConnectionPool pool(1, 30);
+                auto connection = pool.acquire(u"native pool test");
+                connection->setAutocommit(false);
+                auto statement = connection->allocStatementHandle();
+                startWork(statement);
+                failNext = "rollback";
+                pool.discard(connection);
+                require(failNext.empty() && pool.current_size() == 1 && pool.in_flight() == 1,
+                        "Failed rollback did not retain the live reservation");
+                if (retryViaClose) {
+                    pool.close();
+                }
+                auto replacement = pool.acquire(u"native pool test");
+                require(!connection->getDbcHandle() && statement->isImplicitlyFreed(),
+                        "Retried teardown did not clean the abandoned transaction and child");
+                require(commits == 0 && pool.current_size() == 1 && pool.in_flight() == 0,
+                        "Retry committed work or corrupted capacity");
+                pool.discard(replacement);
+                pool.close();
+                require(pool.canEvict(), "Recovered pool retained capacity");
+            });
+        }
+        for (bool otherKeyEviction : {false, true}) {
+            run("manager retains failed retirement until teardown succeeds", [otherKeyEviction] {
+                auto& manager = ConnectionPoolManager::getInstance();
+                manager.configure(1, -1);
+                const std::u16string key = u"native manager retirement";
+                std::weak_ptr<ConnectionPool> origin;
+                auto old = manager.acquireConnection(key, py::dict(), key, py::none(), &origin);
+                manager.returnConnection(key, origin, old);
+                disconnectFailures = 2;
+                std::weak_ptr<ConnectionPool> otherOrigin;
+                std::shared_ptr<Connection> other;
+                if (otherKeyEviction) {
+                    manager.configure(1, -1);  // Trigger the lazy sweep without a clock delay.
+                    other = manager.acquireConnection(u"other native retirement", py::dict(),
+                        u"other native retirement", py::none(), &otherOrigin);
+                }
+                bool blocked = false;
+                std::weak_ptr<ConnectionPool> replacementOrigin;
+                std::shared_ptr<Connection> replacement;
+                try {
+                    replacement = manager.acquireConnection(key, py::dict(), key,
+                                                           py::none(), &replacementOrigin);
+                } catch (const std::runtime_error& error) {
+                    require(std::string(error.what()).find("pool size limit reached") !=
+                                std::string::npos, "Unexpected retirement error");
+                    blocked = true;
+                }
+                const bool retained = !origin.expired();
+                const auto opensDuringFailure = logins;
+                disconnectFailures = 0;
+                if (blocked) {
+                    replacement = manager.acquireConnection(key, py::dict(), key,
+                                                           py::none(), &replacementOrigin);
+                    require(!old->getDbcHandle(), "Retry did not tear down the original DBC");
+                }
+                manager.discardConnection(replacementOrigin, replacement);
+                if (other) manager.discardConnection(otherOrigin, other);
+                old->disconnectNoThrow();
+                manager.closePools();
+                require(blocked && retained && opensDuringFailure == (otherKeyEviction ? 2 : 1),
+                        "Manager replaced a pool while failed teardown retained its live DBC");
+            });
+        }
         ConnectionPoolManager::getInstance().closePools();
         std::cout << passed << " native pool tests passed\n";
         return 0;

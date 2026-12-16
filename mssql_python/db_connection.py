@@ -77,10 +77,18 @@ def connect(
             Government, Azure China, Azure Germany) are **out of scope** — acquire the token
             yourself and pass it via ``attrs_before[SQL_COPT_SS_ACCESS_TOKEN]`` instead.
         retry_policy (RetryPolicy, optional): Policy for retrying the connection attempt when
-            it fails with a transient SQLSTATE such as a login timeout or a lost link. None
+            it fails with a transient SQLSTATE such as a login timeout or a lost link, or a
+            supported Azure SQL native error (10928, 10929, 40197, 40501, 40613, 49918,
+            49919, 49920) from structured diagnostics. None
             (default) makes a single attempt, exactly as before. See ``RetryPolicy`` for the
             settings and ``mssql_python.retry.DEFAULT_RETRIABLE_SQLSTATES`` for the codes
-            retried by default.
+            retried by default. A custom ``retriable_sqlstates`` set replaces the defaults,
+            including disabling the native-error fallback. These Azure native errors are never
+            replayed on the same connection, even if a custom set lists their SQLSTATE;
+            applications must establish a fresh connection and ensure recovery is safe.
+            The policy covers the connect only; statement retry needs its
+            own policy, passed to ``Connection.cursor()`` or to a single ``Cursor.execute()``
+            call.
 
             Example::
 

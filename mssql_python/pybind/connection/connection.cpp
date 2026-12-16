@@ -108,8 +108,13 @@ static SqlHandlePtr getEnvHandle() {
 // transaction control, and autocommit configuration.
 //-------------------------------------------------------------------------------------------------
 Connection::Connection(const std::u16string& conn_str, bool use_pool)
-    : _connStr(conn_str), _autocommit(false), _fromPool(use_pool) {
+    : _connStr(conn_str),
+      _autocommit(false),
+      _fromPool(use_pool),
+      _lastUsed(std::chrono::steady_clock::now()) {
     PERF_TIMER("Connection::Connection");
+    // An allocated DBC needs only a free until it has successfully connected.
+    _cleanupState->disconnected = true;
     allocateDbcHandle();
 }
 
@@ -159,6 +164,7 @@ void Connection::connect(const py::dict& attrs_before) {
                                    0, nullptr, SQL_DRIVER_NOPROMPT);
     }
     checkError(ret);
+    _cleanupState->disconnected = false;
     updateLastUsed();
 }
 
@@ -187,6 +193,10 @@ void Connection::disconnect(bool rollbackBeforeDisconnect) {
             // Serialize explicit child free() calls as well as destruction.
             // This lock must be released before reacquiring the GIL or logging.
             std::lock_guard<std::mutex> cleanupLock(_cleanupState->mutex);
+            // A previous teardown may have disconnected successfully but failed to free the DBC.
+            if (_cleanupState->disconnected) {
+                return static_cast<SQLRETURN>(SQL_SUCCESS);
+            }
             {
                 std::lock_guard<std::mutex> lock(_childHandlesMutex);
                 originalSize = _childStatementHandles.size();
@@ -261,7 +271,16 @@ void Connection::disconnect(bool rollbackBeforeDisconnect) {
             }
         }
 
-        // triggers SQLFreeHandle via destructor, if last owner
+        // Keep the native handle (and any pool reservation) until its release succeeds.
+        ret = _dbcHandle->freeHandle();
+        if (!SQL_SUCCEEDED(ret)) {
+            if (hasGil) {
+                checkError(ret);
+            } else {
+                std::fputs("mssql-python: native connection handle release failed\n", stderr);
+            }
+            return;
+        }
         _dbcHandle.reset();
     } else if (hasGil) {
         LOG("No connection handle to disconnect");
