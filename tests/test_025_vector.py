@@ -937,11 +937,17 @@ def _require_live_vector_server(conn_str):
             )
             if not cursor.fetchval():
                 pytest.skip("Server does not advertise the native vector type")
-        return {
-            **mssql_python.get_native_provider_info(),
+        provider_info = mssql_python.get_native_provider_info()
+        versions = {
             "driver_version": connection.getinfo(mssql_python.SQL_DRIVER_VER),
             "server_version": connection.getinfo(18),  # SQL_DBMS_VER
         }
+        if any(version is None for version in versions.values()):
+            pytest.fail(
+                "Required vector qualification version metadata is unavailable: "
+                f"{versions!r}; provider={provider_info!r}"
+            )
+        return {**provider_info, **versions}
     finally:
         connection.close()
 
@@ -994,6 +1000,31 @@ def test_vector_server_gate_closes_connection_on_probe_failure(monkeypatch, prov
     monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: {"id": provider})
     with pytest.raises(mssql_python.OperationalError, match="probe failed"):
         _require_live_vector_server("Server=localhost")
+    connection.close.assert_called_once()
+
+
+@pytest.mark.parametrize("provider", ["msodbcsql18", "mssql-odbc"])
+@pytest.mark.parametrize(
+    "versions",
+    [(None, "test-server"), ("test-driver", None), (None, None)],
+    ids=["missing-driver", "missing-server", "missing-both"],
+)
+def test_vector_server_gate_rejects_missing_versions_and_closes_connection(
+    monkeypatch, provider, versions
+):
+    connection = MagicMock()
+    cursor = connection.cursor.return_value.__enter__.return_value
+    cursor.fetchval.return_value = 1
+    connection.getinfo.side_effect = versions
+    provider_info = {"id": provider, "version": "test-package", "driver_path": "test-library"}
+    monkeypatch.setattr(mssql_python, "connect", Mock(return_value=connection))
+    monkeypatch.setattr(mssql_python, "get_native_provider_info", lambda: provider_info)
+
+    with pytest.raises(pytest.fail.Exception, match="qualification.*metadata") as error:
+        _require_live_vector_server("Server=localhost")
+
+    for detail in (*provider_info.values(), "driver_version", "server_version", "None"):
+        assert detail in str(error.value)
     connection.close.assert_called_once()
 
 

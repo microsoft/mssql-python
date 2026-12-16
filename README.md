@@ -1127,6 +1127,8 @@ python -m pytest tests\test_025_vector.py -k "live and not bulkcopy" -v --junitx
 
 The JUnit reports record `vector_` suite properties for the actual provider ID,
 package version, resolved library path, driver version, and server version.
+Missing driver or server version metadata fails qualification with provider,
+package-version, and library-path diagnostics rather than recording `"None"`.
 Run these commands without pytest-xdist (`-n`): pytest does not support
 `record_testsuite_property` with xdist. Bulk-copy tests are excluded above
 because they exercise the separate pycore/TDS bridge, not the selected ODBC
