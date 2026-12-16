@@ -149,49 +149,89 @@ async def test_pooled_connect_forwards_native_pool_and_remaining_deadline():
 
 
 @pytest.mark.asyncio
-async def test_pooled_connect_forwards_managed_identity_tenant():
+@pytest.mark.parametrize(
+    ("entra_tenant", "managed_identity_tenant"),
+    (
+        (None, "legacy-tenant"),
+        ("preferred-tenant", None),
+        ("shared-tenant", "shared-tenant"),
+        ("preferred-tenant", "legacy-tenant"),
+        ("", None),
+    ),
+    ids=("managed-only", "entra-only", "both-equal", "both-different", "empty-entra"),
+)
+async def test_connect_forwards_tenant_inputs_unchanged(entra_tenant, managed_identity_tenant):
     native_connect = AsyncMock(return_value=Mock())
     backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
     pool = object.__new__(_AsyncPool)
-    pool._native_pool = FakeNativePool()
+    native_pool = FakeNativePool()
+    pool._native_pool = native_pool
     pool._acquire_timeout = 10.0
 
-    with patch(
-        "mssql_python.async_query.async_connection.load_py_core",
-        return_value=backend,
+    tenant_options = {}
+    if entra_tenant is not None:
+        tenant_options["entra_tenant"] = entra_tenant
+    if managed_identity_tenant is not None:
+        tenant_options["managed_identity_tenant"] = managed_identity_tenant
+
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 101.0, 102.0, 103.0),
+        ),
     ):
         await _AsyncConnection.connect(
-            "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI;"
-            "UID=11111111-2222-3333-4444-555555555555",
+            "Server=test-server.example.invalid",
             pool=pool,
-            managed_identity_tenant="trusted-tenant",
+            **tenant_options,
         )
 
-    assert native_connect.await_args.kwargs["managed_identity_tenant"] == "trusted-tenant"
+    native_connect.assert_awaited_once_with(
+        {
+            "server": "test-server.example.invalid",
+            "application_name": "MSSQL-Python",
+        },
+        python_logger=None,
+        autocommit=False,
+        token_provider=None,
+        pool=native_pool,
+        acquire_timeout=9.0,
+        **tenant_options,
+    )
 
 
 @pytest.mark.asyncio
-async def test_pooled_connect_forwards_entra_tenant_for_service_principal():
-    native_connect = AsyncMock(return_value=Mock())
+async def test_poolless_entra_tenant_reaches_native_interface_validation():
+    native_error = load_py_core().InterfaceError("Invalid or unsupported pooled connection options")
+    native_connect = AsyncMock(side_effect=native_error)
     backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
-    pool = object.__new__(_AsyncPool)
-    pool._native_pool = FakeNativePool()
-    pool._acquire_timeout = 10.0
 
     with patch(
         "mssql_python.async_query.async_connection.load_py_core",
         return_value=backend,
     ):
-        await _AsyncConnection.connect(
-            "Server=test-server.example.invalid;"
-            "Authentication=ActiveDirectoryServicePrincipal;"
-            "UID=31111111-2222-4333-8444-555555555555;"
-            "PWD=secret",
-            pool=pool,
-            entra_tenant="trusted-tenant",
-        )
+        with pytest.raises(InterfaceError) as caught:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                entra_tenant="preferred-tenant",
+            )
 
-    assert native_connect.await_args.kwargs["entra_tenant"] == "trusted-tenant"
+    assert caught.value.__cause__ is native_error
+    assert caught.value.ddbc_error == str(native_error)
+    native_connect.assert_awaited_once_with(
+        {
+            "server": "test-server.example.invalid",
+            "application_name": "MSSQL-Python",
+        },
+        python_logger=None,
+        autocommit=False,
+        token_provider=None,
+        entra_tenant="preferred-tenant",
+    )
 
 
 @pytest.mark.asyncio
