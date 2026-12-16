@@ -1,5 +1,38 @@
 ChangeLog (Release Notes)
 
+18.7.2.1 - 2026-11-20
+
+Fixed:
+    - Support OpenSSL 4 in the dynamic OpenSSL loader.
+
+18.7.1.1 - 2026-09-11
+
+Fixed:
+    - Fixed reliability of XA distributed transactions by preventing client crashes during SQL Server connectivity failures and returning the correct XA resource manager error when the server becomes unavailable.
+    - Fixed vector connection attribute handling.
+    - Fixed heap corruption in the SNI packet pool due to improper lock release ordering.
+    - Fixed out-of-bounds read vulnerability in the LOGINACK token parser when processing oversized ProgNameLen fields.
+    - Fixed a protocol parsing vulnerability where ENVCHANGE token length validation incorrectly treated byte lengths as WCHAR counts, potentially allowing out-of-bounds access.
+    - Fixed an issue where connection timeout settings outside the supported range did not consistently generate a warning during connection establishment.
+    - Fixed a use-after-free vulnerability and reference counter leak in SMUX read completion handling when MARS connections break abruptly.
+    - Fixed redundant log in Always Encrypted + Azure Key Vault token-acquisition.
+    - Fixed misinterpretation of OpenSSL errors left on the thread's error queue by application code
+    - Fixed async timeout handling of Partially Length-Prefixed data with zero length chunks.
+    - Fixed unreliable byte count reporting in overlapped I/O operations for Named Pipe writes in TDS packet tracing.
+    - Fixed DATACLASSIFICATION token async timeout handling.
+    - Fixed Heap Corruption on Linux ARM64 (aarch64) and MAC Arm.
+    - Fixed incorrect email address Linux packages.
+
+Added:
+    - Vector data type (float16)
+    - Added MultipleActiveResultSets, FailoverPartner, and WorkstationID as connection-string aliases for the existing MARS_Connection, Failover_Partner, and WSID keywords.
+    - Added new ConnectTimeout keyword mapped to the SQL_ATTR_LOGIN_TIMEOUT attribute.
+    - Added new MultipleActiveResultSets, FailoverPartner, WorkstationID and ConnectTimeout connection-string keywords.
+    - Added enhanced routing support for load-balanced connections to Azure SQL Database Hyperscale named-replica reader endpoints.
+    - Support Azure Linux 3.23
+    - Support SuSE 16
+    - Support Ubuntu 26.04
+
 18.6.2.1 - 2026-03-18
 
 Fixed:
