@@ -521,6 +521,14 @@ def _run_json_output_interposition(mode):
                 else:
                     assert cursor.callproc("#json_decode", [first, second]) == ["[]", "{"]
                 assert cursor.execute("SELECT 1").fetchval() == 1
+
+                # JSON text and typed NULL share a signature, not an allocation layout.
+                for value in (Json({}), Json([]), None, None, Json({})):
+                    cursor.setinputsizes([SQL_JSON])
+                    before = len(bindings)
+                    cursor.execute("SELECT CAST(? AS NVARCHAR(MAX))", [value])
+                    assert cursor.fetchval() == (None if value is None else value._text)
+                    assert len(bindings) == before + 1
         finally:
             for name, address in originals.items():
                 pointers[name].value = address
