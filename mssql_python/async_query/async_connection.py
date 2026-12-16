@@ -135,17 +135,21 @@ class _AsyncConnection:
         Py-core acquires tokens and manages built-in azure.identity.aio
         credentials; it never closes a caller-supplied provider.
 
-        ``pool`` borrows a reset session from an internal ``_AsyncPool``
-        (SQL-password authentication only). ``acquire_timeout`` is one absolute
-        deadline in seconds for the whole connect; with a pool it defaults to
-        the pool's value, and without one it adds a total budget on top of the
-        login timeout. ``isolation_level`` (READ UNCOMMITTED, READ COMMITTED,
-        REPEATABLE READ, SERIALIZABLE or SNAPSHOT) is applied to the new or
-        borrowed session; pooled checkouts default to READ COMMITTED.
-        ``managed_identity_tenant`` is the trusted tenant for pooled
-        user-assigned managed identity (``Authentication=ActiveDirectoryMSI``
-        with the client ID in ``UID``) and requires ``pool``. See
-        ``async_pool`` for pool semantics.
+        ``pool`` borrows a reset SQL-password session from an internal
+        ``_AsyncPool``. A native runtime exposing the
+        ``managed_identity_tenant`` connect argument also accepts explicit
+        user-assigned managed identity when ``Authentication=ActiveDirectoryMSI``,
+        ``UID`` is its client ID and ``managed_identity_tenant`` is the trusted
+        tenant. The committed ``0.5.0`` native pin predates this support. That
+        mode requires a ``pool``; other Entra modes remain unpooled
+        and are rejected when a pool is supplied.
+
+        ``acquire_timeout`` is one absolute deadline in seconds for the whole
+        connect; with a pool it defaults to the pool's value, and without one it
+        adds a total budget on top of the login timeout. ``isolation_level``
+        (READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE or
+        SNAPSHOT) is applied to the new or borrowed session; pooled checkouts
+        default to READ COMMITTED. See ``async_pool`` for pool semantics.
         """
         started = _monotonic()
         if pool is not None:
