@@ -14,6 +14,10 @@ project's fixtures from conftest.py.
 import datetime
 import decimal
 import gc
+import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 import uuid
@@ -235,6 +239,333 @@ def test_native_binding_reuse_after_public_catalog(db_connection, binding_measur
         with binding_measurement() as invalidated:
             assert current.execute("SELECT ?", [56]).fetchone()[0] == 56
         assert _bind_calls(invalidated) == 1
+
+
+@pytest.mark.parametrize("declared_size", [8000, 8001])
+def test_native_binding_reuse_declared_binary_limit(
+    db_connection, binding_measurement, declared_size
+):
+    with db_connection.cursor() as current:
+        for index, value in enumerate((b"ab", b"cd", b"ef")):
+            current.setinputsizes([(SQL.SQL_LONGVARBINARY.value, declared_size, 0)])
+            with binding_measurement() as measured:
+                assert current.execute("SELECT ?", [value]).fetchone()[0] == value
+            assert _bind_calls(measured) == (1 if index == 0 or declared_size > 8000 else 0)
+
+
+@pytest.mark.parametrize(
+    "sql_type,cast_type",
+    [(SQL.SQL_VARBINARY.value, "VARBINARY(MAX)"), (SQL.SQL_VARCHAR.value, "VARCHAR(MAX)")],
+    ids=["binary", "narrow-text"],
+)
+def test_native_binding_reuse_fixed_binary_lengths(
+    db_connection, binding_measurement, sql_type, cast_type
+):
+    with db_connection.cursor() as current:
+        sql = f"SELECT ?, CAST(? AS {cast_type})"
+        for index, (value, calls) in enumerate([(b"", 2), (b"longer", 1), (b"x", 1), (b"y", 0)]):
+            current.setinputsizes([(SQL.SQL_INTEGER.value, 10, 0), (sql_type, 100, 0)])
+            with binding_measurement() as measured:
+                row = current.execute(sql, [12 + index, value]).fetchone()
+                expected = value if sql_type == SQL.SQL_VARBINARY.value else value.decode("ascii")
+                assert tuple(row) == (12 + index, expected)
+            assert _bind_calls(measured) == calls
+
+
+@pytest.mark.parametrize("kind", ["binary", "astral-text"])
+def test_native_binding_reuse_exact_dae_boundary(db_connection, binding_measurement, kind):
+    if kind == "binary":
+        values = [b"a" * 8000, b"b" * 8000, b"c" * 8001, b"d" * 8000, b"e" * 8000]
+    else:
+        values = [
+            "\U0001f600" * 2000,
+            "\U0001f680" * 2000,
+            "\U0001f600" * 2000 + "x",
+            "\U0001f600" * 2000,
+            "\U0001f680" * 2000,
+        ]
+    with db_connection.cursor() as current:
+        for value, calls in zip(values, [1, 0, 1, 1, 0]):
+            with binding_measurement() as measured:
+                assert current.execute("SELECT ?", [value]).fetchone()[0] == value
+            assert _bind_calls(measured) == calls
+
+
+def test_native_binding_reuse_formats_decimal_each_time(db_connection, binding_measurement):
+    formatted = []
+
+    class TrackedDecimal(decimal.Decimal):
+        def __format__(self, spec):
+            formatted.append((str(self), spec))
+            return super().__format__(spec)
+
+    with db_connection.cursor() as current:
+        for text, precision, scale, calls in [
+            ("12.34", 10, 2, 1),
+            ("56.78", 10, 2, 0),
+            ("90.12", 12, 2, 1),
+            ("34.56", 12, 3, 1),
+            ("78.90", 12, 3, 0),
+        ]:
+            current.setinputsizes([(SQL.SQL_DECIMAL.value, precision, scale)])
+            before = len(formatted)
+            with binding_measurement() as measured:
+                result = current.execute("SELECT ?", [TrackedDecimal(text)]).fetchone()[0]
+                assert result == decimal.Decimal(text)
+            assert len(formatted) == before + 1
+            assert formatted[-1] == (text, "f")
+            assert _bind_calls(measured) == calls
+
+
+def test_native_binding_reuse_normalizes_time_each_time(db_connection, binding_measurement):
+    normalized = []
+
+    class TrackedTime(datetime.time):
+        def isoformat(self, *args, **kwargs):
+            result = super().isoformat(*args, **kwargs)
+            normalized.append(result)
+            return result
+
+    with db_connection.cursor() as current:
+        for value, calls in [
+            (TrackedTime(1, 2, 3, 123456), 1),
+            (TrackedTime(4, 5, 6, 654321), 0),
+            (TrackedTime(7, 8, 9), 0),
+            (TrackedTime(10, 11, 12), 0),
+        ]:
+            current.setinputsizes([(SQL.SQL_VARCHAR.value, 32, 0)])
+            before = len(normalized)
+            with binding_measurement() as measured:
+                result = current.execute("SELECT ?", [value]).fetchone()[0]
+                assert result == datetime.time.isoformat(value, timespec="microseconds")
+            assert normalized[before:] == [result]
+            assert _bind_calls(measured) == calls
+
+
+def _run_binding_subprocess(conn_str, script, *args):
+    if not hasattr(ddbc_bindings.module, "_arrow_test_pointer_addresses"):
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested native binding interposition is unavailable")
+        pytest.skip("Requires a test-interposition build")
+    env = os.environ.copy()
+    env["DB_CONNECTION_STRING"] = str(conn_str)
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(script), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_native_binding_reuse_narrow_codec_lengths(conn_str):
+    _run_binding_subprocess(
+        conn_str,
+        """
+        import ctypes as ct
+        import os
+        import warnings
+        from mssql_python import connect, ddbc_bindings as ddbc
+
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        bind_type = callback(
+            ct.c_short, ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_short,
+            ct.c_short, ct.c_size_t, ct.c_short, ct.c_void_p, ct.c_ssize_t,
+            ct.POINTER(ct.c_ssize_t),
+        )
+        execute_type = callback(ct.c_short, ct.c_void_p)
+        with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                connection.setencoding("utf-8", ctype=1)
+            pointers = {
+                name: ct.c_void_p.from_address(ddbc.module._arrow_test_pointer_addresses[name])
+                for name in ("SQLBindParameter_ptr", "SQLExecute_ptr")
+            }
+            originals = {name: pointer.value for name, pointer in pointers.items()}
+            real_bind = bind_type(originals["SQLBindParameter_ptr"])
+            real_execute = execute_type(originals["SQLExecute_ptr"])
+            binds, payloads = [], []
+            installed = None
+
+            @bind_type
+            def bind(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator):
+                global installed
+                binds.append((ctype, size, length))
+                installed = (data, length, indicator)
+                return real_bind(
+                    stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator
+                )
+
+            @execute_type
+            def execute(stmt):
+                data, length, indicator = installed
+                payloads.append((ct.string_at(data, length), indicator[0]))
+                return real_execute(stmt)
+
+            try:
+                for name, function in (("SQLBindParameter_ptr", bind), ("SQLExecute_ptr", execute)):
+                    pointers[name].value = ct.cast(function, ct.c_void_p).value
+                with connection.cursor() as current:
+                    for text, count in [("", 1), ("\\u00e9\\u00e9", 2),
+                                        ("\\u00e9", 3), ("\\u00e0", 3)]:
+                        current._inputsizes = [(12, 1, 100, 0)]
+                        current.execute("SELECT ?", [text]).fetchone()
+                        encoded = text.encode("utf-8")
+                        assert payloads[-1] == (encoded, len(encoded)), payloads
+                        assert len(binds) == count, binds
+                    assert binds == [(1, 100, 0), (1, 100, 4), (1, 100, 2)]
+            finally:
+                for name, value in originals.items():
+                    pointers[name].value = value
+        """,
+    )
+
+
+@pytest.mark.parametrize("fail_cleanup", [False, True], ids=["reset-succeeds", "reset-free-fail"])
+def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
+    _run_binding_subprocess(
+        conn_str,
+        """
+        import ctypes as ct
+        import os
+        import sys
+        from mssql_python import connect, ddbc_bindings as ddbc, DatabaseError, pooling
+
+        fail_cleanup = sys.argv[1] == "True"
+        pooling(enabled=False)
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        bind_type = callback(
+            ct.c_short, ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_short,
+            ct.c_short, ct.c_size_t, ct.c_short, ct.c_void_p, ct.c_ssize_t,
+            ct.POINTER(ct.c_ssize_t),
+        )
+        execute_type = callback(ct.c_short, ct.c_void_p)
+        reset_type = callback(ct.c_short, ct.c_void_p, ct.c_ushort)
+        free_type = callback(ct.c_short, ct.c_short, ct.c_void_p)
+        diag_type = callback(
+            ct.c_short, ct.c_short, ct.c_void_p, ct.c_short,
+            ct.POINTER(ct.c_uint16), ct.POINTER(ct.c_int), ct.POINTER(ct.c_uint16),
+            ct.c_short, ct.POINTER(ct.c_short),
+        )
+        with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+            pointers = {
+                name: ct.c_void_p.from_address(ddbc.module._arrow_test_pointer_addresses[name])
+                for name in ("SQLBindParameter_ptr", "SQLExecute_ptr", "SQLFreeStmt_ptr",
+                             "SQLFreeHandle_ptr", "SQLGetDiagRec_ptr")
+            }
+            originals = {name: pointer.value for name, pointer in pointers.items()}
+            real_bind = bind_type(originals["SQLBindParameter_ptr"])
+            real_execute = execute_type(originals["SQLExecute_ptr"])
+            real_reset = reset_type(originals["SQLFreeStmt_ptr"])
+            real_free = free_type(originals["SQLFreeHandle_ptr"])
+            binds, executions, snapshots = [], [], []
+            installed = {}
+            inject = False
+            diagnostic_text = "injected original rebind failure"
+
+            def snapshot():
+                first, second = installed[1], installed[2]
+                snapshots.append((
+                    ct.c_int.from_address(first[0]).value,
+                    ct.string_at(second[0], second[1]).decode("utf-16-le"),
+                    second[2][0],
+                ))
+
+            @bind_type
+            def bind(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator):
+                binds.append(ordinal)
+                if inject and ordinal == 3:
+                    return -1
+                rc = real_bind(
+                    stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator
+                )
+                if rc in (0, 1):
+                    installed[ordinal] = (data, length, indicator)
+                return rc
+
+            @execute_type
+            def execute(stmt):
+                executions.append(stmt)
+                return real_execute(stmt)
+
+            @reset_type
+            def reset(stmt, option):
+                if inject and option == 3:
+                    snapshot()
+                    if fail_cleanup:
+                        return -1
+                return real_reset(stmt, option)
+
+            @free_type
+            def free(kind, handle):
+                if inject and kind == 3 and fail_cleanup:
+                    snapshot()
+                    return -1
+                return real_free(kind, handle)
+
+            @diag_type
+            def diagnostic(kind, handle, record, state, number, message, capacity, length):
+                if record != 1:
+                    return 100
+                for index, char in enumerate("HY000\\0"):
+                    state[index] = ord(char)
+                for index, char in enumerate(diagnostic_text + "\\0"):
+                    message[index] = ord(char)
+                number[0] = 761
+                length[0] = len(diagnostic_text)
+                return 0
+
+            try:
+                for name, function in (
+                    ("SQLBindParameter_ptr", bind), ("SQLExecute_ptr", execute),
+                    ("SQLFreeStmt_ptr", reset), ("SQLFreeHandle_ptr", free),
+                ):
+                    pointers[name].value = ct.cast(function, ct.c_void_p).value
+                with connection.cursor() as current:
+                    sql = "SELECT ?,?,?"
+                    def run(values):
+                        current.setinputsizes([(4, 10, 0), (-9, 100, 0), (-9, 100, 0)])
+                        return tuple(current.execute(sql, values).fetchone())
+                    assert run([12, "abc", "def"]) == (12, "abc", "def")
+                    first_address = installed[1][0]
+                    binds.clear()
+                    assert run([34, "ghi", "jkl"]) == (34, "ghi", "jkl")
+                    assert binds == []
+                    assert len(executions) == 2
+                    failed_statement = current.hstmt
+                    pointers["SQLGetDiagRec_ptr"].value = ct.cast(diagnostic, ct.c_void_p).value
+                    inject = True
+                    try:
+                        run([56, "longer", "changed"])
+                    except DatabaseError as error:
+                        assert diagnostic_text in str(error), str(error)
+                        assert error.sqlstate == "HY000", error
+                    else:
+                        raise AssertionError("Expected injected binding failure")
+                    finally:
+                        inject = False
+                        pointers["SQLGetDiagRec_ptr"].value = originals["SQLGetDiagRec_ptr"]
+                    assert binds == [2, 3], binds
+                    assert len(executions) == 2, executions
+                    assert installed[1][0] == first_address
+                    assert snapshots and all(item == (56, "longer", 12) for item in snapshots)
+                    if fail_cleanup:
+                        retained = ddbc.module._test_retained_binding_storage(failed_statement)
+                        assert retained(), "Failed reset/free released reusable storage"
+                        snapshot()
+                        assert snapshots[-1] == (56, "longer", 12)
+                        failed_statement._free_checked()
+                        assert not retained(), "Successful native free retained failed bindings"
+                    assert run([78, "recovered", "safely"]) == (78, "recovered", "safely")
+                    assert run([90, "different", "latest"]) == (90, "different", "latest")
+            finally:
+                for name, value in originals.items():
+                    pointers[name].value = value
+        """,
+        str(fail_cleanup),
+    )
 
 
 def _roundtrip(cursor, sql, params):
