@@ -812,16 +812,27 @@ jobs:
     displayName: 'Cache pip packages'
 
   - script: |
-      # Single serialized Homebrew transaction. brew holds a global lock, so
-      # installing cmake, docker, and colima together is both faster than three
-      # separate `brew install` calls and lets the next step overlap the Colima
-      # VM boot + SQL setup with the Python build.
-      # No `brew update` here: the hosted macOS runner ships an up-to-date
-      # Homebrew and a full formula re-sync is ~1-3 min of pure setup overhead.
-      # Uninstall the preinstalled CMake first to avoid tap conflicts.
-      brew uninstall cmake --ignore-dependencies || echo "CMake not installed or already removed"
-      brew install cmake docker colima
-    displayName: 'Install build & container tooling (Homebrew)'
+      set -e
+      # Match the native project's minimum; do not rebuild CMake from source on Intel.
+      probe="$AGENT_TEMPDIRECTORY/check-cmake.cmake"
+      echo 'cmake_minimum_required(VERSION 3.15)' > "$probe"
+      if ! cmake -P "$probe"; then
+        tools="$AGENT_TEMPDIRECTORY/cmake-wheel"
+        echo 'cmake==4.5.1 --hash=sha256:0186dbbe478778bf84be5285ae3ed7efdf16cd7956aa10b150b52d3d3846c853' |
+          python -m pip install --only-binary=:all: --no-deps --require-hashes --target "$tools" -r /dev/stdin
+        export PATH="$tools/cmake/data/bin:$PATH"
+        cmake -P "$probe"
+        echo "##vso[task.prependpath]$tools/cmake/data/bin"
+      fi
+      cmake --version
+
+      missing=()
+      docker --version || missing+=(docker)
+      colima version || missing+=(colima)
+      if [ "${#missing[@]}" -gt 0 ]; then
+        brew install "${missing[@]}"
+      fi
+    displayName: 'Prepare CMake, Docker and Colima'
 
   - script: |
       set -e
