@@ -68,14 +68,6 @@ without completing the database checks below.
 
 Release dependency checks also need no database. After building the native
 extension, run `python -m pytest tests/test_000_dependencies.py -v`.
-The wheel tests require setuptools and wheel and build the seven release provider
-targets plus the retained Windows x86 payload in temporary directories. They check
-the extracted wheel layout, target/libc isolation, source hashes and metadata
-licenses, then run the dependency expectations against that layout rather than
-the source payload. These are artifact checks, not foreign-platform runtime
-qualification; ARM64 Windows still needs a native clean-machine runtime run.
-In isolated release-wheel test fixtures without `setup_odbc.py`, the build tests
-skip while `test_000_dependencies.py` checks the installed host wheel.
 
 ### Step 3: Verify Database Connection String
 
