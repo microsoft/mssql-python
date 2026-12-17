@@ -2791,8 +2791,8 @@ jobs:
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
-# Posts the sticky PR coverage comment. It builds and runs no driver code or tests, and it
-# is the only job that receives the GitHub App secrets. Every failure is a warning only.
+# Posts the sticky PR coverage comment using the Azure Pipelines checkout credential.
+# It builds and runs no driver code or tests. Every failure is a warning only.
 - job: CoverageComment
   displayName: 'Post PR coverage comment'
   dependsOn: CodeCoverageReport
@@ -2806,7 +2806,47 @@ jobs:
   - checkout: self
     fetchDepth: 2
     fetchTags: false
-    persistCredentials: false
+    persistCredentials: true
+
+  - bash: |
+      set -euo pipefail
+      umask 077
+      stash="$(Agent.TempDirectory)/coverage-comment-auth"
+      mkdir "$stash"
+      /usr/bin/python3 -I - "$stash/token" <<'PY'
+      import base64
+      import re
+      import subprocess
+      import sys
+      from pathlib import Path
+
+      key = "http.https://github.com/microsoft/mssql-python.extraheader"
+      cmd = ["/usr/bin/git", "config", "--local"]
+      header = subprocess.run(
+          [*cmd, "--get-all", key], capture_output=True, timeout=10
+      )
+      removed = subprocess.run(
+          [*cmd, "--unset-all", key], capture_output=True, timeout=10
+      )
+      if removed.returncode not in (0, 5) or (
+          header.returncode == 0 and removed.returncode != 0
+      ):
+          sys.exit("##vso[task.logissue type=warning]Could not remove the GitHub checkout header.")
+
+      match = re.fullmatch(rb"authorization: *basic ([A-Za-z0-9+/=]+)", header.stdout.strip(), re.I)
+      try:
+          credential = base64.b64decode(match[1], validate=True) if match else b""
+      except ValueError:
+          credential = b""
+      token = re.fullmatch(rb"x-access-token:(ghs_[A-Za-z0-9_]+)", credential)
+      if header.returncode != 0 or not token:
+          print("##vso[task.logissue type=warning]No GitHub checkout token available; skipping coverage comment.")
+      else:
+          with Path(sys.argv[1]).open("xb") as stream:
+              stream.write(token[1])
+      PY
+    displayName: 'Isolate the GitHub checkout token'
+    timeoutInMinutes: 1
 
   - task: UsePythonVersion@0
     inputs:
@@ -2861,6 +2901,8 @@ jobs:
       set -uo pipefail
       BODY="$(Agent.TempDirectory)/coverage-comment/comment.md"
       SCRIPT="$(Agent.TempDirectory)/coverage-comment-post.py"
+      TOKEN_FILE="$(Agent.TempDirectory)/coverage-comment-auth/token"
+      trap 'rm -f -- "$TOKEN_FILE"' EXIT
       if [[ ! -s "$BODY" ]]; then
         echo "No coverage comment was rendered; skipping."
         exit 0
@@ -2871,6 +2913,7 @@ jobs:
       fi
       python -I "$SCRIPT" post \
         --body-file "$BODY" \
+        --token-file "$TOKEN_FILE" \
         --repo "$(Build.Repository.Name)" \
         --pr "$(System.PullRequest.PullRequestNumber)" \
         --build-id "$(Build.BuildId)"
@@ -2878,6 +2921,8 @@ jobs:
     workingDirectory: '$(Agent.TempDirectory)'
     continueOnError: true
     timeoutInMinutes: 5
-    env:
-      GITHUB_APP_ID: $(GITHUB_APP_ID)
-      GITHUB_APP_PRIVATE_KEY: $(GITHUB_APP_PRIVATE_KEY)
+
+  - bash: rm -f -- "$(Agent.TempDirectory)/coverage-comment-auth/token"
+    displayName: 'Remove the temporary checkout token'
+    condition: always()
+    timeoutInMinutes: 1

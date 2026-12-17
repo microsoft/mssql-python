@@ -1,26 +1,24 @@
-"""Render the PR coverage comment and post it as a sticky comment through a GitHub App.
+"""Render and post a sticky PR coverage comment using the Azure Pipelines checkout token.
 
 Used by the CoverageComment job in eng/pipelines/pr-validation-pipeline.yml. The job loads
-this file from the PR's target branch and runs "render" (no secrets) and "post" (GitHub App
-secrets) in separate steps. Coverage reporting is informational: every failure is logged as
+this file from the PR's target branch and runs "render" and "post" in separate steps.
+Only "post" reads the token. Coverage reporting is informational: failures are logged as
 an ADO warning and the script exits 0, so a comment problem never fails PR validation.
 """
 
 import argparse
-import base64
 import json
 import os
 import re
-import subprocess
 import sys
-import tempfile
-import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 MARKER = "<!-- ado-coverage-report -->"
-MARKER_BUILD = re.compile(r"<!-- ado-coverage-build: (\d+) sha: ")
+MARKER_BUILD = re.compile(r"^<!-- ado-coverage-build: (\d+) sha: [0-9a-f]{40} -->$", re.M)
+BOT_LOGIN = "azure-pipelines[bot]"
 API = "https://api.github.com"
 TIMEOUT_SECONDS = 20
 MAX_COMMENT_CHARS = 60000
@@ -161,44 +159,9 @@ def render_comment(coverage_xml, diff_json, diff_markdown, build_url, project, b
     return header + summary + "\n" + footer
 
 
-def load_private_key(raw):
-    key = raw.strip().replace("\\n", "\n")
-    if key.startswith("-----BEGIN"):
-        return key + "\n"
-    # ADO secret fields are single-line, so also accept base64 of the PEM file.
-    try:
-        decoded = base64.b64decode("".join(key.split()), validate=True).decode("ascii").strip()
-    except (ValueError, UnicodeDecodeError):
-        decoded = ""
-    if not decoded.startswith("-----BEGIN"):
-        raise ValueError("GITHUB_APP_PRIVATE_KEY is not a PEM key or a base64-encoded PEM file")
-    return decoded + "\n"
-
-
-def b64url(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def app_jwt(app_id, private_key):
-    now = int(time.time())
-    header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
-    claims = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}).encode())
-    signing_input = f"{header}.{claims}".encode("ascii")
-    with tempfile.NamedTemporaryFile("w", delete=False) as key_file:
-        key_path = key_file.name
-        os.chmod(key_path, 0o600)
-        key_file.write(private_key)
-    try:
-        signature = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", key_path],
-            input=signing_input,
-            capture_output=True,
-            check=True,
-            timeout=TIMEOUT_SECONDS,
-        ).stdout
-    finally:
-        os.remove(key_path)
-    return f"{header}.{claims}.{b64url(signature)}"
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def github(method, path, auth, body=None):
@@ -214,71 +177,45 @@ def github(method, path, auth, body=None):
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=TIMEOUT_SECONDS) as response:
         payload = response.read()
     return json.loads(payload) if payload else None
 
 
-def comment_build_id(comment):
-    match = MARKER_BUILD.search(comment.get("body") or "")
-    return int(match.group(1)) if match else 0
-
-
-def post_sticky_comment(repo, pr_number, body, build_id, app_id, private_key):
-    owner, name = repo.split("/", 1)
-    jwt_auth = "Bearer " + app_jwt(app_id, private_key)
-    bot_login = github("GET", "/app", jwt_auth)["slug"] + "[bot]"
-    installation = github("GET", f"/repos/{owner}/{name}/installation", jwt_auth)["id"]
-    token = github(
-        "POST",
-        f"/app/installations/{installation}/access_tokens",
-        jwt_auth,
-        {"repositories": [name], "permissions": {"pull_requests": "write"}},
-    )["token"]
-    auth = "token " + token
-    try:
-        matches = []
-        page = 1
-        while True:
-            comments = github(
-                "GET", f"/repos/{repo}/issues/{pr_number}/comments?per_page=100&page={page}", auth
-            )
-            matches += [
-                c
-                for c in comments
-                if MARKER in (c.get("body") or "")
-                and (c.get("user") or {}).get("login") == bot_login
-            ]
-            if len(comments) < 100:
-                break
-            page += 1
-        if not matches:
-            created = github(
-                "POST", f"/repos/{repo}/issues/{pr_number}/comments", auth, {"body": body}
-            )
-            log(f"Created coverage comment {created['html_url']}")
-            return
-        matches.sort(key=lambda c: (c["created_at"], c["id"]))
-        newest_build = max(comment_build_id(c) for c in matches)
-        if newest_build > build_id:
-            log(f"Coverage comment is from newer build {newest_build}; not updating for {build_id}.")
-            return
-        keep, duplicates = matches[0], matches[1:]
-        github("PATCH", f"/repos/{repo}/issues/comments/{keep['id']}", auth, {"body": body})
-        log(f"Updated coverage comment {keep['html_url']}")
-        for duplicate in duplicates:
-            github("DELETE", f"/repos/{repo}/issues/comments/{duplicate['id']}", auth)
-            log(f"Deleted duplicate coverage comment {duplicate['id']}")
-    finally:
-        try:
-            github("DELETE", "/installation/token", auth)
-        except (urllib.error.URLError, OSError):
-            pass
-
-
-def configured(value):
-    # An undefined ADO variable reaches env as its literal macro text, such as $(NAME).
-    return bool(value) and not value.startswith("$(")
+def post_sticky_comment(repo, pr_number, body, build_id, token):
+    auth = "Bearer " + token
+    matches = []
+    page = 1
+    while True:
+        comments = github(
+            "GET", f"/repos/{repo}/issues/{pr_number}/comments?per_page=100&page={page}", auth
+        )
+        for comment in comments:
+            text = comment.get("body") or ""
+            if not text.startswith(MARKER + "\n") or comment["user"]["login"] != BOT_LOGIN:
+                continue
+            metadata = MARKER_BUILD.match(text, len(MARKER) + 1)
+            if metadata:
+                matches.append((comment, int(metadata[1])))
+        if len(comments) < 100:
+            break
+        page += 1
+    if not matches:
+        created = github("POST", f"/repos/{repo}/issues/{pr_number}/comments", auth, {"body": body})
+        log(f"Created coverage comment {created['html_url']}")
+        return
+    newest_build = max(previous_build for _, previous_build in matches)
+    if newest_build > build_id:
+        log(f"Coverage comment is from newer build {newest_build}; not updating for {build_id}.")
+        return
+    keep, *duplicates = sorted(
+        (comment for comment, _ in matches), key=lambda c: (c["created_at"], c["id"])
+    )
+    github("PATCH", f"/repos/{repo}/issues/comments/{keep['id']}", auth, {"body": body})
+    log(f"Updated coverage comment {keep['html_url']}")
+    for duplicate in duplicates:
+        github("DELETE", f"/repos/{repo}/issues/comments/{duplicate['id']}", auth)
+        log(f"Deleted duplicate coverage comment {duplicate['id']}")
 
 
 def render(args):
@@ -302,23 +239,24 @@ def render(args):
 
 
 def post(args):
-    app_id = os.environ.get("GITHUB_APP_ID", "")
-    raw_key = os.environ.get("GITHUB_APP_PRIVATE_KEY", "")
-    if not configured(app_id) or not configured(raw_key):
-        warn("GITHUB_APP_ID or GITHUB_APP_PRIVATE_KEY is not configured; skipping coverage comment.")
+    try:
+        token_file = Path(args.token_file)
+        token = token_file.read_text(encoding="ascii")
+        token_file.unlink()
+    except (OSError, UnicodeError):
+        warn("No readable GitHub checkout token; skipping coverage comment.")
+        return 0
+    if not re.fullmatch(r"ghs_[A-Za-z0-9_]+", token):
+        warn("Unexpected GitHub checkout token format; skipping coverage comment.")
         return 0
     try:
         with open(args.body_file, encoding="utf-8") as stream:
             body = stream.read()
-        post_sticky_comment(
-            args.repo, args.pr, body, args.build_id, app_id, load_private_key(raw_key)
-        )
+        post_sticky_comment(args.repo, args.pr, body, args.build_id, token)
     except urllib.error.HTTPError as error:
         warn(f"GitHub API {error.code} for {error.url}; coverage comment not posted.")
     except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as error:
         warn(f"Coverage comment not posted: {type(error).__name__}: {error}")
-    except subprocess.SubprocessError:
-        warn("Could not sign the GitHub App JWT; check GITHUB_APP_PRIVATE_KEY.")
     return 0
 
 
@@ -339,6 +277,7 @@ def main():
 
     post_cmd = commands.add_parser("post", help="Create or update the sticky PR comment")
     post_cmd.add_argument("--body-file", required=True)
+    post_cmd.add_argument("--token-file", required=True)
     post_cmd.add_argument("--repo", required=True, help="owner/name")
     post_cmd.add_argument("--pr", type=int, required=True)
     post_cmd.add_argument("--build-id", type=int, required=True)
