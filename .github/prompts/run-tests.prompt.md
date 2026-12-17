@@ -66,6 +66,9 @@ The typing harness checks only `mssql_python` source/stub files, not `tests` or
 extension, run `python -m pytest tests/test_typing.py -m typing -v`
 without completing the database checks below.
 
+Release dependency checks also need no database. After building the native
+extension, run `python -m pytest tests/test_000_dependencies.py -v`.
+
 ### Step 3: Verify Database Connection String
 
 ```bash
