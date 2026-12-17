@@ -165,7 +165,13 @@ def load_private_key(raw):
     if key.startswith("-----BEGIN"):
         return key + "\n"
     # ADO secret fields are single-line, so also accept base64 of the PEM file.
-    return base64.b64decode("".join(key.split()), validate=True).decode("ascii").strip() + "\n"
+    try:
+        decoded = base64.b64decode("".join(key.split()), validate=True).decode("ascii").strip()
+    except (ValueError, UnicodeDecodeError):
+        decoded = ""
+    if not decoded.startswith("-----BEGIN"):
+        raise ValueError("GITHUB_APP_PRIVATE_KEY is not a PEM key or a base64-encoded PEM file")
+    return decoded + "\n"
 
 
 def b64url(data):
