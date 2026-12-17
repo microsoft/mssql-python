@@ -46,7 +46,7 @@ PyBind11 provides:
 - **Multi-Statement Result Navigation** - Add `skip_non_query_results=True` to synchronous connection and cursor `execute()`, with consumed completion counts in `cursor.skipped_rowcounts`; default navigation and subsequent `nextset()` behavior remain unchanged (#944).
 - **Lower Fetch Memory Usage** - Reduce resident memory for wide bounded text buffers in `fetchall()` and defer optional initialization. The existing fetch buffer budget is also included in this release's source; virtual capacity and LOB behavior are unchanged (#933, #919).
 - **Repeated Parameter Binding Reuse** - Reuse compatible statement-owned native buffers and bindings across repeated `execute()` calls, including mixed scalar and NULL parameters, while preserving per-execution validation and fallback paths (#952, #956).
-- **Vector Bulk Copy and Arrow** - Support FLOAT32/FLOAT16 vector row bulk copy and Arrow reads/writes, preserving dimensions and base-type metadata; compatible server, ODBC, and Rust runtime capabilities are required (#903).
+- **Native vector support (FLOAT32 and FLOAT16)** - mssql-python now supports SQL Server's VECTOR data type, with both FLOAT32 and FLOAT16 base types. It is opt-in: set `VectorTypeSupport="v1"` (FLOAT32 only) or `"v2"` (FLOAT32 and FLOAT16) on the connection. The default stays off, so existing apps behave exactly as before (#903).
 
 ### Bug Fixes
 
