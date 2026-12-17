@@ -9,7 +9,7 @@ Warning:
 import asyncio
 import math
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from contextlib import suppress
 from types import TracebackType
 from typing import Any, Optional, Protocol, TYPE_CHECKING
@@ -20,7 +20,11 @@ if TYPE_CHECKING:
 
 from ..logging import logger
 from ._native import load_py_core
-from ._connection_context import build_async_connection_context
+from ._connection_context import (
+    build_async_connection_context,
+    decode_access_token_attrs,
+    reject_access_token_conflicts,
+)
 from .async_cursor import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
 from .exception_translator import (
     DataError,
@@ -127,6 +131,7 @@ class _AsyncConnection:
         acquire_timeout: int | float | None = None,
         isolation_level: str | None = None,
         managed_identity_tenant: str | None = None,
+        attrs_before: Optional[Mapping[int, bytes | bytearray]] = None,
     ) -> "_AsyncConnection":
         """Establish a direct or pooled async connection.
 
@@ -141,6 +146,20 @@ class _AsyncConnection:
         opens a new one, and no other identity is tried. It cannot be combined
         with ``managed_identity_tenant``. Older runtimes reject the combination
         with ``InterfaceError`` before calling the provider.
+
+        ``attrs_before`` accepts only ``SQL_COPT_SS_ACCESS_TOKEN`` (1256) for
+        async connections; any other key raises ``InterfaceError`` rather than
+        being ignored. Its value follows the sync contract: ``bytes`` or
+        ``bytearray`` with a four-byte little-endian payload length followed by
+        the UTF-16LE token. A non-binary value raises ``InterfaceError`` and a
+        malformed structure raises ``OperationalError``, both before any I/O.
+        The structure is decoded once here into the plain token py-core sends.
+        The raw token must be the only authentication source (no Authentication,
+        UID, PWD, Trusted_Connection=Yes, ``token_provider`` or
+        ``managed_identity_tenant``). It works without a pool; with ``pool`` and a
+        native runtime advertising ``_ASYNC_POOL_RAW_TOKEN_VERSION``, its exact
+        token keys the pool with unknown expiry and no refresh promise. Older
+        runtimes reject a pooled raw token with ``InterfaceError`` before I/O.
 
         ``pool`` borrows a reset SQL-password session from an internal
         ``_AsyncPool``. A native runtime exposing the
@@ -193,7 +212,17 @@ class _AsyncConnection:
             ),
         )
         with translate_py_core_exceptions():
-            client_context_dict = build_async_connection_context(connection_str, timeout)
+            access_token = decode_access_token_attrs(attrs_before)
+            client_context_dict = build_async_connection_context(
+                connection_str, timeout, access_token_supplied=access_token is not None
+            )
+            if access_token is not None:
+                reject_access_token_conflicts(
+                    client_context_dict,
+                    token_provider=token_provider,
+                    managed_identity_tenant=managed_identity_tenant,
+                )
+                client_context_dict["access_token"] = access_token
             py_core = load_py_core()
             native_options: dict[str, Any] = {"token_provider": token_provider}
             deadline: float | None = None
