@@ -10,9 +10,11 @@ and actual byte length are unchanged. Values are still validated and converted
 on every call. Equal-length text and binary buffers are updated in place; changing
 an actual length requires rebinding even with a fixed `setinputsizes` declaration.
 
-Reuse is limited to inline text/binary and integer, boolean, and floating-point
+Reuse is limited to input NULLs, inline text/binary and integer, boolean, and floating-point
 inputs, with at most 2,100 parameters and 8,000 bytes per text/binary value.
-A statement containing NULL, DAE, UDT, TVP, native JSON, or complex native types uses the
+A NULL's SQL type is still resolved before reuse; changing its declaration or
+switching between NULL and a non-NULL value invalidates the previous signature.
+A statement containing DAE, UDT, TVP, native JSON, or complex native types uses the
 existing binding path. The cache adds no Python ownership or connection-teardown
 policy; buffers retain the existing statement-owned reset/free/error lifetimes.
 Profiling-enabled tests in `tests/test_042_execute_param_rebind.py` assert actual
