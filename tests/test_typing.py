@@ -145,9 +145,18 @@ class AwaitableCredential:
 async def connect(native: type[AsyncCoreConnection], pool: AsyncCorePool) -> None:
     for provider in (Credential(), AwaitableCredential(), DefaultAzureCredential()):
         credential: AsyncTokenProvider = provider
-        await _AsyncConnection.connect("Server=localhost", token_provider=credential)
-        await native.connect({"server": "localhost"}, token_provider=credential)
-    await native.connect({"server": "localhost"}, pool=pool, entra_tenant="tenant")
+        await _AsyncConnection.connect(
+            "Server=localhost", token_provider=credential  # DevSkim: ignore DS162092
+        )
+        await native.connect(
+            {"server": "localhost"},  # DevSkim: ignore DS162092
+            token_provider=credential,
+        )
+    await native.connect(
+        {"server": "localhost"},  # DevSkim: ignore DS162092
+        pool=pool,
+        entra_tenant="tenant",
+    )
 """,
         encoding="utf-8",
     )
