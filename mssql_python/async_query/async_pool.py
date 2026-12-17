@@ -12,11 +12,28 @@ Scope:
     ``managed_identity_tenant``; the server's authority must match that tenant
     before any credential is used, and each physical login acquires its own
     token. Trusted_Connection=Yes, other Entra modes (including system-assigned
-    managed identity), ``token_provider`` and a nonzero ConnectRetryCount are
-    rejected with ``InterfaceError`` before any I/O. Pooled connections have
-    transparent session recovery disabled; an omitted ConnectRetryCount is
-    treated as zero. ``mssql_python.pooling(...)`` controls only the sync pool,
+    managed identity) and ``token_provider`` are rejected with ``InterfaceError``
+    before any I/O. ``mssql_python.pooling(...)`` controls only the sync pool,
     and this pool does not change sync behavior.
+
+Recovery:
+    With a native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION``, a borrowed
+    connection recovers transparently from a broken session, like a direct async
+    connection. ConnectRetryCount (0-255, default 1; zero disables recovery) is
+    the total number of reconnection attempts, ConnectRetryInterval (1-60
+    seconds, default 10) the wait between them; other values raise
+    ``InterfaceError`` before any I/O. Recovery happens only before a request is
+    sent, and never inside an open transaction or with unread results. It keeps
+    the connection's pool slot, may change the server session (and SPID) and
+    prepares statements again. A request that may have reached the server is
+    never replayed: its error is raised instead. When recovery fails, is refused
+    or is interrupted, the connection becomes unusable (``InterfaceError``) and
+    ``close()`` discards it, releasing its slot. The query timeout covers
+    recovery and execution together, and cancellation stops recovery and raises
+    ``CancelledError``. Managed identity recovery acquires its token through a
+    new credential on the caller's event loop. Pooling runtimes without that
+    attribute reject a nonzero ConnectRetryCount and treat an omitted one as
+    zero.
 
 Ownership:
     Create the pool inside a running event loop. It is bound to that loop and to

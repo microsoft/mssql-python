@@ -142,7 +142,10 @@ class _AsyncConnection:
         ``UID`` is its client ID and ``managed_identity_tenant`` is the trusted
         tenant. The committed ``0.5.0`` native pin predates this support. That
         mode requires a ``pool``; other Entra modes remain unpooled
-        and are rejected when a pool is supplied.
+        and are rejected when a pool is supplied. A native runtime exposing
+        ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a borrowed session like a
+        direct one, under ConnectRetryCount and ConnectRetryInterval; older
+        pooling runtimes reject a nonzero ConnectRetryCount.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
