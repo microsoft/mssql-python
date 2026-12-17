@@ -422,15 +422,30 @@ def _native_pools_managed_identity():
     return "managed_identity_tenant" in (getattr(connect, "__text_signature__", None) or "")
 
 
+def _native_pools_service_principal():
+    try:
+        connect = load_py_core().PyAsyncConnection.connect
+    except ImportError:
+        return False
+    return "entra_tenant" in (getattr(connect, "__text_signature__", None) or "")
+
+
 # The release build tests the committed native pin, which can predate pooled identity.
 requires_pooled_identity = pytest.mark.skipif(
     not _native_pools_managed_identity(),
     reason="installed mssql-python-rs predates pooled managed identity",
 )
+requires_pooled_service_principal = pytest.mark.skipif(
+    not _native_pools_service_principal(),
+    reason="installed mssql-python-rs predates pooled service principal",
+)
 
 MI_CLIENT_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_MI_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
-MI_TENANT = "test-tenant"
+ENTRA_TENANT = "test-tenant"
+MI_TENANT = ENTRA_TENANT
+SERVICE_PRINCIPAL_ID = "31111111-2222-4333-8444-555555555555"
+OTHER_SERVICE_PRINCIPAL_ID = "41111111-2222-4333-8444-555555555555"
 
 
 @pytest.fixture
@@ -454,6 +469,144 @@ def _identity_pool(**overrides):
     options = dict(acquire_timeout=10, cleanup_timeout=10, shutdown_timeout=10, max_size=1)
     options.update(overrides)
     return _AsyncPool(**options)
+
+
+def _service_principal(
+    connection_string,
+    client_id=SERVICE_PRINCIPAL_ID,
+    credential="dummy-secret",
+):
+    return (
+        connection_string
+        + ";Authentication=ActiveDirectoryServicePrincipal;UID="
+        + client_id
+        + ";PWD="
+        + credential
+    )
+
+
+@requires_pooled_service_principal
+async def test_pooled_service_principal_hit_reuses_session_without_a_token(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        for _ in range(2):
+            connection = await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _service_principal(connection_string),
+                    autocommit=True,
+                    pool=pool,
+                    entra_tenant=ENTRA_TENANT,
+                ),
+                10,
+            )
+            await asyncio.wait_for(assert_query(connection), 5)
+            await connection.close()
+
+    assert pooled_identity.connection_count() == 1
+    assert len(credentials.instances) == 1
+    credential = credentials.instances[0]
+    assert credential.name == "ClientSecretCredential"
+    assert credential.options == {
+        "tenant_id": ENTRA_TENANT,
+        "client_id": SERVICE_PRINCIPAL_ID,
+        "client_secret": "dummy-secret",
+        "authority": "login.microsoftonline.com",
+    }
+    assert credential.scopes == ["https://database.windows.net/.default"]
+    assert credential.close_calls == 1
+
+
+@requires_pooled_service_principal
+async def test_pooled_service_principal_partitions_client_and_credential(
+    connection_string, pooled_identity, credentials
+):
+    variants = [
+        _service_principal(connection_string),
+        _service_principal(connection_string, credential="secret123"),
+        _service_principal(connection_string, client_id=OTHER_SERVICE_PRINCIPAL_ID),
+    ]
+    async with _identity_pool() as pool:
+        for value in variants:
+            connection = await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    value,
+                    pool=pool,
+                    entra_tenant=ENTRA_TENANT,
+                ),
+                10,
+            )
+            await connection.close()
+
+    assert pooled_identity.connection_count() == 3
+    assert len(credentials.instances) == 3
+    assert all(credential.close_calls == 1 for credential in credentials.instances)
+
+
+@requires_pooled_service_principal
+async def test_pooled_service_principal_rejects_untrusted_server_tenant(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        with pytest.raises(OperationalError):
+            await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _service_principal(connection_string),
+                    pool=pool,
+                    entra_tenant="other-tenant",
+                ),
+                10,
+            )
+
+    assert not credentials.instances
+    assert pooled_identity.get_last_access_token() is None
+
+
+@requires_pooled_service_principal
+async def test_pooled_service_principal_warm_pool_isolates_tenants(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        first = await _AsyncConnection.connect(
+            _service_principal(connection_string),
+            autocommit=True,
+            pool=pool,
+            entra_tenant=ENTRA_TENANT,
+        )
+        await first.close()
+        credential = credentials.instances[0]
+        assert pooled_identity.connection_count() == 1
+        assert pooled_identity.get_last_access_token() == credential.token
+
+        with pytest.raises(OperationalError) as rejected:
+            await _AsyncConnection.connect(
+                _service_principal(connection_string),
+                autocommit=True,
+                pool=pool,
+                entra_tenant="other-tenant",
+            )
+        assert "Entra authority tenant changed" in "".join(
+            traceback.format_exception(rejected.value)
+        )
+        assert pooled_identity.connection_count() == 2
+        assert len(credentials.instances) == 1
+        assert credential.scopes == ["https://database.windows.net/.default"]
+        assert credential.close_calls == 1
+        assert pooled_identity.get_last_access_token() is None
+
+        same_tenant = await _AsyncConnection.connect(
+            _service_principal(connection_string),
+            autocommit=True,
+            pool=pool,
+            entra_tenant=ENTRA_TENANT,
+        )
+        await assert_query(same_tenant)
+        await same_tenant.close()
+        assert pooled_identity.connection_count() == 2
+        assert len(credentials.instances) == 1
+        assert credential.scopes == ["https://database.windows.net/.default"]
+        assert credential.close_calls == 1
+        assert pooled_identity.has_received_token(credential.token)
 
 
 @requires_pooled_identity
@@ -979,3 +1132,287 @@ async def test_pooled_token_provider_idle_session_keeps_no_provider_reference(
         replacement = await _pooled_provider_connect(connection_string, pool, replacement_provider)
         await replacement.close()
     assert pooled_provider_server.connection_count() == 1
+
+
+# Pooled ActiveDirectoryDefault through the internal async pool. The driver owns one
+# DefaultAzureCredential per connect; the exact token it resolves keys the pool.
+
+
+def _native_pools_default():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_DEFAULT_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
+# The entra_tenant signature predates pooled Default, so support is advertised by a
+# module attribute.
+requires_pooled_default = pytest.mark.skipif(
+    not _native_pools_default(),
+    reason="installed mssql-python-rs predates pooled ActiveDirectoryDefault",
+)
+
+DEFAULT_TOKEN = "pooled-default-wrapper-token"
+
+
+@pytest.fixture
+def pooled_default(fedauth_server, credentials):
+    if not hasattr(fedauth_server, "set_reset_connection_ack"):
+        pytest.skip("mock server predates pooled session reset")
+    fedauth_server.set_reset_connection_ack(True)
+
+    async def token(_credential):
+        return SimpleNamespace(token=DEFAULT_TOKEN, expires_on=int(time.time()) + 3600)
+
+    credentials.get_hook = token
+    return fedauth_server
+
+
+def _default(connection_string):
+    return connection_string + ";Authentication=ActiveDirectoryDefault"
+
+
+async def _pooled_default_connect(connection_string, pool, **kwargs):
+    kwargs.setdefault("entra_tenant", ENTRA_TENANT)
+    return await asyncio.wait_for(
+        _AsyncConnection.connect(_default(connection_string), autocommit=True, pool=pool, **kwargs),
+        10,
+    )
+
+
+def _assert_each_default_credential_closed_once(credentials):
+    assert credentials.instances
+    for credential in credentials.instances:
+        assert credential.name == "DefaultAzureCredential"
+        assert credential.options == {"authority": "login.microsoftonline.com"}
+        assert credential.close_calls == 1
+        assert credential.closed.is_set()
+
+
+@requires_pooled_default
+async def test_pooled_default_reuses_session_for_the_same_token(
+    connection_string, pooled_default, credentials
+):
+    async with _identity_pool() as pool:
+        for caller in ("first", "hit", "second-hit"):
+            credentials.identity.set(caller)
+            connection = await _pooled_default_connect(connection_string, pool)
+            await asyncio.wait_for(assert_query(connection), 5)
+            await connection.close()
+
+    assert pooled_default.connection_count() == 1
+    assert pooled_default.get_last_access_token() == DEFAULT_TOKEN
+    assert len(credentials.instances) == 3
+    for credential, caller in zip(credentials.instances, ("first", "hit", "second-hit")):
+        assert credential.scopes == [SQL_SCOPE]
+        # The trusted tenant is requested before lookup instead of FEDAUTHINFO.
+        assert credential.token_options == [{"tenant_id": ENTRA_TENANT}]
+        assert credential.identities == [caller]
+    _assert_each_default_credential_closed_once(credentials)
+
+
+@requires_pooled_default
+async def test_pooled_default_rotation_never_reuses_another_tokens_session(
+    connection_string, pooled_default, credentials
+):
+    async def rotate(credential):
+        index = credentials.instances.index(credential)
+        token = ("first", "second", "second")[index]
+        return SimpleNamespace(token=f"{DEFAULT_TOKEN}-{token}", expires_on=int(time.time()) + 3600)
+
+    credentials.get_hook = rotate
+    async with _identity_pool() as pool:
+        for _ in range(3):
+            connection = await _pooled_default_connect(connection_string, pool)
+            await asyncio.wait_for(assert_query(connection), 5)
+            await connection.close()
+
+    assert pooled_default.connection_count() == 2
+    assert pooled_default.has_received_token(f"{DEFAULT_TOKEN}-first")
+    assert pooled_default.get_last_access_token() == f"{DEFAULT_TOKEN}-second"
+    _assert_each_default_credential_closed_once(credentials)
+
+
+@requires_pooled_default
+async def test_pooled_default_inside_refresh_margin_fails_closed(
+    connection_string, pooled_default, credentials
+):
+    async def near_expiry(_credential):
+        return SimpleNamespace(token=DEFAULT_TOKEN, expires_on=int(time.time()) + 60)
+
+    credentials.get_hook = near_expiry
+    async with _identity_pool() as pool:
+        with pytest.raises(OperationalError) as caught:
+            await _pooled_default_connect(connection_string, pool)
+    assert caught.value.pool_reason == "TokenExpired"
+    assert DEFAULT_TOKEN not in "".join(traceback.format_exception(caught.value))
+    assert pooled_default.connection_count() == 0
+    _assert_each_default_credential_closed_once(credentials)
+
+
+@requires_pooled_default
+@pytest.mark.parametrize("failure", ("token", "close"))
+async def test_pooled_default_redacts_credential_failures_without_fallback(
+    connection_string, pooled_default, credentials, driver_log, failure
+):
+    async def fail_token(_credential):
+        _raise_private_failure("pooled-default")
+
+    async def fail_close(_credential):
+        _raise_private_failure("pooled-default")
+
+    if failure == "token":
+        credentials.get_hook = fail_token
+    else:
+        credentials.close_hook = fail_close
+    async with _identity_pool() as pool:
+        with pytest.raises(OperationalError) as caught:
+            await _pooled_default_connect(
+                connection_string, pool, python_logger=driver_logging.logger
+            )
+        rendered = "".join(traceback.format_exception(caught.value))
+        for sentinel in (
+            "private-pooled-default-inner-diagnostic",
+            "private-pooled-default-outer-diagnostic",
+            "private-pooled-default-note",
+            DEFAULT_TOKEN,
+        ):
+            assert sentinel not in rendered
+            assert sentinel not in driver_log.text
+        assert "Async exception translation" in driver_log.text
+        assert pooled_default.connection_count() == 0
+
+        # max_size=1: the failed connect released its capacity.
+        async def token(_credential):
+            return SimpleNamespace(token=DEFAULT_TOKEN, expires_on=int(time.time()) + 3600)
+
+        credentials.get_hook = token
+        credentials.close_hook = None
+        replacement = await _pooled_default_connect(connection_string, pool)
+        await assert_query(replacement)
+        await replacement.close()
+    assert len(credentials.instances) == 2
+    _assert_each_default_credential_closed_once(credentials)
+    assert pooled_default.get_last_access_token() == DEFAULT_TOKEN
+
+
+@requires_pooled_default
+@pytest.mark.parametrize("interrupt", ("cancel", "native-timeout", "wrapper-timeout"))
+async def test_pooled_default_interrupt_discards_late_token_and_restores_capacity(
+    connection_string, pooled_default, credentials, monkeypatch, interrupt
+):
+    async def late(credential):
+        if credentials.instances.index(credential) > 0:
+            return SimpleNamespace(token=DEFAULT_TOKEN, expires_on=int(time.time()) + 3600)
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            # A suppressed cancellation still cannot publish this token.
+            return SimpleNamespace(
+                token=DEFAULT_TOKEN + "-late", expires_on=int(time.time()) + 3600
+            )
+
+    credentials.get_hook = late
+    if interrupt != "cancel":
+        native_connect = load_py_core().PyAsyncConnection.connect
+
+        def connect_with_native_budget(*args, **kwargs):
+            # Make exactly one layer's deadline fire first.
+            kwargs["acquire_timeout"] = 30 if interrupt == "wrapper-timeout" else 0.5
+            return native_connect(*args, **kwargs)
+
+        # The wrapper reads the signature to detect entra_tenant support.
+        connect_with_native_budget.__text_signature__ = native_connect.__text_signature__
+        backend = SimpleNamespace(
+            PyAsyncConnection=SimpleNamespace(connect=connect_with_native_budget)
+        )
+        monkeypatch.setattr(
+            "mssql_python.async_query.async_connection.load_py_core", lambda: backend
+        )
+    async with _identity_pool() as pool:
+        connect = asyncio.create_task(
+            _AsyncConnection.connect(
+                _default(connection_string),
+                autocommit=True,
+                pool=pool,
+                entra_tenant=ENTRA_TENANT,
+                acquire_timeout=None if interrupt == "cancel" else 1,
+            )
+        )
+        await asyncio.wait_for(credentials.started.wait(), 5)
+        if interrupt == "cancel":
+            connect.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connect
+        else:
+            with pytest.raises(OperationalError) as caught:
+                await asyncio.wait_for(connect, 5)
+            assert caught.value.pool_reason == "AcquireTimeout"
+            native_stage = "ResolveToken" in str(caught.value)
+            assert native_stage == (interrupt == "native-timeout")
+        await asyncio.wait_for(credentials.instances[0].closed.wait(), 5)
+
+        replacement = await _pooled_default_connect(connection_string, pool)
+        await assert_query(replacement)
+        await replacement.close()
+    assert not pooled_default.has_received_token(DEFAULT_TOKEN + "-late")
+    assert pooled_default.get_last_access_token() == DEFAULT_TOKEN
+    assert pooled_default.connection_count() == 1
+    assert len(credentials.instances) == 2
+    _assert_each_default_credential_closed_once(credentials)
+
+
+@requires_pooled_default
+async def test_pooled_default_idle_session_keeps_no_credential_reference(
+    connection_string, pooled_default, credentials
+):
+    async with _identity_pool() as pool:
+        connection = await _pooled_default_connect(connection_string, pool)
+        await connection.close()
+        reference = weakref.ref(credentials.instances[0])
+        credentials.instances.clear()
+        del connection
+        for _ in range(20):
+            gc.collect()
+            if reference() is None:
+                break
+            await asyncio.sleep(0)
+        assert reference() is None
+
+        replacement = await _pooled_default_connect(connection_string, pool)
+        await replacement.close()
+    assert pooled_default.connection_count() == 1
+    _assert_each_default_credential_closed_once(credentials)
+
+
+@requires_pooled_default
+async def test_pooled_default_close_waits_for_credential_cleanup(
+    connection_string, pooled_default, credentials
+):
+    closing = asyncio.Event()
+    release_close = asyncio.Event()
+
+    async def stalled(_credential):
+        await asyncio.Future()
+
+    async def close(_credential):
+        closing.set()
+        await release_close.wait()
+
+    credentials.get_hook = stalled
+    credentials.close_hook = close
+    pool = _identity_pool(shutdown_timeout=2)
+    connect = asyncio.create_task(_pooled_default_connect(connection_string, pool))
+    await asyncio.wait_for(credentials.started.wait(), 5)
+    connect.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connect
+    await asyncio.wait_for(closing.wait(), 5)
+    shutdown = asyncio.create_task(pool.aclose())
+    await asyncio.sleep(0.3)
+    assert not shutdown.done()
+    release_close.set()
+    await asyncio.wait_for(shutdown, 5)
+    _assert_each_default_credential_closed_once(credentials)
+    assert pooled_default.connection_count() == 0

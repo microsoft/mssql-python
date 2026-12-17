@@ -15,7 +15,14 @@ from uuid import uuid4
 
 import pytest
 
-from mssql_python import DatabaseError, Error, InterfaceError, OperationalError, connect
+from mssql_python import (
+    DatabaseError,
+    Error,
+    InterfaceError,
+    NotSupportedError,
+    OperationalError,
+    connect,
+)
 from mssql_python.helpers import _PYCORE_CONNECTION_KEY_MAP
 from mssql_python.connection_string_builder import _ConnectionStringBuilder
 from mssql_python.connection_string_parser import _ConnectionStringParser
@@ -48,6 +55,14 @@ def _native_pools_token_provider():
     return type(version) is int and version >= 1
 
 
+def _native_pools_default():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_DEFAULT_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
 # PR validation runs the latest native nightly; released runtimes before the
 # native pool skip these until the dependency pin moves forward.
 requires_native_pool = pytest.mark.skipif(
@@ -63,6 +78,12 @@ requires_pooled_identity = pytest.mark.skipif(
 requires_pooled_token_provider = pytest.mark.skipif(
     not _native_pools_token_provider(),
     reason="installed mssql-python-rs predates pooled token providers",
+)
+# The entra_tenant signature predates pooled ActiveDirectoryDefault, so its support
+# is advertised by a module attribute.
+requires_pooled_default = pytest.mark.skipif(
+    not _native_pools_default(),
+    reason="installed mssql-python-rs predates pooled ActiveDirectoryDefault",
 )
 
 
@@ -163,25 +184,119 @@ async def test_pooled_connect_forwards_native_pool_and_remaining_deadline():
 
 
 @pytest.mark.asyncio
-async def test_pooled_connect_forwards_managed_identity_tenant():
+@pytest.mark.parametrize(
+    ("entra_tenant", "managed_identity_tenant"),
+    (
+        (None, "legacy-tenant"),
+        ("preferred-tenant", None),
+        ("shared-tenant", "shared-tenant"),
+        ("preferred-tenant", "legacy-tenant"),
+        ("", None),
+    ),
+    ids=("managed-only", "entra-only", "both-equal", "both-different", "empty-entra"),
+)
+async def test_connect_forwards_tenant_inputs_unchanged(entra_tenant, managed_identity_tenant):
     native_connect = AsyncMock(return_value=Mock())
+    native_connect.__text_signature__ = (
+        "($type, client_context_dict, python_logger=None, autocommit=False, "
+        "*, entra_tenant=None, managed_identity_tenant=None)"
+    )
     backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
     pool = object.__new__(_AsyncPool)
-    pool._native_pool = FakeNativePool()
+    native_pool = FakeNativePool()
+    pool._native_pool = native_pool
     pool._acquire_timeout = 10.0
+
+    tenant_options = {}
+    if entra_tenant is not None:
+        tenant_options["entra_tenant"] = entra_tenant
+    if managed_identity_tenant is not None:
+        tenant_options["managed_identity_tenant"] = managed_identity_tenant
+
+    with (
+        patch(
+            "mssql_python.async_query.async_connection.load_py_core",
+            return_value=backend,
+        ),
+        patch(
+            "mssql_python.async_query.async_connection._monotonic",
+            side_effect=(100.0, 101.0, 102.0, 103.0),
+        ),
+    ):
+        await _AsyncConnection.connect(
+            "Server=test-server.example.invalid",
+            pool=pool,
+            **tenant_options,
+        )
+
+    native_connect.assert_awaited_once_with(
+        {
+            "server": "test-server.example.invalid",
+            "application_name": "MSSQL-Python",
+        },
+        python_logger=None,
+        autocommit=False,
+        token_provider=None,
+        pool=native_pool,
+        acquire_timeout=9.0,
+        **tenant_options,
+    )
+
+
+@pytest.mark.asyncio
+async def test_poolless_entra_tenant_reaches_native_interface_validation():
+    native_error = load_py_core().InterfaceError("Invalid or unsupported pooled connection options")
+    native_connect = AsyncMock(side_effect=native_error)
+    native_connect.__text_signature__ = (
+        "($type, client_context_dict, python_logger=None, autocommit=False, *, entra_tenant=None)"
+    )
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
 
     with patch(
         "mssql_python.async_query.async_connection.load_py_core",
         return_value=backend,
     ):
-        await _AsyncConnection.connect(
-            "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI;"
-            "UID=11111111-2222-3333-4444-555555555555",
-            pool=pool,
-            managed_identity_tenant="trusted-tenant",
-        )
+        with pytest.raises(InterfaceError) as caught:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                entra_tenant="preferred-tenant",
+            )
 
-    assert native_connect.await_args.kwargs["managed_identity_tenant"] == "trusted-tenant"
+    assert caught.value.__cause__ is native_error
+    assert caught.value.ddbc_error == str(native_error)
+    native_connect.assert_awaited_once_with(
+        {
+            "server": "test-server.example.invalid",
+            "application_name": "MSSQL-Python",
+        },
+        python_logger=None,
+        autocommit=False,
+        token_provider=None,
+        entra_tenant="preferred-tenant",
+    )
+
+
+@pytest.mark.asyncio
+async def test_entra_tenant_rejects_older_native_before_raw_type_error():
+    native_connect = AsyncMock(side_effect=TypeError("unexpected keyword argument 'entra_tenant'"))
+    native_connect.__text_signature__ = (
+        "($type, client_context_dict, python_logger=None, autocommit=False, "
+        "*, managed_identity_tenant=None)"
+    )
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        with pytest.raises(NotSupportedError, match="runtime supporting entra_tenant") as caught:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                entra_tenant="preferred-tenant",
+            )
+
+    assert caught.value.__cause__ is None
+    native_connect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1450,6 +1565,98 @@ async def test_pooled_token_provider_rejects_invalid_combinations_before_io(
         else:
             connected.close()
             pytest.fail("invalid pooled token provider configuration opened a socket")
+        constructed.assert_not_called()
+    finally:
+        listener.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+@requires_pooled_default
+@pytest.mark.parametrize("disabled", (False, True), ids=("enabled", "disabled"))
+@pytest.mark.parametrize(
+    ("options", "arguments"),
+    (
+        ("", {}),
+        ("", {"entra_tenant": ""}),
+        ("", {"entra_tenant": "common"}),
+        ("", {"entra_tenant": "Organizations"}),
+        ("", {"entra_tenant": "consumers"}),
+        ("", {"entra_tenant": "tenant/other"}),
+        ("", {"managed_identity_tenant": "test-tenant"}),
+        ("", {"entra_tenant": "test-tenant", "managed_identity_tenant": "test-tenant"}),
+        (";UID=11111111-2222-3333-4444-555555555555", {"entra_tenant": "test-tenant"}),
+        (";PWD=default-password", {"entra_tenant": "test-tenant"}),
+        (";ConnectRetryCount=1", {"entra_tenant": "test-tenant"}),
+        ("", {"entra_tenant": "test-tenant", "token_provider": True}),
+        ("", {"token_provider": True}),
+        ("", {"entra_tenant": "test-tenant", "pool": None}),
+    ),
+    ids=(
+        "missing-tenant",
+        "empty-tenant",
+        "common",
+        "organizations",
+        "consumers",
+        "path-tenant",
+        "managed-identity-alias",
+        "both-tenants",
+        "uid",
+        "pwd",
+        "retry-count",
+        "provider-and-tenant",
+        "provider",
+        "without-pool",
+    ),
+)
+async def test_pooled_default_rejects_invalid_combinations_before_io(
+    monkeypatch, options, arguments, disabled
+):
+    constructed = Mock(side_effect=AssertionError("credential construction reached"))
+    aio = ModuleType("azure.identity.aio")
+    for name in (
+        "DefaultAzureCredential",
+        "ManagedIdentityCredential",
+        "ClientSecretCredential",
+    ):
+        setattr(aio, name, constructed)
+    monkeypatch.setitem(sys.modules, "azure.identity.aio", aio)
+
+    loopback = "127.0.0.1"  # DevSkim: ignore DS162092 - loopback-only preflight probe
+    listener = socket.socket()
+    listener.setblocking(False)
+    listener.bind((loopback, 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
+    if disabled:
+        pool.disable()
+
+    class ForbiddenProvider:
+        def get_token(self, _scope):
+            pytest.fail("token provider reached")
+
+    arguments = dict(arguments)
+    if arguments.pop("token_provider", False):
+        arguments["token_provider"] = ForbiddenProvider()
+    arguments.setdefault("pool", pool)
+    try:
+        with pytest.raises(InterfaceError):
+            await _AsyncConnection.connect(
+                f"Server={loopback},{port};Database=master;"
+                f"Authentication=ActiveDirectoryDefault{options}",
+                **arguments,
+            )
+        try:
+            connected, _ = await asyncio.wait_for(
+                asyncio.get_running_loop().sock_accept(listener),
+                timeout=0.25,
+            )
+        except asyncio.TimeoutError:
+            pass
+        else:
+            connected.close()
+            pytest.fail("invalid pooled Default configuration opened a socket")
         constructed.assert_not_called()
     finally:
         listener.close()
