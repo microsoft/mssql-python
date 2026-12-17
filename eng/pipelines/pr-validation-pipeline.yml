@@ -2792,17 +2792,20 @@ jobs:
 
     - bash: |
         set -euo pipefail
-        if [[ -z "$TOKEN" || "$TOKEN" == '$(CODECOV_TOKEN)' ]]; then
+        # An undefined ADO variable reaches env as the literal macro text; match its
+        # suffix so the check itself is not macro-expanded.
+        if [[ -z "${CODECOV_TOKEN:-}" || "$CODECOV_TOKEN" == *'(CODECOV_TOKEN)' ]]; then
           echo "##vso[task.logissue type=error]Set CODECOV_TOKEN as a secret variable on the ADO pipeline."
           exit 1
         fi
-        "$(Agent.TempDirectory)/codecov" upload-process --fail-on-error \
-          --disable-search --file unified-coverage/coverage.xml --flag "$BUILD_DEFINITIONNAME"
+        "$(Agent.TempDirectory)/codecov" --verbose upload-process --fail-on-error \
+          -t "$CODECOV_TOKEN" --disable-search \
+          --file unified-coverage/coverage.xml --flag "$BUILD_DEFINITIONNAME"
       displayName: 'Upload unified coverage to Codecov'
       workingDirectory: '$(Build.SourcesDirectory)'
       condition: and(succeeded(), eq(variables['uploadCodecov'], 'true'))
       env:
-        TOKEN: $(CODECOV_TOKEN)
+        CODECOV_TOKEN: $(CODECOV_TOKEN)
 
   - script: |
       python3 eng/scripts/setup_sql_container.py --cleanup \
