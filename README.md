@@ -199,14 +199,21 @@ Built-in async modes use `azure.identity.aio`:
 The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
 
-Explicit user-assigned managed identity can opt into the internal `_AsyncPool`
-only when the installed native `mssql-python-rs` runtime exposes pooled managed
-identity support. The committed `0.5.0` native pin does not include that support,
-so pinned release validation continues to skip this path. Supply all three inputs:
+Explicit user-assigned managed identity and client-secret service principal
+authentication can opt into the internal `_AsyncPool` only when the installed
+native `mssql-python-rs` runtime exposes that support. The committed `0.5.0`
+native pin predates both paths, so pinned release validation skips them.
 
-- `Authentication=ActiveDirectoryMSI` with the non-nil managed identity client UUID in `UID`
-- the trusted concrete tenant in `managed_identity_tenant`
-- an explicit `_AsyncPool` in `pool`
+For managed identity, supply `Authentication=ActiveDirectoryMSI`, the non-nil
+client UUID in `UID`, the trusted concrete tenant in
+`managed_identity_tenant` or `entra_tenant`, and an explicit `_AsyncPool`.
+For service principal authentication, supply
+`Authentication=ActiveDirectoryServicePrincipal`, the client UUID in `UID`,
+the client secret in `PWD`, the trusted tenant in `entra_tenant`, and the pool.
+
+The native key separates the Entra mode, tenant, normalized client ID, and a
+process-keyed client-secret fingerprint. Rotating a secret cannot reuse the
+previous physical session, and healthy hits acquire no token.
 
 A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
 when the installed native runtime advertises pooled token-provider support
@@ -233,13 +240,13 @@ before the provider is called. With support:
   connection is tried
 
 The pooled provider connection string follows the custom-provider rules below
-and must not be combined with `managed_identity_tenant`.
+and must not be combined with `entra_tenant` or `managed_identity_tenant`.
 
-System-assigned managed identity, other Entra modes, raw access tokens,
-`Trusted_Connection=Yes` and a nonzero `ConnectRetryCount` remain unsupported
-with the async pool and fail before network I/O. Pooled user-assigned managed
-identity also rejects a supplied password. Direct, unpooled Entra connections
-keep the behavior described above.
+System-assigned managed identity, certificate credentials, other Entra modes,
+raw access tokens, `Trusted_Connection=Yes` and a nonzero `ConnectRetryCount`
+remain unsupported with the async pool and fail before network I/O. Pooled
+user-assigned managed identity also rejects a password. Direct, unpooled Entra
+connections keep the behavior described above.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
