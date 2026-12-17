@@ -2837,7 +2837,7 @@ jobs:
         || ! python -I -c 'import sys; from diff_cover.diff_cover_tool import main; sys.exit(main())' \
           "$COVERAGE_XML" --compare-branch=HEAD^1 --ignore-staged --ignore-unstaged \
           --format "markdown:$OUT/diff-coverage.md" --format "json:$OUT/diff-coverage.json" \
-          2>&1 | sed 's/##/# #/g'; then
+          2>&1 | sed 's/#/# /g'; then
         echo "##vso[task.logissue type=warning]diff-cover failed; skipping coverage comment."
         exit 0
       fi

@@ -29,8 +29,9 @@ LOW_COVERAGE_FILE_COUNT = 10
 
 def safe(text):
     # The agent runs any output line containing "##vso[" as a command, and the PR controls
-    # coverage data and file names, so neutralize "##" and keep each message on one line.
-    return " ".join(str(text).split()).replace("##", "# #")
+    # coverage data and file names, so separate every "#" (pairs alone leave odd runs live)
+    # and keep each message on one line.
+    return " ".join(str(text).split()).replace("#", "# ")
 
 
 def log(message):
