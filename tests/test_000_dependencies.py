@@ -177,31 +177,14 @@ class DependencyTester:
             return Path(__file__).parent.parent / "mssql_python"
 
     def _get_libs_base_dir(self):
-        """Directory that contains the ``libs/`` driver payload the loader will use.
+        """Check the required provider, never a stale bundled/source fallback.
 
-        Mirrors the native resolver (``GetOdbcLibsBaseDir`` in ddbc_bindings.cpp):
-        the external ``mssql_python_odbc`` package is authoritative whenever it is
-        installed and actually ships the driver; otherwise the driver is resolved
-        from ``mssql_python``'s own bundled ``libs/``. Keeping the expected paths in
-        lockstep with the loader means these dependency assertions validate the SAME
-        driver the runtime loads -- including the package-split scenario where the
-        bundled ``mssql_python/libs`` is absent and the driver comes only from the
-        separately installed ``mssql_python_odbc`` package. When that package is not
-        installed the base is unchanged, so single-wheel CI keeps enforcing that
-        ``mssql_python`` bundles its own libs.
+        ``GetOdbcLibsBaseDir`` requires this package even when its payload is
+        incomplete. Leave missing-file reporting to the dependency assertions.
         """
-        try:
-            import mssql_python_odbc
-            import mssql_python.ddbc_bindings as ddbc
+        import mssql_python_odbc
 
-            external_base = Path(mssql_python_odbc.__file__).parent
-            driver = ddbc.GetDriverPathCpp(str(external_base))
-            if driver and Path(driver).exists():
-                return external_base
-        except Exception:
-            # No external package (or it can't resolve a driver) -> bundled libs.
-            pass
-        return self.module_dir
+        return Path(mssql_python_odbc.__file__).parent
 
     def _normalize_architecture(self):
         """Normalize architecture names for the given platform."""
@@ -310,13 +293,25 @@ class DependencyTester:
     def get_expected_dependencies(self):
         """Get expected dependencies for the current platform and architecture."""
         if self.platform_name == "windows":
-            return self._get_windows_dependencies()
+            dependencies = self._get_windows_dependencies()
         elif self.platform_name == "darwin":
-            return self._get_macos_dependencies()
+            dependencies = self._get_macos_dependencies()
         elif self.platform_name == "linux":
-            return self._get_linux_dependencies()
+            dependencies = self._get_linux_dependencies()
         else:
-            return []
+            raise RuntimeError(f"Unsupported platform: {self.platform_name}")
+
+        return [self.libs_base_dir / "libs" / "LICENSING", *dependencies]
+
+    def _get_windows_runtime_dependencies(self):
+        """App-local driver CRTs; ARM64 retains its existing vcredist layout."""
+        base_path = self.libs_base_dir / "libs" / "windows" / self.normalized_arch
+        if self.normalized_arch == "arm64":
+            return [base_path / "vcredist" / "msvcp140.dll"]
+        names = ["msvcp140.dll", "vcruntime140.dll"]
+        if self.normalized_arch == "x64":
+            names.append("vcruntime140_1.dll")
+        return [base_path / name for name in names]
 
     def _get_windows_dependencies(self):
         """Get Windows dependencies based on architecture."""
@@ -326,7 +321,9 @@ class DependencyTester:
             base_path / self._driver_filename(),
             base_path / "msodbcdiag18.dll",
             base_path / "mssql-auth.dll",
-            base_path / "vcredist" / "msvcp140.dll",
+            base_path / "1033" / "msodbcsqlr18.rll",
+            base_path / "MICROSOFT_ODBC_DRIVER_FOR_SQL_SERVER_LICENSE.txt",
+            *self._get_windows_runtime_dependencies(),
         ]
 
         return dependencies
@@ -342,6 +339,14 @@ class DependencyTester:
                 [
                     base_path / self._driver_filename(),
                     base_path / "libodbcinst.2.dylib",
+                    base_path / "libltdl.7.dylib",
+                    base_path / "MICROSOFT_ODBC_DRIVER_FOR_SQL_SERVER_LICENSE.txt",
+                    base_path.parent
+                    / "share"
+                    / "msodbcsql18"
+                    / "resources"
+                    / "en_US"
+                    / "msodbcsqlr18.rll",
                 ]
             )
 
@@ -363,6 +368,8 @@ class DependencyTester:
         dependencies = [
             base_path / self._driver_filename(),
             base_path / "libodbcinst.so.2",
+            base_path / "MICROSOFT_ODBC_DRIVER_FOR_SQL_SERVER_LICENSE.txt",
+            base_path.parent / "share" / "resources" / "en_US" / "msodbcsqlr18.rll",
         ]
 
         return dependencies
@@ -522,17 +529,17 @@ class TestArchitectureSpecificDependencies:
         dependency_tester.platform_name != "windows", reason="Windows-specific test"
     )
     def test_windows_vcredist_dependency(self):
-        """Test that Windows builds include vcredist dependencies."""
-        vcredist_path = (
-            dependency_tester.libs_base_dir
-            / "libs"
-            / "windows"
-            / dependency_tester.normalized_arch
-            / "vcredist"
-            / "msvcp140.dll"
-        )
+        """Check driver CRTs in the packaged runtime layout, not build inputs."""
+        for path in dependency_tester._get_windows_runtime_dependencies():
+            assert path.is_file(), f"Windows driver runtime dependency not found: {path}"
 
-        assert vcredist_path.exists(), f"Windows vcredist dependency not found: {vcredist_path}"
+    @pytest.mark.skipif(
+        dependency_tester.platform_name != "windows", reason="Windows-specific test"
+    )
+    def test_windows_extension_vcredist_dependency(self):
+        """build.bat copies this CRT beside the separate Python extension."""
+        path = dependency_tester.module_dir / "msvcp140.dll"
+        assert path.is_file(), f"Windows Python extension runtime dependency not found: {path}"
 
     @pytest.mark.skipif(
         dependency_tester.platform_name != "windows", reason="Windows-specific test"
@@ -1184,3 +1191,169 @@ class TestOdbcPackageSplit:
             assert re.search(
                 rf"(?<!\d){re.escape(major)}(?!\d)", filename
             ), f"Driver filename {filename!r} disagrees with odbc __version__ major {major!r}"
+
+
+@pytest.fixture(scope="module")
+def odbc_wheel_source(tmp_path_factory):
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "setup_odbc.py").is_file():
+        pytest.skip("Provider wheel builds require the source checkout, not a wheel-test fixture")
+    source = tmp_path_factory.mktemp("odbc-wheel-source")
+    for name in ("setup_odbc.py", "PyPI_Description_ODBC.md"):
+        shutil.copy2(root / name, source / name)
+    shutil.copytree(
+        root / "mssql_python_odbc",
+        source / "mssql_python_odbc",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    return source
+
+
+@pytest.mark.parametrize(
+    "tag,arch,platform_name,roots",
+    [
+        ("win_amd64", "x64", "windows", ("windows/x64",)),
+        ("win_arm64", "arm64", "windows", ("windows/arm64",)),
+        ("win32", "x86", "windows", ("windows/x86",)),
+        ("macosx_15_0_universal2", "universal2", "darwin", ("macos/arm64", "macos/x86_64")),
+        (
+            "manylinux_2_28_x86_64",
+            "x86_64",
+            "linux",
+            ("linux/debian_ubuntu/x86_64", "linux/rhel/x86_64", "linux/suse/x86_64"),
+        ),
+        (
+            "manylinux_2_28_aarch64",
+            "arm64",
+            "linux",
+            ("linux/debian_ubuntu/arm64", "linux/rhel/arm64"),
+        ),
+        ("musllinux_1_2_x86_64", "x86_64", "linux", ("linux/alpine/x86_64",)),
+        ("musllinux_1_2_aarch64", "arm64", "linux", ("linux/alpine/arm64",)),
+    ],
+)
+def test_built_odbc_wheel_matches_dependency_contract(
+    odbc_wheel_source, tmp_path, monkeypatch, tag, arch, platform_name, roots
+):
+    """Source-only build inputs must not mask missing files in installed wheels."""
+    import hashlib
+    import zipfile
+    import mssql_python_odbc
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "setup_odbc.py",
+            "build",
+            "--build-base",
+            str(tmp_path / "build"),
+            "bdist_wheel",
+            "--bdist-dir",
+            str(tmp_path / "bdist"),
+            "--dist-dir",
+            str(tmp_path / "dist"),
+        ],
+        cwd=odbc_wheel_source,
+        env=dict(os.environ, ODBC_TARGET_PLATFORM_TAG=tag, ODBC_TARGET_ARCH=arch),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    wheels = list((tmp_path / "dist").glob("*.whl"))
+    assert len(wheels) == 1
+    assert wheels[0].name.endswith(f"-py3-none-{tag}.whl")
+    installed = tmp_path / "installed"
+    with zipfile.ZipFile(wheels[0]) as wheel:
+        wheel.extractall(installed)
+    package = installed / "mssql_python_odbc"
+    source = odbc_wheel_source / "mssql_python_odbc"
+    expected = {"LICENSING"}
+    for root in roots:
+        for path in (source / "libs" / root).rglob("*"):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(source / "libs").as_posix()
+            if platform_name == "windows" and arch in ("x64", "x86") and "/vcredist/" in relative:
+                continue
+            expected.add(relative)
+    actual = {
+        p.relative_to(package / "libs").as_posix()
+        for p in (package / "libs").rglob("*")
+        if p.is_file()
+    }
+    assert actual == expected
+    for relative in expected:
+        assert (
+            hashlib.sha256((package / "libs" / relative).read_bytes()).digest()
+            == hashlib.sha256((source / "libs" / relative).read_bytes()).digest()
+        ), relative
+    assert (package / "__init__.py").read_bytes() == (source / "__init__.py").read_bytes()
+
+    license_files = list((source / "licenses").glob("*.txt"))
+    assert license_files, f"No license files found under {(source / 'licenses')!s}"
+    for license_path in license_files:
+        copies = list(installed.glob(f"*.dist-info/licenses/**/{license_path.name}"))
+        assert len(copies) == 1, license_path.name
+        assert copies[0].read_bytes() == license_path.read_bytes()
+
+    monkeypatch.setattr(mssql_python_odbc, "__file__", str(package / "__init__.py"))
+    tester = DependencyTester.__new__(DependencyTester)
+    tester.module_dir = installed / "mssql_python"
+    tester.platform_name = platform_name
+    tester.raw_architecture = arch
+    tester.normalized_arch = arch
+    tester.libs_base_dir = tester._get_libs_base_dir()
+    assert tester.libs_base_dir == package
+    monkeypatch.setattr(sys.modules[__name__], "dependency_tester", tester)
+    for root in roots:
+        if platform_name == "linux":
+            monkeypatch.setattr(tester, "_detect_linux_distro", lambda: root.split("/")[1])
+        TestDependencyFiles().test_platform_specific_dependencies()
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "msvcp140.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "1033/msodbcsqlr18.rll",
+        "MICROSOFT_ODBC_DRIVER_FOR_SQL_SERVER_LICENSE.txt",
+    ],
+)
+def test_dependency_checks_require_windows_runtime_not_build_input(tmp_path, monkeypatch, relative):
+    tester = DependencyTester.__new__(DependencyTester)
+    tester.platform_name = "windows"
+    tester.normalized_arch = "x64"
+    tester.libs_base_dir = tmp_path
+    base = tmp_path / "libs" / "windows" / "x64"
+    for name in [
+        "msodbcsql18.dll",
+        "msodbcdiag18.dll",
+        "mssql-auth.dll",
+        "msvcp140.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "1033/msodbcsqlr18.rll",
+        "MICROSOFT_ODBC_DRIVER_FOR_SQL_SERVER_LICENSE.txt",
+        "vcredist/msvcp140.dll",
+    ]:
+        path = base / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic payload")
+    (tmp_path / "libs" / "LICENSING").write_bytes(b"synthetic license notice")
+    (base / relative).unlink()
+    monkeypatch.setattr(sys.modules[__name__], "dependency_tester", tester)
+    with pytest.raises(AssertionError, match=re.escape(str(base / relative))):
+        TestDependencyFiles().test_platform_specific_dependencies()
+
+
+def test_incomplete_provider_never_uses_bundled_fallback(tmp_path, monkeypatch):
+    import mssql_python_odbc
+
+    package = tmp_path / "mssql_python_odbc"
+    monkeypatch.setattr(mssql_python_odbc, "__file__", str(package / "__init__.py"))
+    tester = DependencyTester.__new__(DependencyTester)
+    tester.module_dir = tmp_path / "mssql_python"
+    assert tester._get_libs_base_dir() == package
