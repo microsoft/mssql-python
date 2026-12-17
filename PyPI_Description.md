@@ -35,21 +35,27 @@ PyBind11 provides:
 - Memory-safe bindings
 - Clean and Pythonic API, while performance-critical logic remains in robust, maintainable C++.
  
-## What's new in v1.19.0
+## What's new in v1.20.0
 
 ### Enhancements
 
-- **Connection Retry Policy** - Add optional `RetryPolicy` configuration for retrying transient failures during `connect()` and `Connection()` initialization; existing behavior is unchanged without a policy (#751).
-- **Table-Valued Parameters** - Add `TableValuedParameter` definitions and synchronous execution through the default ODBC provider, including streamed rows, empty inputs, and nullable cells (#789).
-- **Structured Error Diagnostics** - Expose optional `sqlstate` and `native_error` attributes on DB-API exceptions for synchronous ODBC errors while preserving existing exception messages and arguments (#909, #913).
-- **Synchronous Query Cancellation** - Add best-effort `Cursor.cancel()` for supported synchronous execute and fetch operations, with operation-scoped requests and checked recovery. Cancellation does not implicitly roll back transactions; wait for the active operation to finish before reuse (#911, #915).
-- **POSIX Native Binary Hardening** - Enable stack protection and supported fortification for the native extension, with additional Linux linker hardening (#810).
+- **ODBC Provider Upgrade** - Upgrade `mssql-python-odbc` from 18.6.2.2 to 18.7.2.1, bundling Windows ODBC 18.7.1.1 and Linux/macOS ODBC 18.7.2.1 (#955).
+- **Rust Runtime Upgrade** - Upgrade `mssql-python-rs` from 0.5.0 to 0.6.0, including vector bulk-copy bridges and conversion reliability improvements *(via `mssql-python-rs`)* (#960).
+- **Statement Retry Policy** - Add explicit cursor-level and per-execution `RetryPolicy` support for eligible transient failures, with transaction, cancellation, and result-advancement guardrails; statement retries remain opt-in (#908).
+- **Azure SQL Connection Retries** - Recognize selected structured Azure SQL transient and throttling error numbers during opt-in connection retries. Live cursors are not transparently reconnected or replayed (#954).
+- **Multi-Statement Result Navigation** - Add `skip_non_query_results=True` to synchronous connection and cursor `execute()`, with consumed completion counts in `cursor.skipped_rowcounts`; default navigation and subsequent `nextset()` behavior remain unchanged (#944).
+- **Lower Fetch Memory Usage** - Reduce resident memory for wide bounded text buffers in `fetchall()` and defer optional initialization. The existing fetch buffer budget is also included in this release's source; virtual capacity and LOB behavior are unchanged (#933, #919).
+- **Repeated Parameter Binding Reuse** - Reuse compatible statement-owned native buffers and bindings across repeated `execute()` calls, including mixed scalar and NULL parameters, while preserving per-execution validation and fallback paths (#952, #956).
+- **Vector Bulk Copy and Arrow** - Support FLOAT32/FLOAT16 vector row bulk copy and Arrow reads/writes, preserving dimensions and base-type metadata; compatible server, ODBC, and Rust runtime capabilities are required (#903).
 
 ### Bug Fixes
 
-- **Lossless Batch Parameter Inference** - Preserve Unicode, Decimal, and mixed-type values in `executemany` batches, including embedded and trailing NULs, while retaining explicit input-size overrides (#907).
-- **Numeric Binding for Money-Range Decimals** - Bind auto-detected `executemany` Decimal columns as `SQL_NUMERIC` with batch-wide precision and scale, avoiding the money-range VARCHAR shortcut that can cause numeric overflow (#752).
-- **Korean VARCHAR Encoding** - Include and verify CP949 conversion modules in manylinux builds to restore Korean VARCHAR conversion fidelity (#910).
+- **Access-Token Buffer Validation** - Reject malformed access-token buffers before ODBC calls or pool checkout, preventing native crashes and validation bypass through warmed pools (#923).
+- **Native Buffer Safety** - Validate caller-controlled row counts, allocation arithmetic, parameter metadata cardinality, and binary/wide-character input before crossing native boundaries (#802).
+- **Connection Pool Capacity** - Preserve in-flight capacity reservations and reject stale reuse when pool close/reset races a failed connection open, preventing pool-size drift (#797).
+- **macOS Driver Reliability** - Include the newer provider's fixes for encrypted connections in tested OpenSSL configurations and concurrent ARM64 fetch/TLS failures (#955).
+- **Native Shutdown Ownership** - Retain the shared ODBC environment owner until connection-handle cleanup to prevent a shutdown-ordering hang (#955).
+- **Rust Conversion Reliability** - Include bulk-copy decimal rounding and source-failure handling improvements, plus strict UTF-8 decoding errors *(via `mssql-python-rs`)* (#960).
 
 For more information, please visit the project link on Github: https://github.com/microsoft/mssql-python
  
