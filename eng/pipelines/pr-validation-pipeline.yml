@@ -2691,6 +2691,7 @@ jobs:
   variables:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
     MSSQL_ARROW_TEST_INTERPOSITION: '1'
+    uploadCodecov: $[ and(ne(variables['System.PullRequest.IsFork'], 'True'), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))) ]
   displayName: 'Full Code Coverage Report in Ubuntu x86_64'
   pool:
     vmImage: 'ubuntu-latest'
@@ -2776,6 +2777,32 @@ jobs:
       reportDirectory: 'unified-coverage'
       failIfCoverageEmpty: true
     displayName: 'Publish unified code coverage results'
+
+  - ${{ if eq(variables['Build.DefinitionName'], 'MSSQL-Python-PR-Validation') }}:
+    - bash: |
+        set -euo pipefail
+        cd "$(Agent.TempDirectory)"
+        curl --fail --location --retry 3 --connect-timeout 10 --max-time 120 \
+          https://cli.codecov.io/v11.3.2/linux/codecov --output codecov
+        echo "8e1bfb71661378530f6ea21e82b414095899e565cbb4cf555c613064be17b973  codecov" \
+          | sha256sum --check --strict
+        chmod +x codecov
+      displayName: 'Download and verify Codecov CLI'
+      condition: and(succeeded(), eq(variables['uploadCodecov'], 'true'))
+
+    - bash: |
+        set -euo pipefail
+        if [[ -z "$TOKEN" || "$TOKEN" == '$(CODECOV_TOKEN)' ]]; then
+          echo "##vso[task.logissue type=error]Set CODECOV_TOKEN as a secret variable on the ADO pipeline."
+          exit 1
+        fi
+        "$(Agent.TempDirectory)/codecov" upload-process --fail-on-error \
+          --disable-search --file unified-coverage/coverage.xml --flag "$BUILD_DEFINITIONNAME"
+      displayName: 'Upload unified coverage to Codecov'
+      workingDirectory: '$(Build.SourcesDirectory)'
+      condition: and(succeeded(), eq(variables['uploadCodecov'], 'true'))
+      env:
+        TOKEN: $(CODECOV_TOKEN)
 
   - script: |
       python3 eng/scripts/setup_sql_container.py --cleanup \
