@@ -46,7 +46,7 @@ def overall_coverage(coverage_xml):
     total = int(root.get("lines-valid", 0))
     files = {}
     for cls in root.iter("class"):
-        hits = [int(line.get("hits", 0)) for line in cls.iter("line")]
+        hits = [int(line.get("hits", 0)) for line in cls.findall("lines/line")]
         if not hits:
             continue
         name = cls.get("filename")
