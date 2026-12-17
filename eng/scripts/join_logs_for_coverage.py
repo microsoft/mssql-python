@@ -139,7 +139,7 @@ def join_log_statements(content: str) -> str:
                 for join_index in range(i + 1, end_index + 1):
                     full_statement += ' ' + lines[join_index].strip()
                 result.append(full_statement)
-                # Codecov compares LLVM's line numbers against the original Git source.
+                # diff-cover compares LLVM's line numbers against the original Git source.
                 result.extend([''] * (end_index - i))
                 i = end_index + 1
                 continue

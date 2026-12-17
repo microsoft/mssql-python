@@ -2691,7 +2691,6 @@ jobs:
   variables:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
     MSSQL_ARROW_TEST_INTERPOSITION: '1'
-    uploadCodecov: $[ and(ne(variables['System.PullRequest.IsFork'], 'True'), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))) ]
   displayName: 'Full Code Coverage Report in Ubuntu x86_64'
   pool:
     vmImage: 'ubuntu-latest'
@@ -2778,34 +2777,9 @@ jobs:
       failIfCoverageEmpty: true
     displayName: 'Publish unified code coverage results'
 
-  - ${{ if eq(variables['Build.DefinitionName'], 'MSSQL-Python-PR-Validation') }}:
-    - bash: |
-        set -euo pipefail
-        cd "$(Agent.TempDirectory)"
-        curl --fail --location --retry 3 --connect-timeout 10 --max-time 120 \
-          https://cli.codecov.io/v11.3.2/linux/codecov --output codecov
-        echo "8e1bfb71661378530f6ea21e82b414095899e565cbb4cf555c613064be17b973  codecov" \
-          | sha256sum --check --strict
-        chmod +x codecov
-      displayName: 'Download and verify Codecov CLI'
-      condition: and(succeeded(), eq(variables['uploadCodecov'], 'true'))
-
-    - bash: |
-        set -euo pipefail
-        # An undefined ADO variable reaches env as the literal macro text; match its
-        # suffix so the check itself is not macro-expanded.
-        if [[ -z "${CODECOV_TOKEN:-}" || "$CODECOV_TOKEN" == *'(CODECOV_TOKEN)' ]]; then
-          echo "##vso[task.logissue type=error]Set CODECOV_TOKEN as a secret variable on the ADO pipeline."
-          exit 1
-        fi
-        "$(Agent.TempDirectory)/codecov" --verbose upload-process --fail-on-error \
-          -t "$CODECOV_TOKEN" --disable-search \
-          --file unified-coverage/coverage.xml --flag "$BUILD_DEFINITIONNAME"
-      displayName: 'Upload unified coverage to Codecov'
-      workingDirectory: '$(Build.SourcesDirectory)'
-      condition: and(succeeded(), eq(variables['uploadCodecov'], 'true'))
-      env:
-        CODECOV_TOKEN: $(CODECOV_TOKEN)
+  - publish: 'unified-coverage/coverage.xml'
+    artifact: unified-coverage-xml
+    displayName: 'Publish unified coverage.xml for the PR comment'
 
   - script: |
       python3 eng/scripts/setup_sql_container.py --cleanup \
@@ -2815,3 +2789,88 @@ jobs:
     timeoutInMinutes: 3
     env:
       DB_PASSWORD: $(DB_PASSWORD)
+
+# Posts the sticky PR coverage comment. It builds and runs no driver code or tests, and it
+# is the only job that receives the GitHub App secrets. Every failure is a warning only.
+- job: CoverageComment
+  displayName: 'Post PR coverage comment'
+  dependsOn: CodeCoverageReport
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), ne(variables['System.PullRequest.IsFork'], 'True'))
+  timeoutInMinutes: 15
+  pool:
+    vmImage: 'ubuntu-latest'
+
+  steps:
+  - checkout: self
+    fetchDepth: 2
+    fetchTags: false
+    persistCredentials: false
+
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.12'
+      addToPath: true
+    displayName: 'Use Python 3.12'
+
+  - download: current
+    artifact: unified-coverage-xml
+    displayName: 'Download unified coverage.xml'
+
+  # HEAD is refs/pull/N/merge, so HEAD^1 is the target branch tip. Both steps load the
+  # comment tooling from there, not from the PR, and run Python isolated (-I) so modules
+  # in the checkout cannot be imported.
+  - bash: |
+      set -uo pipefail
+      TOOLS="$(Agent.TempDirectory)/coverage-comment-tools"
+      OUT="$(Agent.TempDirectory)/coverage-comment"
+      COVERAGE_XML="$(Pipeline.Workspace)/unified-coverage-xml/coverage.xml"
+      mkdir -p "$TOOLS" "$OUT"
+      if ! git show HEAD^1:eng/scripts/post_coverage_comment.py > "$TOOLS/post_coverage_comment.py" \
+        || ! git show HEAD^1:eng/scripts/coverage-comment-requirements.txt > "$TOOLS/requirements.txt"; then
+        echo "##vso[task.logissue type=warning]Coverage comment tooling is not on the target branch yet; skipping."
+        exit 0
+      fi
+      if ! python -I -m pip install --disable-pip-version-check --quiet --require-hashes \
+          -r "$TOOLS/requirements.txt" \
+        || ! python -I -c 'import sys; from diff_cover.diff_cover_tool import main; sys.exit(main())' \
+          "$COVERAGE_XML" --compare-branch=HEAD^1 --ignore-staged --ignore-unstaged \
+          --format "markdown:$OUT/diff-coverage.md" --format "json:$OUT/diff-coverage.json"; then
+        echo "##vso[task.logissue type=warning]diff-cover failed; skipping coverage comment."
+        exit 0
+      fi
+      python -I "$TOOLS/post_coverage_comment.py" render \
+        --coverage-xml "$COVERAGE_XML" \
+        --diff-json "$OUT/diff-coverage.json" \
+        --diff-markdown "$OUT/diff-coverage.md" \
+        --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)" \
+        --build-id "$(Build.BuildId)" \
+        --head-sha "$(System.PullRequest.SourceCommitId)" \
+        --output "$OUT/comment.md"
+    displayName: 'Compute diff coverage and render PR comment'
+    continueOnError: true
+    timeoutInMinutes: 10
+
+  - bash: |
+      set -uo pipefail
+      BODY="$(Agent.TempDirectory)/coverage-comment/comment.md"
+      SCRIPT="$(Agent.TempDirectory)/coverage-comment-post.py"
+      if [[ ! -s "$BODY" ]]; then
+        echo "No coverage comment was rendered; skipping."
+        exit 0
+      fi
+      if ! git -C "$(Build.SourcesDirectory)" show HEAD^1:eng/scripts/post_coverage_comment.py > "$SCRIPT"; then
+        echo "##vso[task.logissue type=warning]Coverage comment script is not on the target branch yet; skipping."
+        exit 0
+      fi
+      python -I "$SCRIPT" post \
+        --body-file "$BODY" \
+        --repo "$(Build.Repository.Name)" \
+        --pr "$(System.PullRequest.PullRequestNumber)" \
+        --build-id "$(Build.BuildId)"
+    displayName: 'Post sticky PR coverage comment'
+    workingDirectory: '$(Agent.TempDirectory)'
+    continueOnError: true
+    timeoutInMinutes: 5
+    env:
+      GITHUB_APP_ID: $(GITHUB_APP_ID)
+      GITHUB_APP_PRIVATE_KEY: $(GITHUB_APP_PRIVATE_KEY)
