@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
 
 import mssql_python.logging as driver_logging
-from mssql_python import OperationalError
+from mssql_python import InterfaceError, OperationalError
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query._native import load_py_core
@@ -979,3 +979,142 @@ async def test_pooled_token_provider_idle_session_keeps_no_provider_reference(
         replacement = await _pooled_provider_connect(connection_string, pool, replacement_provider)
         await replacement.close()
     assert pooled_provider_server.connection_count() == 1
+
+
+# Raw access tokens supplied as attrs_before[SQL_COPT_SS_ACCESS_TOKEN]. The wrapper
+# decodes the sync length-prefixed structure once; the mock server reports the
+# token it received over TDS, so these cover the full encoding round trip.
+
+RAW_TOKEN = "raw-access-token-0123456789abcdef"
+OTHER_RAW_TOKEN = "raw-access-token-fedcba9876543210"
+
+
+def _token_struct(token):
+    payload = token.encode("utf-16-le")
+    return len(payload).to_bytes(4, "little") + payload
+
+
+def _native_pools_raw_token():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_RAW_TOKEN_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
+requires_pooled_raw_token = pytest.mark.skipif(
+    not _native_pools_raw_token(),
+    reason="installed mssql-python-rs predates pooled raw access tokens",
+)
+
+
+async def _raw_token_connect(connection_string, token, **kwargs):
+    return await asyncio.wait_for(
+        _AsyncConnection.connect(
+            connection_string,
+            autocommit=True,
+            attrs_before={1256: _token_struct(token)},
+            **kwargs,
+        ),
+        10,
+    )
+
+
+@pytest.mark.parametrize(
+    "token",
+    (RAW_TOKEN, "jwt-\u00e9-\U0001f511-utf16"),
+    ids=("ascii", "non-bmp"),
+)
+async def test_direct_raw_token_sends_the_decoded_token(
+    connection_string, fedauth_server, credentials, token
+):
+    connection = await _raw_token_connect(connection_string, token, timeout=5)
+    async with connection:
+        await asyncio.wait_for(assert_query(connection), 5)
+    assert fedauth_server.get_last_access_token() == token
+    assert not credentials.instances
+
+
+@requires_pooled_raw_token
+async def test_pooled_raw_token_reuses_by_exact_token_without_refresh(
+    connection_string, pooled_provider_server, credentials, driver_log
+):
+    async with _identity_pool() as pool:
+        for token in (RAW_TOKEN, RAW_TOKEN, OTHER_RAW_TOKEN, OTHER_RAW_TOKEN):
+            connection = await _raw_token_connect(
+                connection_string, token, pool=pool, python_logger=driver_logging.logger
+            )
+            await asyncio.wait_for(assert_query(connection), 5)
+            await connection.close()
+
+    # Same token reuses; a different token never reuses the first token's session.
+    assert pooled_provider_server.connection_count() == 2
+    assert pooled_provider_server.has_received_token(RAW_TOKEN)
+    assert pooled_provider_server.get_last_access_token() == OTHER_RAW_TOKEN
+    assert not credentials.instances
+    assert driver_log.text
+    for token in (RAW_TOKEN, OTHER_RAW_TOKEN):
+        assert token not in driver_log.text
+
+
+@requires_pooled_raw_token
+async def test_pooled_raw_token_disabled_admission_opens_directly(
+    connection_string, pooled_provider_server
+):
+    async with _identity_pool() as pool:
+        pool.disable()
+        for _ in range(2):
+            connection = await _raw_token_connect(connection_string, RAW_TOKEN, pool=pool)
+            await connection.close()
+    assert pooled_provider_server.connection_count() == 2
+    assert pooled_provider_server.get_last_access_token() == RAW_TOKEN
+
+
+def _native_pool_available():
+    try:
+        return hasattr(load_py_core(), "_AsyncPool")
+    except ImportError:
+        return False
+
+
+@pytest.mark.parametrize(
+    "pooled",
+    (
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not _native_pool_available(),
+                reason="installed mssql-python-rs predates the native async pool",
+            ),
+        ),
+    ),
+    ids=("direct", "pooled"),
+)
+@pytest.mark.parametrize(
+    ("suffix", "arguments"),
+    (
+        (";Authentication=ActiveDirectoryMSI;UID=" + MI_CLIENT_ID, {}),
+        (";UID=user;PWD=pass", {}),
+        (";Trusted_Connection=Yes", {}),
+        ("", {"managed_identity_tenant": MI_TENANT}),
+        ("", {"token_provider": "provider"}),
+    ),
+    ids=("managed-identity", "sql-login", "trusted", "tenant", "provider"),
+)
+async def test_raw_token_conflicts_fail_before_io_without_the_token(
+    connection_string, fedauth_server, credentials, driver_log, suffix, arguments, pooled
+):
+    if arguments.get("token_provider") == "provider":
+        arguments = {"token_provider": credentials.create()}
+    pool = _identity_pool() if pooled else None
+    try:
+        with pytest.raises(InterfaceError) as caught:
+            await _raw_token_connect(connection_string + suffix, RAW_TOKEN, pool=pool, **arguments)
+    finally:
+        if pool is not None:
+            await pool.aclose()
+    assert RAW_TOKEN not in "".join(traceback.format_exception(caught.value))
+    assert RAW_TOKEN not in driver_log.text
+    assert fedauth_server.connection_count() == 0
+    assert all(not instance.scopes for instance in credentials.instances)
