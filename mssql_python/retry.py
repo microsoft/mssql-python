@@ -3,7 +3,7 @@ Copyright (c) Microsoft Corporation.
 Licensed under the MIT license.
 This module defines the RetryPolicy class, which describes how connect() retries a connection
 attempt, and how Cursor.execute() retries a statement on the same connection, when the failure
-carries a transient SQLSTATE.
+carries a transient SQLSTATE or a supported Azure SQL native error number.
 """
 
 import threading
@@ -54,6 +54,15 @@ def _wait(wake: threading.Lock, delay: float) -> bool:
 # answered and refused, so the same request is not going to be accepted on the next try.
 DEFAULT_RETRIABLE_SQLSTATES: FrozenSet[str] = frozenset(
     {"HYT00", "HYT01", "08001", "08S01", "08007", "40001", "40003"}
+)
+
+# Azure SQL transient service/resource errors documented at:
+# https://learn.microsoft.com/azure/azure-sql/database/troubleshoot-common-errors-issues
+# Recovery guidance requires a fresh connection, not replay on the failed connection:
+# https://learn.microsoft.com/azure/azure-sql/database/troubleshoot-common-connectivity-issues
+# Exclude ambiguous login/database errors such as 4060, which can be permanent.
+_AZURE_CONNECT_NATIVE_ERRORS: FrozenSet[int] = frozenset(
+    {10928, 10929, 40197, 40501, 40613, 49918, 49919, 49920}
 )
 
 # Transient codes that a statement retry on the same connection can never turn into a success,
@@ -137,8 +146,9 @@ class RetryPolicy:
 
     A policy is optional and works at two scopes. Passed as ``retry_policy=`` to ``connect()``
     or ``Connection()`` it retries the native connect: when that raises with a SQLSTATE in
-    ``retriable_sqlstates``, the driver waits for ``compute_delay(attempt)`` seconds and tries
-    again, up to ``max_attempts`` tries in total. Passed to ``Connection.cursor()`` or to a
+    ``retriable_sqlstates`` or a default Azure SQL native error, the driver waits for
+    ``compute_delay(attempt)`` seconds and tries again, up to ``max_attempts`` tries in total.
+    Passed to ``Connection.cursor()`` or to a
     single ``Cursor.execute()`` call it retries the statement on the same connection, from its
     beginning, under the narrower rule of ``is_retriable_on_same_connection()`` and only while
     the connection is in autocommit mode; ``Cursor.execute`` documents what such a retry does
@@ -162,7 +172,11 @@ class RetryPolicy:
         retriable_sqlstates (frozenset): The SQLSTATE codes that are retried, uppercased and
             each exactly five ASCII letters or digits. Defaults to
             ``DEFAULT_RETRIABLE_SQLSTATES``; a custom set replaces the default entirely rather
-            than extending it. At statement scope, including HYT00 also enables SQL Server
+            than extending it, including disabling default native-error connect classification.
+            With the default selection, connect also retries Azure SQL native errors 10928,
+            10929, 40197, 40501, 40613, 49918, 49919 and 49920. These native errors are never
+            retried on the same connection, even with a custom SQLSTATE set.
+            At statement scope, including HYT00 also enables SQL Server
             lock timeout (native error 1222), even when its SQLSTATE is 42000 or HY000.
 
     Example:
@@ -193,7 +207,9 @@ class RetryPolicy:
             jitter (bool): Scale each delay down by a random factor in [0, 1), so the wait can
                 be anywhere between zero and the backoff delay.
             retriable_sqlstates (iterable of str, optional): SQLSTATE codes to retry. None
-                selects ``DEFAULT_RETRIABLE_SQLSTATES``. Codes are upper cased.
+                selects ``DEFAULT_RETRIABLE_SQLSTATES`` and the Azure SQL native-error
+                connect classification. A custom set replaces both defaults. Codes are upper
+                cased.
 
         Raises:
             ValueError: If any setting is out of range or of the wrong type.
@@ -216,6 +232,7 @@ class RetryPolicy:
         self._base_delay: float = float(base_delay)
         self._max_delay: float = float(max_delay)
         self._jitter: bool = jitter
+        self._uses_default_sqlstates: bool = retriable_sqlstates is None
         self._retriable_sqlstates: FrozenSet[str] = _normalize_sqlstates(retriable_sqlstates)
 
     @property
@@ -248,19 +265,30 @@ class RetryPolicy:
         """The SQLSTATE codes this policy retries."""
         return self._retriable_sqlstates
 
-    def is_retriable(self, sqlstate: Optional[str]) -> bool:
-        """Return True when ``sqlstate`` is one of the codes this policy retries.
+    def is_retriable(self, sqlstate: Optional[str], native_error: Optional[int] = None) -> bool:
+        """Return True when a connect diagnostic is selected for retry.
+
+        A selected SQLSTATE is sufficient, as before. With the default SQLSTATE selection,
+        supported Azure SQL native errors also qualify, without treating every error sharing
+        their SQLSTATE as transient. A custom SQLSTATE set disables this native fallback.
 
         Args:
             sqlstate (str, optional): SQLSTATE code from the failed attempt, or None when the
                 failure carried no SQLSTATE. None is never retriable.
+            native_error (int, optional): Native number from the same diagnostic record.
 
         Returns:
-            bool: True only when the upper cased code is in ``retriable_sqlstates``.
+            bool: Whether the diagnostic is selected for connect retry.
         """
         if not isinstance(sqlstate, str):
             return False
-        return sqlstate.upper() in self.retriable_sqlstates
+        code = sqlstate.upper()
+        return code in self.retriable_sqlstates or (
+            self._uses_default_sqlstates
+            and len(code) == _SQLSTATE_LENGTH
+            and code != "HY008"
+            and native_error in _AZURE_CONNECT_NATIVE_ERRORS
+        )
 
     def is_retriable_on_same_connection(
         self, sqlstate: Optional[str], native_error: Optional[int] = None
@@ -274,7 +302,8 @@ class RetryPolicy:
         Those codes are refused here even when the policy lists them. ``Cursor.execute()`` also
         never runs a cancelled statement (``HY008``) again, even when the policy lists it.
         SQL Server lock timeout (native error 1222) is also accepted when HYT00 is selected,
-        without accepting other errors that share its SQLSTATE.
+        without accepting other errors that share its SQLSTATE. Supported Azure SQL native
+        errors require a fresh connection and are refused even if their SQLSTATE is selected.
 
         Args:
             sqlstate (str, optional): SQLSTATE code from the failed statement, or None when the
@@ -283,12 +312,17 @@ class RetryPolicy:
 
         Returns:
             bool: True for a selected SQLSTATE or a lock timeout enabled by HYT00, unless the
-                code is a class 08 code, HYT01 or 40003.
+                code is a class 08 code, HYT01 or 40003, or the native error requires a fresh
+                connection.
         """
         if not isinstance(sqlstate, str):
             return False
         code = sqlstate.upper()
-        if code.startswith("08") or code in _NEVER_RETRIED_ON_SAME_CONNECTION:
+        if (
+            code.startswith("08")
+            or code in _NEVER_RETRIED_ON_SAME_CONNECTION
+            or native_error in _AZURE_CONNECT_NATIVE_ERRORS
+        ):
             return False
         return self.is_retriable(code) or (
             native_error == 1222 and code != "HY008" and self.is_retriable("HYT00")
@@ -331,5 +365,6 @@ class RetryPolicy:
         return (
             f"RetryPolicy(max_attempts={self.max_attempts!r}, backoff={self.backoff!r}, "
             f"base_delay={self.base_delay!r}, max_delay={self.max_delay!r}, "
-            f"jitter={self.jitter!r}, retriable_sqlstates={sorted(self.retriable_sqlstates)!r})"
+            f"jitter={self.jitter!r}, retriable_sqlstates="
+            f"{None if self._uses_default_sqlstates else sorted(self.retriable_sqlstates)!r})"
         )

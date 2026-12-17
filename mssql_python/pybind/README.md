@@ -2,6 +2,22 @@
 
 This README provides instructions to build the DDBC Bindings for your system and documents the platform-specific dependencies.
 
+## Repeated execute bindings
+
+Compatible repeated `execute()` calls retain native scalar input buffers and skip
+`SQLBindParameter` when the definition, encoding, data address, indicator address,
+and actual byte length are unchanged. Values are still validated and converted
+on every call. Equal-length text and binary buffers are updated in place; changing
+an actual length requires rebinding even with a fixed `setinputsizes` declaration.
+
+Reuse is limited to inline text/binary and integer, boolean, and floating-point
+inputs, with at most 2,100 parameters and 8,000 bytes per text/binary value.
+A statement containing NULL, DAE, UDT, TVP, native JSON, or complex native types uses the
+existing binding path. The cache adds no Python ownership or connection-teardown
+policy; buffers retain the existing statement-owned reset/free/error lifetimes.
+Profiling-enabled tests in `tests/test_042_execute_param_rebind.py` assert actual
+bind-call counts as well as changed-value round trips.
+
 ## **Key Architecture Handling**
 
 1. **Architecture Normalization** (from `mssql_python/ddbc_bindings.py`):
