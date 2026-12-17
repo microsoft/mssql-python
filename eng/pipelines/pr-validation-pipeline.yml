@@ -2780,6 +2780,7 @@ jobs:
   - publish: 'unified-coverage/coverage.xml'
     artifact: unified-coverage-xml
     displayName: 'Publish unified coverage.xml for the PR comment'
+    continueOnError: true
 
   - script: |
       python3 eng/scripts/setup_sql_container.py --cleanup \
@@ -2797,6 +2798,7 @@ jobs:
   dependsOn: CodeCoverageReport
   condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), ne(variables['System.PullRequest.IsFork'], 'True'))
   timeoutInMinutes: 15
+  continueOnError: true
   pool:
     vmImage: 'ubuntu-latest'
 
