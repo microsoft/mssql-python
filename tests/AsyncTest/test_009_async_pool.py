@@ -731,16 +731,12 @@ async def test_pooled_managed_identity_rejects_invalid_arguments_before_io(
         setattr(aio, name, constructed)
     monkeypatch.setitem(sys.modules, "azure.identity.aio", aio)
 
-    accepted = []
-
-    async def accept(_reader, writer):
-        accepted.append(True)
-        writer.close()
-        await writer.wait_closed()
-
     loopback = "127.0.0.1"  # DevSkim: ignore DS162092 - loopback-only preflight probe
-    server = await asyncio.start_server(accept, loopback, 0)
-    port = server.sockets[0].getsockname()[1]
+    listener = socket.socket()
+    listener.setblocking(False)
+    listener.bind((loopback, 0))
+    listener.listen()
+    port = listener.getsockname()[1]
     pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
 
     class ForbiddenProvider:
@@ -755,13 +751,20 @@ async def test_pooled_managed_identity_rejects_invalid_arguments_before_io(
                 managed_identity_tenant=tenant,
                 token_provider=ForbiddenProvider() if provider is True else None,
             )
-        await asyncio.sleep(0)
+        try:
+            connected, _ = await asyncio.wait_for(
+                asyncio.get_running_loop().sock_accept(listener),
+                timeout=0.25,
+            )
+        except asyncio.TimeoutError:
+            pass
+        else:
+            connected.close()
+            pytest.fail("invalid pooled identity configuration opened a socket")
         constructed.assert_not_called()
-        assert not accepted
     finally:
+        listener.close()
         await pool.aclose()
-        server.close()
-        await server.wait_closed()
 
 
 @pytest.mark.asyncio

@@ -640,7 +640,7 @@ async def test_pooled_managed_identity_warm_pool_isolates_tenants(
 @requires_pooled_identity
 @pytest.mark.parametrize("interrupt", ("cancel", "timeout"))
 async def test_pooled_managed_identity_wrapper_interrupt_releases_capacity(
-    connection_string, pooled_identity, credentials, interrupt
+    connection_string, pooled_identity, credentials, monkeypatch, interrupt
 ):
     async def token(credential):
         if len(credentials.instances) > 1:
@@ -657,12 +657,29 @@ async def test_pooled_managed_identity_wrapper_interrupt_releases_capacity(
             )
 
     credentials.get_hook = token
-    async with _identity_pool(acquire_timeout=1 if interrupt == "timeout" else 10) as pool:
+    pool = _identity_pool()
+    native_connect = load_py_core().PyAsyncConnection.connect
+    forwarded_budgets = []
+
+    def connect_with_later_native_budget(*args, **kwargs):
+        forwarded_budgets.append(kwargs["acquire_timeout"])
+        kwargs["acquire_timeout"] = 30
+        return native_connect(*args, **kwargs)
+
+    backend = SimpleNamespace(
+        PyAsyncConnection=SimpleNamespace(connect=connect_with_later_native_budget)
+    )
+    monkeypatch.setattr(
+        "mssql_python.async_query.async_connection.load_py_core",
+        lambda: backend,
+    )
+    async with pool:
         connect = asyncio.create_task(
             _AsyncConnection.connect(
                 _identity(connection_string),
                 autocommit=True,
                 pool=pool,
+                acquire_timeout=1 if interrupt == "timeout" else None,
                 managed_identity_tenant=MI_TENANT,
             )
         )
@@ -675,6 +692,7 @@ async def test_pooled_managed_identity_wrapper_interrupt_releases_capacity(
             with pytest.raises(OperationalError) as caught:
                 await asyncio.wait_for(connect, 5)
             assert caught.value.pool_reason == "AcquireTimeout"
+            assert 0 < forwarded_budgets[0] <= 1
 
         interrupted = credentials.instances[0]
         await asyncio.wait_for(interrupted.settled.wait(), 5)
@@ -703,8 +721,19 @@ def _raise_private_failure(name):
         raise RuntimeError(f"private-{name}-inner-diagnostic")
     except RuntimeError as cause:
         error = RuntimeError(f"private-{name}-outer-diagnostic")
-        error.add_note(f"private-{name}-note")
+        if hasattr(error, "add_note"):
+            error.add_note(f"private-{name}-note")
         raise error from cause
+
+
+async def test_private_failure_fixture_preserves_explicit_chain():
+    with pytest.raises(RuntimeError, match="private-fixture-outer-diagnostic") as caught:
+        _raise_private_failure("fixture")
+
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert str(caught.value.__cause__) == "private-fixture-inner-diagnostic"
+    if hasattr(caught.value, "add_note"):
+        assert caught.value.__notes__ == ["private-fixture-note"]
 
 
 @requires_pooled_identity

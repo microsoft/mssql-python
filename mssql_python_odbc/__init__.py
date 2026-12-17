@@ -29,18 +29,14 @@ __all__ = ["get_libs_dir", "__version__"]
 # into ``GetDriverPathCpp`` -- so the C++ resolver and this package can never
 # drift. Bump this one value to move to a new driver release.
 #
-# The bundled Microsoft ODBC driver is 18.6; the trailing components are
-# mssql-python-odbc's own packaging-revision counter. 18.6.2.1 is a metadata-only
-# re-release of 18.6.2 (license label corrected MIT -> proprietary; identical
-# binaries). 18.6.2.2 separates Linux wheel contents by libc: manylinux ships
-# glibc variants, while musllinux ships only Alpine/musl, for x86-64 and ARM64.
-# This is a packaging-only revision, not a new native driver build. A literal
-# "v1" suffix is not a valid PEP 440 version and +local versions are rejected by
-# PyPI, so the revision is expressed as a fourth numeric component.
+# This release bundles Windows 18.7.1.1 and Linux/macOS 18.7.2.1. The package
+# version follows the Unix driver release; Windows uses the corresponding
+# Microsoft release for that platform. manylinux ships glibc variants, while
+# musllinux ships only Alpine/musl, for x86-64 and ARM64.
 # ``mssql_python/pybind/CMakeLists.txt`` uses the leading MAJOR.MINOR, while
 # ``configure_dylibs.sh`` uses only MAJOR. Both accept the packaging revision
 # without changing the resolved native driver filenames.
-__version__ = "18.6.2.2"
+__version__ = "18.7.2.1"
 
 
 def get_libs_dir() -> str:

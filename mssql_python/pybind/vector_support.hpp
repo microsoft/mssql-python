@@ -7,19 +7,6 @@
 #include <cmath>
 #include <limits>
 
-enum SQLVECTORTYPE { SQL_VECTOR_TYPE_FLOAT32 = 0, SQL_VECTOR_TYPE_FLOAT16 = 1 };
-
-#pragma pack(push, 8)
-struct SQL_SS_VECTOR_STRUCT {
-    SQLSMALLINT dimension;
-    SQLVECTORTYPE type;
-    union {
-        float* f32;
-        float* f16;
-    } data;
-};
-#pragma pack(pop)
-
 inline size_t VectorBufferSize(size_t dimensions) {
     return sizeof(SQL_SS_VECTOR_STRUCT) + dimensions * sizeof(float);
 }
