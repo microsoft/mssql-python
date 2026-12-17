@@ -2834,7 +2834,8 @@ jobs:
           -r "$TOOLS/requirements.txt" \
         || ! python -I -c 'import sys; from diff_cover.diff_cover_tool import main; sys.exit(main())' \
           "$COVERAGE_XML" --compare-branch=HEAD^1 --ignore-staged --ignore-unstaged \
-          --format "markdown:$OUT/diff-coverage.md" --format "json:$OUT/diff-coverage.json"; then
+          --format "markdown:$OUT/diff-coverage.md" --format "json:$OUT/diff-coverage.json" \
+          2>&1 | sed 's/##/# #/g'; then
         echo "##vso[task.logissue type=warning]diff-cover failed; skipping coverage comment."
         exit 0
       fi
@@ -2847,6 +2848,10 @@ jobs:
         --head-sha "$(System.PullRequest.SourceCommitId)" \
         --output "$OUT/comment.md"
     displayName: 'Compute diff coverage and render PR comment'
+    # The PR controls coverage data printed here; ignore any ##vso commands it smuggles in.
+    target:
+      commands: restricted
+      settableVariables: none
     continueOnError: true
     timeoutInMinutes: 10
 

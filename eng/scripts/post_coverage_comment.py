@@ -27,8 +27,18 @@ MAX_COMMENT_CHARS = 60000
 LOW_COVERAGE_FILE_COUNT = 10
 
 
+def safe(text):
+    # The agent runs any output line containing "##vso[" as a command, and the PR controls
+    # coverage data and file names, so neutralize "##" and keep each message on one line.
+    return " ".join(str(text).split()).replace("##", "# #")
+
+
+def log(message):
+    print(safe(message))
+
+
 def warn(message):
-    print(f"##vso[task.logissue type=warning]{message}")
+    print(f"##vso[task.logissue type=warning]{safe(message)}")
 
 
 def overall_coverage(coverage_xml):
@@ -239,19 +249,19 @@ def post_sticky_comment(repo, pr_number, body, build_id, app_id, private_key):
             created = github(
                 "POST", f"/repos/{repo}/issues/{pr_number}/comments", auth, {"body": body}
             )
-            print(f"Created coverage comment {created['html_url']}")
+            log(f"Created coverage comment {created['html_url']}")
             return
         matches.sort(key=lambda c: (c["created_at"], c["id"]))
         newest_build = max(comment_build_id(c) for c in matches)
         if newest_build > build_id:
-            print(f"Coverage comment is from newer build {newest_build}; not updating for {build_id}.")
+            log(f"Coverage comment is from newer build {newest_build}; not updating for {build_id}.")
             return
         keep, duplicates = matches[0], matches[1:]
         github("PATCH", f"/repos/{repo}/issues/comments/{keep['id']}", auth, {"body": body})
-        print(f"Updated coverage comment {keep['html_url']}")
+        log(f"Updated coverage comment {keep['html_url']}")
         for duplicate in duplicates:
             github("DELETE", f"/repos/{repo}/issues/comments/{duplicate['id']}", auth)
-            print(f"Deleted duplicate coverage comment {duplicate['id']}")
+            log(f"Deleted duplicate coverage comment {duplicate['id']}")
     finally:
         try:
             github("DELETE", "/installation/token", auth)
@@ -280,7 +290,7 @@ def render(args):
         return 0
     with open(args.output, "w", encoding="utf-8") as stream:
         stream.write(body)
-    print(f"Rendered coverage comment to {args.output}")
+    log(f"Rendered coverage comment to {args.output}")
     return 0
 
 
