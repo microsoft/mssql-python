@@ -561,6 +561,53 @@ async def test_pooled_service_principal_rejects_untrusted_server_tenant(
     assert pooled_identity.get_last_access_token() is None
 
 
+@requires_pooled_service_principal
+async def test_pooled_service_principal_warm_pool_isolates_tenants(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        first = await _AsyncConnection.connect(
+            _service_principal(connection_string),
+            autocommit=True,
+            pool=pool,
+            entra_tenant=ENTRA_TENANT,
+        )
+        await first.close()
+        credential = credentials.instances[0]
+        assert pooled_identity.connection_count() == 1
+        assert pooled_identity.get_last_access_token() == credential.token
+
+        with pytest.raises(OperationalError) as rejected:
+            await _AsyncConnection.connect(
+                _service_principal(connection_string),
+                autocommit=True,
+                pool=pool,
+                entra_tenant="other-tenant",
+            )
+        assert "Entra authority tenant changed" in "".join(
+            traceback.format_exception(rejected.value)
+        )
+        assert pooled_identity.connection_count() == 2
+        assert len(credentials.instances) == 1
+        assert credential.scopes == ["https://database.windows.net/.default"]
+        assert credential.close_calls == 1
+        assert pooled_identity.get_last_access_token() is None
+
+        same_tenant = await _AsyncConnection.connect(
+            _service_principal(connection_string),
+            autocommit=True,
+            pool=pool,
+            entra_tenant=ENTRA_TENANT,
+        )
+        await assert_query(same_tenant)
+        await same_tenant.close()
+        assert pooled_identity.connection_count() == 2
+        assert len(credentials.instances) == 1
+        assert credential.scopes == ["https://database.windows.net/.default"]
+        assert credential.close_calls == 1
+        assert pooled_identity.has_received_token(credential.token)
+
+
 @requires_pooled_identity
 async def test_pooled_managed_identity_hit_reuses_session_without_a_token(
     connection_string, pooled_identity, credentials

@@ -202,6 +202,15 @@ class _AsyncConnection:
             if isolation_level is not None:
                 native_options["isolation_level"] = isolation_level
             if entra_tenant is not None:
+                signature = (
+                    getattr(py_core.PyAsyncConnection.connect, "__text_signature__", None) or ""
+                )
+                if "entra_tenant" not in signature:
+                    raise NotSupportedError(
+                        "Pooled Entra authentication requires an mssql-python-rs runtime "
+                        "supporting entra_tenant",
+                        "",
+                    )
                 native_options["entra_tenant"] = entra_tenant
             if managed_identity_tenant is not None:
                 native_options["managed_identity_tenant"] = managed_identity_tenant

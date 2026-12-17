@@ -15,7 +15,14 @@ from uuid import uuid4
 
 import pytest
 
-from mssql_python import DatabaseError, Error, InterfaceError, OperationalError, connect
+from mssql_python import (
+    DatabaseError,
+    Error,
+    InterfaceError,
+    NotSupportedError,
+    OperationalError,
+    connect,
+)
 from mssql_python.helpers import _PYCORE_CONNECTION_KEY_MAP
 from mssql_python.connection_string_builder import _ConnectionStringBuilder
 from mssql_python.connection_string_parser import _ConnectionStringParser
@@ -162,6 +169,10 @@ async def test_pooled_connect_forwards_native_pool_and_remaining_deadline():
 )
 async def test_connect_forwards_tenant_inputs_unchanged(entra_tenant, managed_identity_tenant):
     native_connect = AsyncMock(return_value=Mock())
+    native_connect.__text_signature__ = (
+        "($type, client_context_dict, python_logger=None, autocommit=False, "
+        "*, entra_tenant=None, managed_identity_tenant=None)"
+    )
     backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
     pool = object.__new__(_AsyncPool)
     native_pool = FakeNativePool()
@@ -208,6 +219,9 @@ async def test_connect_forwards_tenant_inputs_unchanged(entra_tenant, managed_id
 async def test_poolless_entra_tenant_reaches_native_interface_validation():
     native_error = load_py_core().InterfaceError("Invalid or unsupported pooled connection options")
     native_connect = AsyncMock(side_effect=native_error)
+    native_connect.__text_signature__ = (
+        "($type, client_context_dict, python_logger=None, autocommit=False, *, entra_tenant=None)"
+    )
     backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
 
     with patch(
@@ -232,6 +246,29 @@ async def test_poolless_entra_tenant_reaches_native_interface_validation():
         token_provider=None,
         entra_tenant="preferred-tenant",
     )
+
+
+@pytest.mark.asyncio
+async def test_entra_tenant_rejects_older_native_before_raw_type_error():
+    native_connect = AsyncMock(side_effect=TypeError("unexpected keyword argument 'entra_tenant'"))
+    native_connect.__text_signature__ = (
+        "($type, client_context_dict, python_logger=None, autocommit=False, "
+        "*, managed_identity_tenant=None)"
+    )
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        with pytest.raises(NotSupportedError, match="runtime supporting entra_tenant") as caught:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid",
+                entra_tenant="preferred-tenant",
+            )
+
+    assert caught.value.__cause__ is None
+    native_connect.assert_not_awaited()
 
 
 @pytest.mark.asyncio
