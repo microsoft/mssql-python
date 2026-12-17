@@ -120,6 +120,51 @@ alternate provider, and rebuild with interposition disabled afterward.
 
 ### 1.2 What the Build Does
 
+The CMake configure step downloads a hash-pinned official ODBC 18.7 SDK package
+and extracts its platform-specific `msodbcsql.h` into the private build directory.
+The header is used only for compilation: do not commit it, publish it as an artifact,
+or include it in a wheel. Refresh the package and header hashes in
+`eng/scripts/prepare_odbc_sdk.py` alongside driver upgrades. Linux requires `ar`
+from binutils; Windows administratively extracts the MSI without installing it.
+Configuration fails explicitly if the download or hash verification fails.
+
+The 18.7 provider payload was prepared by
+[ADO build 200162](https://dev.azure.com/sqlclientdrivers/mssql-python/_build/results?buildId=200162)
+from source `6a1ad1c96785d4515d9e33fb44803ce00d1d7bbb`. Its retained
+`drop_ODBC_BuildAll_BuildWheel/provider/mssql_python_odbc` inputs were verified
+against all three `drop_ODBC_BuildAll_LatestODBC_*` platform receipts before
+updating the source payload. Preserve the Linux `$ORIGIN` loader paths, both
+prepared macOS architectures, driver resources/licenses, and architecture-matched
+Windows VC runtime files when refreshing these inputs. On Windows x64, keep only
+`msvcp140.dll`, `vcruntime140.dll`, and `vcruntime140_1.dll` beside the driver;
+x86 needs only the first two. The existing constrained DLL loader searches the
+driver's directory for these dependencies, not its `vcredist` subdirectory.
+Keep the separate `vcredist/msvcp140.dll` build input and VS license:
+`build.bat` copies that runtime beside the Python extension. Do not copy the
+entire CRT installer payload. Provider wheels exclude the duplicate x64/x86
+`vcredist` build inputs; their VS license is retained in wheel metadata.
+The ARM64 VC runtime
+remains the existing ARM64 payload: the driver MSI contains no ARM64 CRT, and
+clean-machine ARM64 runtime qualification remains outstanding.
+
+The seven Linux driver license copies are losslessly transcoded from the vendor's
+Windows-1252 encoding to UTF-8 for correct display. Preserve the exact decoded text
+and CRLF line endings; do not use replacement decoding or manually repair characters.
+After refreshing a license, verify that encoding its UTF-8 text back to Windows-1252
+reproduces the original vendor bytes.
+
+`mssql_python_odbc/__init__.py` is the provider version source; `setup.py`
+derives its exact dependency pin automatically. Build the seven platform wheels
+with the existing `setup_odbc.py` / ODBC Build All flow before any authorized
+publication. A source change or local wheel build does not publish a provider.
+
+Each DBC now retains its ENV owner through native cleanup rather than relying
+on static destruction order. This addresses the reproduced teardown hang,
+not the separate, unproven `iconv_close` crash in issue #685. The isolated,
+no-database regression requires a test-interposition build and runs with
+`python -m pytest tests/test_009_pooling.py -k dbc_retains_environment -v`.
+Rebuild with interposition disabled before producing release wheels.
+
 1. **Cleans** existing `build/` directory
 2. **Detects** Python version and architecture
 3. **Configures** CMake with correct paths

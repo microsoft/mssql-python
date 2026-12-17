@@ -140,9 +140,12 @@ def _run_registered_application_interposition(body, conn_str):
 def _require_registered_application_candidate():
     import mssql_python_odbc
 
-    if mssql_python_odbc.__version__ == "18.6.2.2" and os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1":
+    if (
+        mssql_python_odbc.__version__ in ("18.6.2.2", "18.7.2.1")
+        and os.getenv("MSSQL_TEST_USER_AGENT_V2") != "1"
+    ):
         pytest.skip(
-            "ODBC 18.6.2.2 rejects attribute 1406; any other package version runs "
+            f"ODBC {mssql_python_odbc.__version__} rejects attribute 1406; other package versions run "
             "qualification automatically. Set MSSQL_TEST_USER_AGENT_V2=1 for a runtime overlay."
         )
 
@@ -154,7 +157,9 @@ def _require_registered_application_candidate():
         ("18.6.2.2", "0", True),
         ("18.6.2.2", "1", False),
         ("18.6.2.3", None, False),
-        ("18.7.2.1", None, False),
+        ("18.7.2.1", None, True),
+        ("18.7.2.1", "0", True),
+        ("18.7.2.1", "1", False),
         ("18.6.2.1", None, False),
     ],
 )
@@ -169,7 +174,9 @@ def test_registered_application_candidate_selection(
     else:
         monkeypatch.setenv("MSSQL_TEST_USER_AGENT_V2", preview)
     if should_skip:
-        with pytest.raises(pytest.skip.Exception, match="ODBC 18.6.2.2 rejects attribute 1406"):
+        with pytest.raises(
+            pytest.skip.Exception, match=rf"ODBC {re.escape(odbc_version)} rejects attribute 1406"
+        ):
             _require_registered_application_candidate()
     else:
         _require_registered_application_candidate()
@@ -2112,6 +2119,57 @@ def test_native_checked_cleanup_and_discard(conn_str, use_pool):
                 pooling(enabled=False)
             """),
         conn_str,
+    )
+
+
+def test_native_dbc_retains_environment_until_cleanup():
+    """Releasing the external ENV owner cannot free it before its DBC children."""
+    from mssql_python import ddbc_bindings
+
+    addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
+    if "SQLFreeHandle_ptr" not in addresses:
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested native cleanup pointer interposition is unavailable")
+        pytest.skip("Requires a test-interposition build")
+    _run_in_subprocess(
+        """
+        import ctypes as ct
+        import gc
+        import os
+        from mssql_python import ddbc_bindings as ddbc
+
+        free_pointer = ct.c_void_p.from_address(
+            ddbc.module._arrow_test_pointer_addresses["SQLFreeHandle_ptr"]
+        )
+        original_free = free_pointer.value
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        free_type = callback(ct.c_short, ct.c_short, ct.c_void_p)
+        freed = []
+        @free_type
+        def free_handle(kind, handle):
+            freed.append((kind, handle))
+            return 0
+
+        free_pointer.value = ct.cast(free_handle, ct.c_void_p).value
+        try:
+            env = ddbc.module._test_sql_handle(1, 100, None)
+            first = ddbc.module._test_sql_handle(2, 200, env)
+            last = ddbc.module._test_sql_handle(2, 300, env)
+            del env
+            gc.collect()
+            assert freed == [], freed
+            del first
+            gc.collect()
+            assert freed == [(2, 200)], freed
+            last._free_checked()
+            assert freed == [(2, 200), (2, 300)], freed
+            del last
+            gc.collect()
+            assert freed == [(2, 200), (2, 300), (1, 100)], freed
+        finally:
+            free_pointer.value = original_free
+        """,
+        "",
     )
 
 
