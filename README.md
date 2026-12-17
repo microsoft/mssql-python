@@ -176,10 +176,11 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 ### Asynchronous Entra ID authentication (preview)
 
 The internal `_AsyncConnection` API supports Entra authentication through
-`mssql_py_core.PyAsyncConnection.connect`, using direct, **unpooled** connections.
-This does not change synchronous authentication, synchronous query execution,
-or synchronous connection pooling. The async API remains under development and
-is not intended for production use.
+`mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
+connections. The only pooling exception is explicit user-assigned managed identity,
+described below. This does not change synchronous authentication, synchronous query
+execution, or synchronous connection pooling. The async API remains under development
+and is not intended for production use.
 
 Install the optional async Azure Identity dependencies:
 
@@ -197,6 +198,21 @@ Built-in async modes use `azure.identity.aio`:
 
 The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
+
+Explicit user-assigned managed identity can opt into the internal `_AsyncPool`
+only when the installed native `mssql-python-rs` runtime exposes pooled managed
+identity support. The committed `0.5.0` native pin does not include that support,
+so pinned release validation continues to skip this path. Supply all three inputs:
+
+- `Authentication=ActiveDirectoryMSI` with the non-nil managed identity client UUID in `UID`
+- the trusted concrete tenant in `managed_identity_tenant`
+- an explicit `_AsyncPool` in `pool`
+
+System-assigned managed identity, other Entra modes, `token_provider`,
+`Trusted_Connection=Yes` and a nonzero `ConnectRetryCount` remain unsupported
+with the async pool and fail before network I/O. Pooled user-assigned managed
+identity also rejects a supplied password. Direct, unpooled Entra connections
+keep the behavior described above.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
