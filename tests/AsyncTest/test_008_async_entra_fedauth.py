@@ -2,7 +2,11 @@
 
 import asyncio
 import contextvars
+import gc
+import logging
 import sys
+import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -26,8 +30,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
 
+import mssql_python.logging as driver_logging
 from mssql_python import OperationalError
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query._native import load_py_core
 
 pytestmark = pytest.mark.asyncio
 
@@ -157,6 +164,18 @@ async def assert_query(connection):
         assert tuple(await cursor.fetchone()) == (1,)
     finally:
         await cursor.close()
+
+
+@pytest.fixture
+def driver_log(caplog, monkeypatch):
+    gc.collect()
+    monkeypatch.setattr(driver_logging.logger, "_cached_level", logging.DEBUG)
+    with caplog.at_level(logging.DEBUG, logger="mssql_python"):
+        driver_logging.logger.addHandler(caplog.handler)
+        try:
+            yield caplog
+        finally:
+            driver_logging.logger.removeHandler(caplog.handler)
 
 
 @pytest.mark.parametrize(
@@ -388,3 +407,325 @@ async def test_concurrent_native_logins_keep_providers_separate(
         for provider in providers:
             assert provider.close_calls == 0
             await provider.close()
+
+
+# Pooled user-assigned managed identity through the internal async pool. Tokens are
+# synthetic; the mock server's FEDAUTHINFO authority uses the "test-tenant" tenant.
+
+
+def _native_pools_managed_identity():
+    try:
+        connect = load_py_core().PyAsyncConnection.connect
+    except ImportError:
+        return False
+    return "managed_identity_tenant" in (getattr(connect, "__text_signature__", None) or "")
+
+
+# The release build tests the committed native pin, which can predate pooled identity.
+requires_pooled_identity = pytest.mark.skipif(
+    not _native_pools_managed_identity(),
+    reason="installed mssql-python-rs predates pooled managed identity",
+)
+
+MI_CLIENT_ID = "11111111-2222-3333-4444-555555555555"
+OTHER_MI_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
+MI_TENANT = "test-tenant"
+
+
+@pytest.fixture
+def pooled_identity(fedauth_server, credentials):
+    if not hasattr(fedauth_server, "set_reset_connection_ack"):
+        pytest.skip("mock server predates pooled session reset")
+    fedauth_server.set_reset_connection_ack(True)
+
+    async def token(instance):
+        return SimpleNamespace(token=instance.token, expires_on=int(time.time()) + 3600)
+
+    credentials.get_hook = token
+    return fedauth_server
+
+
+def _identity(connection_string, client_id=MI_CLIENT_ID):
+    return connection_string + ";Authentication=ActiveDirectoryMSI;UID=" + client_id
+
+
+def _identity_pool(**overrides):
+    options = dict(acquire_timeout=10, cleanup_timeout=10, shutdown_timeout=10, max_size=1)
+    options.update(overrides)
+    return _AsyncPool(**options)
+
+
+@requires_pooled_identity
+async def test_pooled_managed_identity_hit_reuses_session_without_a_token(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        for _ in range(2):
+            connection = await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _identity(connection_string),
+                    autocommit=True,
+                    pool=pool,
+                    managed_identity_tenant=MI_TENANT,
+                ),
+                10,
+            )
+            await asyncio.wait_for(assert_query(connection), 5)
+            await connection.close()
+
+    assert pooled_identity.connection_count() == 1
+    assert len(credentials.instances) == 1
+    credential = credentials.instances[0]
+    assert credential.name == "ManagedIdentityCredential"
+    assert credential.options == {"client_id": MI_CLIENT_ID}
+    assert credential.scopes == ["https://database.windows.net/.default"]
+    assert credential.close_calls == 1
+
+
+@requires_pooled_identity
+async def test_pooled_managed_identity_partitions_by_client_id(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        for client_id in (MI_CLIENT_ID, OTHER_MI_CLIENT_ID):
+            connection = await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _identity(connection_string, client_id),
+                    autocommit=True,
+                    pool=pool,
+                    managed_identity_tenant=MI_TENANT,
+                ),
+                10,
+            )
+            await connection.close()
+
+    assert pooled_identity.connection_count() == 2
+    assert [credential.options for credential in credentials.instances] == [
+        {"client_id": MI_CLIENT_ID},
+        {"client_id": OTHER_MI_CLIENT_ID},
+    ]
+
+
+@requires_pooled_identity
+async def test_pooled_managed_identity_rejects_untrusted_server_tenant(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        with pytest.raises(OperationalError):
+            await asyncio.wait_for(
+                _AsyncConnection.connect(
+                    _identity(connection_string),
+                    pool=pool,
+                    managed_identity_tenant="other-tenant",
+                ),
+                10,
+            )
+
+    assert not credentials.instances
+    assert pooled_identity.get_last_access_token() is None
+
+
+@requires_pooled_identity
+async def test_pooled_managed_identity_warm_pool_isolates_tenants(
+    connection_string, pooled_identity, credentials
+):
+    async with _identity_pool() as pool:
+        first = await _AsyncConnection.connect(
+            _identity(connection_string),
+            autocommit=True,
+            pool=pool,
+            managed_identity_tenant=MI_TENANT,
+        )
+        await first.close()
+        credential = credentials.instances[0]
+        assert pooled_identity.get_last_access_token() == credential.token
+
+        with pytest.raises(OperationalError) as rejected:
+            await _AsyncConnection.connect(
+                _identity(connection_string),
+                autocommit=True,
+                pool=pool,
+                managed_identity_tenant="other-tenant",
+            )
+        assert "Entra authority tenant changed" in "".join(
+            traceback.format_exception(rejected.value)
+        )
+        assert len(credentials.instances) == 1
+        assert credential.scopes == ["https://database.windows.net/.default"]
+        assert credential.close_calls == 1
+        assert pooled_identity.get_last_access_token() is None
+        connections_after_rejection = pooled_identity.connection_count()
+
+        same_tenant = await _AsyncConnection.connect(
+            _identity(connection_string),
+            autocommit=True,
+            pool=pool,
+            managed_identity_tenant=MI_TENANT,
+        )
+        await assert_query(same_tenant)
+        await same_tenant.close()
+        assert pooled_identity.connection_count() == connections_after_rejection
+        assert len(credentials.instances) == 1
+
+
+@requires_pooled_identity
+@pytest.mark.parametrize("interrupt", ("cancel", "timeout"))
+async def test_pooled_managed_identity_wrapper_interrupt_releases_capacity(
+    connection_string, pooled_identity, credentials, monkeypatch, interrupt
+):
+    async def token(credential):
+        if len(credentials.instances) > 1:
+            return SimpleNamespace(
+                token=credential.token,
+                expires_on=int(time.time()) + 3600,
+            )
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            return SimpleNamespace(
+                token=credential.token,
+                expires_on=int(time.time()) + 3600,
+            )
+
+    credentials.get_hook = token
+    pool = _identity_pool()
+    native_connect = load_py_core().PyAsyncConnection.connect
+    forwarded_budgets = []
+
+    def connect_with_later_native_budget(*args, **kwargs):
+        forwarded_budgets.append(kwargs["acquire_timeout"])
+        kwargs["acquire_timeout"] = 30
+        return native_connect(*args, **kwargs)
+
+    backend = SimpleNamespace(
+        PyAsyncConnection=SimpleNamespace(connect=connect_with_later_native_budget)
+    )
+    monkeypatch.setattr(
+        "mssql_python.async_query.async_connection.load_py_core",
+        lambda: backend,
+    )
+    async with pool:
+        connect = asyncio.create_task(
+            _AsyncConnection.connect(
+                _identity(connection_string),
+                autocommit=True,
+                pool=pool,
+                acquire_timeout=1 if interrupt == "timeout" else None,
+                managed_identity_tenant=MI_TENANT,
+            )
+        )
+        await asyncio.wait_for(credentials.started.wait(), 5)
+        if interrupt == "cancel":
+            connect.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connect
+        else:
+            with pytest.raises(OperationalError) as caught:
+                await asyncio.wait_for(connect, 5)
+            assert caught.value.pool_reason == "AcquireTimeout"
+            assert 0 < forwarded_budgets[0] <= 1
+
+        interrupted = credentials.instances[0]
+        await asyncio.wait_for(interrupted.settled.wait(), 5)
+        await asyncio.wait_for(interrupted.closed.wait(), 5)
+        assert interrupted.close_calls == 1
+        assert not pooled_identity.has_received_token(interrupted.token)
+
+        replacement = await asyncio.wait_for(
+            _AsyncConnection.connect(
+                _identity(connection_string),
+                autocommit=True,
+                pool=pool,
+                managed_identity_tenant=MI_TENANT,
+            ),
+            5,
+        )
+        await assert_query(replacement)
+        await replacement.close()
+        assert len(credentials.instances) == 2
+        assert credentials.instances[1].close_calls == 1
+        assert pooled_identity.get_last_access_token() == credentials.instances[1].token
+
+
+def _raise_private_failure(name):
+    try:
+        raise RuntimeError(f"private-{name}-inner-diagnostic")
+    except RuntimeError as cause:
+        error = RuntimeError(f"private-{name}-outer-diagnostic")
+        if hasattr(error, "add_note"):
+            error.add_note(f"private-{name}-note")
+        raise error from cause
+
+
+async def test_private_failure_fixture_preserves_explicit_chain():
+    with pytest.raises(RuntimeError, match="private-fixture-outer-diagnostic") as caught:
+        _raise_private_failure("fixture")
+
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert str(caught.value.__cause__) == "private-fixture-inner-diagnostic"
+    if hasattr(caught.value, "add_note"):
+        assert caught.value.__notes__ == ["private-fixture-note"]
+
+
+@requires_pooled_identity
+@pytest.mark.parametrize("failure", ("token", "close"))
+async def test_pooled_managed_identity_wrapper_redacts_provider_failures(
+    connection_string, pooled_identity, credentials, driver_log, failure
+):
+    async def token(credential):
+        if failure == "token":
+            _raise_private_failure("token")
+        return SimpleNamespace(
+            token=credential.token,
+            expires_on=int(time.time()) + 3600,
+        )
+
+    async def close(_credential):
+        if failure == "close":
+            _raise_private_failure("close")
+
+    credentials.get_hook = token
+    credentials.close_hook = close
+    async with _identity_pool() as pool:
+        with pytest.raises(OperationalError) as caught:
+            await _AsyncConnection.connect(
+                _identity(connection_string),
+                autocommit=True,
+                pool=pool,
+                managed_identity_tenant=MI_TENANT,
+                python_logger=driver_logging.logger,
+            )
+
+        failed = credentials.instances[0]
+        await asyncio.wait_for(failed.closed.wait(), 5)
+        rendered = "".join(traceback.format_exception(caught.value))
+        for sentinel in (
+            f"private-{failure}-inner-diagnostic",
+            f"private-{failure}-outer-diagnostic",
+            f"private-{failure}-note",
+        ):
+            assert sentinel not in rendered
+            assert sentinel not in driver_log.text
+        assert "Async exception translation" in driver_log.text
+        assert failed.close_calls == 1
+        assert not pooled_identity.has_received_token(failed.token)
+
+        async def successful_token(credential):
+            return SimpleNamespace(
+                token=credential.token,
+                expires_on=int(time.time()) + 3600,
+            )
+
+        credentials.get_hook = successful_token
+        credentials.close_hook = None
+        replacement = await _AsyncConnection.connect(
+            _identity(connection_string),
+            autocommit=True,
+            pool=pool,
+            managed_identity_tenant=MI_TENANT,
+        )
+        await assert_query(replacement)
+        await replacement.close()
+        assert len(credentials.instances) == 2
+        assert credentials.instances[1].close_calls == 1
+        assert pooled_identity.get_last_access_token() == credentials.instances[1].token

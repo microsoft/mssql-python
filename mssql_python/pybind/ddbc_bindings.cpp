@@ -1429,6 +1429,10 @@ static bool CanReuseParamBuffers(const std::vector<ParamInfo>& infos) {
             case SQL_C_FLOAT:
             case SQL_C_DOUBLE:
                 break;
+            case SQL_C_DEFAULT:
+                // Ordinary NULLs allocate only an SQLLEN indicator; native JSON
+                // and vector NULLs are excluded before this layout is reused.
+                break;
             default:
                 return false;
         }
