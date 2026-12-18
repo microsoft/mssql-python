@@ -38,6 +38,7 @@ from mssql_python import (
     SQL_TYPE_TIMESTAMP,
     SQL_GUID,
     SQL_JSON,
+    SQL_DRIVER_NAME,
 )
 from mssql_python.constants import ConstantsDDBC
 from test_023_ssh_tunnel_gil_release import (
@@ -703,15 +704,23 @@ def test_json_tvp_failure_preserves_error_and_recovers(json_tvp_schema, cursor, 
     assert cursor.fetchval() == "[]"
 
 
+def _loads_mssql_odbc(db_connection):
+    # The cross-repo mssql-rs job replaces the bundled msodbcsql18 binary with mssql-odbc
+    # and keeps the msodbcsql18 provider identity, so only the loaded driver tells them apart.
+    return db_connection.getinfo(SQL_DRIVER_NAME).lower().startswith("mssqlodbc")
+
+
 @pytest.mark.skipif(
     os.environ.get("MSSQL_TEST_NATIVE_JSON") == "1",
     reason="Unsupported JSON TVP binding requires the shipped driver, not the preview",
 )
-def test_json_tvp_unsupported_bind_does_not_consume_or_fallback(cursor, tvp_schema):
+def test_json_tvp_unsupported_bind_does_not_consume_or_fallback(cursor, db_connection, tvp_schema):
     from mssql_python import get_native_provider_info
 
     if get_native_provider_info()["id"] != "msodbcsql18":
         pytest.skip("Tests classic driver's native JSON binding, not alternate-provider guard")
+    if _loads_mssql_odbc(db_connection):
+        pytest.skip("mssql-odbc supports JSON TVP columns")
     seen = []
 
     def rows():
@@ -730,6 +739,23 @@ def test_json_tvp_unsupported_bind_does_not_consume_or_fallback(cursor, tvp_sche
     assert cursor.execute(f"SELECT COUNT(*) FROM [{tvp_schema}].Calls").fetchval() == 0
     cursor.execute(f"EXEC [{tvp_schema}].CountRows ?", items(tvp_schema, [(1, "recovered")]))
     assert tuple(cursor.fetchone()) == (1, 1)
+
+
+def test_json_tvp_bind_reaches_nvarchar_column_on_mssql_odbc(cursor, db_connection, tvp_schema):
+    if not _loads_mssql_odbc(db_connection):
+        pytest.skip("Requires mssql-odbc JSON TVP column support")
+    value = TableValuedParameter(
+        "Items",
+        [("id", SQL_INTEGER), ("label", SQL_JSON)],
+        [(1, Json({"n": 1})), (2, None)],
+        schema=tvp_schema,
+    )
+    cursor.execute(f"EXEC [{tvp_schema}].Echo ?, ?, ?", 0, value, "")
+    rows = [tuple(row) for row in cursor.fetchall()]
+    assert [row[0] for row in rows] == [1, 2]
+    assert json.loads(rows[0][1]) == {"n": 1}
+    assert rows[1][1] is None
+    assert cursor.execute(f"SELECT COUNT(*) FROM [{tvp_schema}].Calls").fetchval() == 1
 
 
 def test_row_sequences_match_public_contract(cursor, tvp_schema):
