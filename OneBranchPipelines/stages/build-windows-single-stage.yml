@@ -144,7 +144,7 @@ stages:
             condition: eq('${{ parameters.pythonVersion }}', '3.14')
             displayName: 'Download and install Python 3.14 from NuGet'
           
-          # Python 3.10-3.13: Use standard Azure Pipelines task
+          # Python 3.11-3.13: Use standard Azure Pipelines task
           # UsePythonVersion@0 supports these versions natively
           - task: UsePythonVersion@0
             inputs:
@@ -216,7 +216,6 @@ stages:
               
               # Map version to NuGet package version
               $nugetVersion = switch ($pythonVer) {
-                "3.10" { "3.10.11" }
                 "3.11" { "3.11.9" }
                 "3.12" { "3.12.7" }
                 "3.13" { "3.13.0" }

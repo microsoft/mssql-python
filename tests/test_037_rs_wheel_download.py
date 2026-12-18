@@ -41,7 +41,7 @@ def _wheel(version="0.3.0", metadata_version=None):
 
 def _index(monkeypatch, *, version="0.3.0", content=None, duplicate=False, hash_value=None):
     content = _wheel(version) if content is None else content
-    name = f"mssql_python_rs-{version}-cp310-abi3-win_amd64.whl"
+    name = f"mssql_python_rs-{version}-cp311-abi3-win_amd64.whl"
     digest = hash_value or hashlib.sha256(content).hexdigest()
     anchor = f'<a href="https://files.example.test/{name}#sha256={digest}">{name}</a>'
     page = (anchor * (2 if duplicate else 1)).encode()
@@ -165,7 +165,7 @@ def test_rejects_insecure_index(tmp_path):
 
 
 def test_ignores_yanked_wheels(tmp_path, monkeypatch):
-    name = "mssql_python_rs-0.3.0-cp310-abi3-win_amd64.whl"
+    name = "mssql_python_rs-0.3.0-cp311-abi3-win_amd64.whl"
     page = f'<a href="https://example.test/{name}" data-yanked="broken">wheel</a>'
     monkeypatch.setattr(
         downloader.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(page.encode())

@@ -50,7 +50,7 @@ def _promoter_cli(argv):
 
 _REQUIRED = ["win-64", "osx-64", "osx-arm64", "linux-64", "linux-aarch64"]
 _ALLOWED = ["win-64", "win-arm64", "osx-64", "osx-arm64", "linux-64", "linux-aarch64"]
-_PYTHONS = ["3.10", "3.11", "3.12", "3.13", "3.14"]
+_PYTHONS = ["3.11", "3.12", "3.13", "3.14"]
 _MP_VER = "1.13.0"
 
 
@@ -574,14 +574,14 @@ def test_present_allowed_subdir_partial_matrix_fails():
     # must still fail the gate, else a half-finished allowed subdir slips to publish
     # simply because it is not in the required set.
     pkgs = _healthy_set()
-    pkgs.append(_binding("win-arm64", "3.10"))  # only one of five Pythons
+    pkgs.append(_binding("win-arm64", "3.11"))  # only one of four Pythons
     errors = _run(pkgs)
     assert any("win-arm64" in e and "INCOMPLETE" in e for e in errors)
 
 
 def test_win_arm64_reduced_matrix_passes_with_override():
     # win-arm64 legitimately ships only 3.12-3.14 (Anaconda `defaults` has no
-    # cryptography/pyodbc for 3.10/3.11). With the per-subdir override it must PASS.
+    # cryptography/pyodbc for 3.11). With the per-subdir override it must PASS.
     pkgs = _healthy_set()
     for py in ["3.12", "3.13", "3.14"]:
         pkgs.append(_binding("win-arm64", py))
@@ -673,7 +673,7 @@ def test_default_subdir_pythons_reduces_win_arm64():
 
 def test_conda_python_defaults_are_synchronized():
     args = cli.parser().parse_args(["validate", "--root", "unused"])
-    assert args.pythons == "3.10,3.11,3.12,3.13,3.14,3.15"
+    assert args.pythons == "3.11,3.12,3.13,3.14,3.15"
     assert args.subdir_pythons == "win-arm64=3.12,3.13,3.14,3.15"
     for path in (
         "OneBranchPipelines/conda-build-pipeline.yml",
@@ -692,7 +692,7 @@ def test_conda_python_defaults_are_synchronized():
     ) in build_source
 
 
-@pytest.mark.parametrize("selected", ["3.10,3.11,3.12,3.13,3.14,3.15", "3.12,3.15", ""])
+@pytest.mark.parametrize("selected", ["3.11,3.12,3.13,3.14,3.15", "3.12,3.15", ""])
 def test_posix_python_selection_survives_public_pipeline_variables(selected):
     source = (_ROOT / "OneBranchPipelines/steps/conda-build-validate-step-posix.yml").read_text(
         encoding="utf-8"
@@ -705,7 +705,7 @@ def test_posix_python_selection_survives_public_pipeline_variables(selected):
         )
     }
     # The agent overlays public pipeline variables after the explicit step environment.
-    step_env.update(PYTHON_VERSIONS="3.10,3.11,3.12,3.13,3.14")
+    step_env.update(PYTHON_VERSIONS="3.11,3.12,3.13,3.14")
     argument = re.search(r'--python-versions "\$\{(\w+):-\}"', source)
     assert argument is not None
     assert step_env.get(argument[1], "") == selected
@@ -758,7 +758,7 @@ def test_release_matrix_powershell_arguments(conda_matrix_step, selected):
         parameters["pythonVersions"] = selected
     env = dict(os.environ)
     env.update({name: parameters[parameter] for name, parameter in environment.items()})
-    env["PYTHON_VERSIONS"] = "3.10,3.11,3.12,3.13,3.14"
+    env["PYTHON_VERSIONS"] = "3.11,3.12,3.13,3.14"
     if kind == "release":
         start = step.index("        foreach ($policy in @(")
         script = step[start:]
@@ -1792,7 +1792,7 @@ def test_conda_container_shape_rejects_before_publication(tmp_path, monkeypatch,
 )
 def test_metadata_agreement_across_full_archive_matrix(tmp_path, capsys, build, depends, error):
     for subdir in _ALLOWED:
-        for py in _PYTHONS[2:] if subdir == "win-arm64" else _PYTHONS:
+        for py in _PYTHONS[1:] if subdir == "win-arm64" else _PYTHONS:
             minor = int(py.split(".")[1])
             index = {
                 "build": f"py{py.replace('.', '')}_0",
@@ -1801,7 +1801,7 @@ def test_metadata_agreement_across_full_archive_matrix(tmp_path, capsys, build, 
             if (subdir, py) == ("win-64", "3.12"):
                 index.update(build=build, depends=depends)
             _write_release_archive(tmp_path, folder=subdir, **index)
-    assert len(list(tmp_path.rglob("*.tar.bz2"))) == 28
+    assert len(list(tmp_path.rglob("*.tar.bz2"))) == 23
     assert _metadata_main(
         [
             "--root",
@@ -2426,16 +2426,16 @@ def test_metadata_cli_read_errors_are_controlled_without_hiding_bugs(
     "count, policy, message",
     [
         (0, [], "no conda packages"),
-        (33, [], "INCOMPLETE"),
-        (34, [], ""),
-        (34, ["--mssql-python-version", "wrong"], "!= expected"),
-        (34, ["--required-subdirs", ""], "must not be empty"),
-        (34, ["--required-subdirs", " , "], "must not be empty"),
-        (34, ["--allowed-subdirs", ""], "must not be empty"),
-        (34, ["--allowed-subdirs", " , "], "must not be empty"),
-        (34, ["--pythons", ""], "must not be empty"),
-        (34, ["--pythons", " , "], "must not be empty"),
-        (34, ["--allowed-subdirs", "invalid"], "not in allowed set"),
+        (28, [], "INCOMPLETE"),
+        (29, [], ""),
+        (29, ["--mssql-python-version", "wrong"], "!= expected"),
+        (29, ["--required-subdirs", ""], "must not be empty"),
+        (29, ["--required-subdirs", " , "], "must not be empty"),
+        (29, ["--allowed-subdirs", ""], "must not be empty"),
+        (29, ["--allowed-subdirs", " , "], "must not be empty"),
+        (29, ["--pythons", ""], "must not be empty"),
+        (29, ["--pythons", " , "], "must not be empty"),
+        (29, ["--allowed-subdirs", "invalid"], "not in allowed set"),
     ],
 )
 def test_metadata_cli_enforces_full_default_release_policy(
@@ -2443,10 +2443,10 @@ def test_metadata_cli_enforces_full_default_release_policy(
 ):
     packages = (
         _healthy_set()
-        + [_binding("win-arm64", py) for py in _PYTHONS[2:]]
+        + [_binding("win-arm64", py) for py in _PYTHONS[1:]]
         + [_binding(subdir, "3.15") for subdir in _ALLOWED]
     )
-    assert len(packages) == 34
+    assert len(packages) == 29
     monkeypatch.setattr(vcr, "collect_packages", lambda _root: packages[:count])
     assert _metadata_main(["--root", str(tmp_path), *policy]) == (1 if message else 0)
     output = capsys.readouterr()
@@ -2466,7 +2466,7 @@ def test_metadata_cli_enforces_full_default_release_policy(
 def test_metadata_cli_rejects_empty_policy_entries(
     tmp_path, monkeypatch, capsys, option, value, empty_entry
 ):
-    packages = _healthy_set() + [_binding("win-arm64", py) for py in _PYTHONS[2:]]
+    packages = _healthy_set() + [_binding("win-arm64", py) for py in _PYTHONS[1:]]
     monkeypatch.setattr(vcr, "collect_packages", lambda _root: packages)
     assert _metadata_main(["--root", str(tmp_path), option, empty_entry.format(value=value)]) == 1
     assert "must not be empty" in capsys.readouterr().err
@@ -2474,7 +2474,7 @@ def test_metadata_cli_rejects_empty_policy_entries(
 
 def test_metadata_cli_rejects_distinct_builds_in_one_matrix_cell(tmp_path, capsys):
     for subdir in _ALLOWED:
-        for py in _PYTHONS[2:] if subdir == "win-arm64" else _PYTHONS:
+        for py in _PYTHONS[1:] if subdir == "win-arm64" else _PYTHONS:
             _write_release_archive(
                 tmp_path,
                 folder=subdir,
@@ -2491,7 +2491,7 @@ def test_metadata_cli_rejects_distinct_builds_in_one_matrix_cell(tmp_path, capsy
     ]
     assert _metadata_main(policy) == 0
     _write_release_archive(tmp_path, build="py312_1")
-    assert len(list(tmp_path.rglob("*.tar.bz2"))) == 29
+    assert len(list(tmp_path.rglob("*.tar.bz2"))) == 24
     assert _metadata_main(policy) == 1
     assert "DUPLICATE" in capsys.readouterr().err
 

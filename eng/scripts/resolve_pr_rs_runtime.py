@@ -141,8 +141,8 @@ def select_nightly(page: str, index_url: str = DEV_INDEX) -> RuntimeSelection:
         parts = urlsplit(url)
         if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
             raise ValueError(f"Wheel download must use HTTPS without credentials: {filename}")
-        platform = tags.removeprefix("cp310-abi3-")
-        if not tags.startswith("cp310-abi3-") or platform not in EXPECTED_PLATFORMS:
+        platform = tags.removeprefix("cp311-abi3-")
+        if not tags.startswith("cp311-abi3-") or platform not in EXPECTED_PLATFORMS:
             raise ValueError(f"Unexpected newest nightly wheel tags: {filename}")
         digest = parse_qs(fragment, keep_blank_values=True).get("sha256", [])
         if len(digest) != 1 or not re.fullmatch(r"[a-fA-F0-9]{64}", digest[0]):

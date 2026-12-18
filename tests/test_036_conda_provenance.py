@@ -84,7 +84,7 @@ def _component_files(name, version, rs=None, python_tag="cp313"):
         else f"{python_tag}-{python_tag}-win_amd64"
     )
     if name == "mssql-python-rs" and python_tag == "cp315":
-        tag = "cp310-abi3-win_amd64"
+        tag = "cp311-abi3-win_amd64"
         files["mssql_py_core/mssql_py_core.pyd"] = files.pop(
             f"mssql_py_core/mssql_py_core.{python_tag}-win_amd64.pyd"
         )
@@ -404,7 +404,7 @@ def test_source_bound_release_components(tmp_path, monkeypatch, capsys, problem,
         versions["mssql-python-rs"] = "0.2.0"
     rs_prefix = "mssql_python_rs-0.2.0.dist-info/"
     binding_key = "mssql_python-1.15.0.dist-info/METADATA"
-    rs_tag = "cp310-abi3" if python_tag == "cp315" else "cp313-cp313"
+    rs_tag = "cp311-abi3" if python_tag == "cp315" else "cp313-cp313"
     selected = f"mssql_python_rs-0.2.0-{rs_tag}-win_amd64.whl"
     receipt = {
         "distribution_version": "0.2.0",
@@ -800,7 +800,7 @@ def test_manual_wheel_run_requires_unambiguous_matrix_and_successful_checks(chai
         signWindowsBinaries="True",
         windowsConfigs="- pyVer: 312\r\n  arch: x64\r\n- pyVer: 312\r\n  arch: arm64",
         macosConfigs="- pyVer: 312",
-        linuxConfigs="- tag: manylinux_2_28\n  arch: aarch64\n  pythonBins: cp310 cp311",
+        linuxConfigs="- tag: manylinux_2_28\n  arch: aarch64\n  pythonBins: cp311 cp312",
     )
     if problem is None:
         assert _verify(chain)["productionEligible"]
@@ -886,7 +886,7 @@ def test_duplicate_linux_shards_are_rejected(chain):
     configs = chain["pipelines/2199/runs/173176?api-version=7.1"]["templateParameters"][
         "linuxConfigs"
     ]
-    configs[0]["shard"] = "py310_312"
+    configs[0]["shard"] = "py311_312"
     configs.append(dict(configs[0]))
     with pytest.raises(ValueError, match="linuxConfigs contains duplicate jobs"):
         _verify(chain)
@@ -1619,7 +1619,7 @@ def test_rs_index_receipt_cannot_switch_release_and_development_sources(
         "distribution_version": version,
         "index_url": index,
         "version_override": override,
-        "wheel_sha256": {f"mssql_python_rs-{version}-cp310-abi3-win_amd64.whl": "a" * 64},
+        "wheel_sha256": {f"mssql_python_rs-{version}-cp311-abi3-win_amd64.whl": "a" * 64},
     }
     if valid:
         inputs.validate_rs_transport(receipt, {"mssql-python-rs": version})

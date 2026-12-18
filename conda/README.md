@@ -145,7 +145,7 @@ macOS retains its external Homebrew/MacPorts OpenSSL prerequisite for encryption
 Conda OpenSSL alone does not satisfy the driver's system-path lookup.
 
 The release goal is the matching PyPI release's public API and supported feature
-behavior on all 34 ordinary CPython variants: 3.10-3.15 on win-64, linux-64,
+behavior on all 29 ordinary CPython variants: 3.11-3.15 on win-64, linux-64,
 linux-aarch64, osx-64 and osx-arm64; 3.12-3.15 on win-arm64. Free-threaded CPython
 (including `cp315t`) and musllinux are not Conda targets. No silent removal of
 required native functionality is acceptable. Optional features require their
