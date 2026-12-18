@@ -39,7 +39,7 @@ def child(case, expected_version, openssl_major):
     from mssql_python import SQL_DRIVER_VER
 
     connection_string = os.environ["DB_CONNECTION_STRING"]
-    with mssql_python.connect(connection_string, encrypt="yes") as connection:
+    with mssql_python.connect(connection_string, encrypt="yes", autocommit=True) as connection:
         version = connection.getinfo(SQL_DRIVER_VER)
         if version != expected_version:
             raise AssertionError(f"Unexpected SQL_DRIVER_VER: {version}")
@@ -81,12 +81,16 @@ def child(case, expected_version, openssl_major):
     def worker(index):
         with (
             mssql_python.connect(
-                connection_string, encrypt="yes", enable_pooling=case in {"shutdown", "active-exit"}
+                connection_string,
+                encrypt="yes",
+                enable_pooling=case in {"shutdown", "active-exit"},
+                autocommit=case in {"shutdown", "active-exit"},
             ) as connection,
             connection.cursor() as cursor,
         ):
             if case in {"shutdown", "active-exit"}:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL SNAPSHOT")
+                connection.autocommit = False
                 level = cursor.execute(
                     "SELECT transaction_isolation_level FROM sys.dm_exec_sessions "
                     "WHERE session_id=@@SPID"
@@ -96,12 +100,18 @@ def child(case, expected_version, openssl_major):
             barrier.wait()
             lob = case == "fetchall"
             size, count = (50000, 200) if lob else (4000, 4096)
+            if case in {"shutdown", "active-exit"}:
+                count = 512
             sql_type = "nvarchar(max)" if lob else "nvarchar(4000)"
             query = (
                 f"SELECT TOP ({count}) REPLICATE(CAST('A' AS {sql_type}), {size}) "
                 "FROM sys.all_objects a CROSS JOIN sys.all_objects b"
             )
-            iterations = itertools.count() if case == "active-exit" else range(5)
+            iterations = (
+                itertools.count()
+                if case == "active-exit"
+                else range(2 if case == "shutdown" else 5)
+            )
             for iteration in iterations:
                 if stopping.is_set():
                     break

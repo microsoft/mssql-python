@@ -233,16 +233,16 @@ jobs:
           export DYLD_LIBRARY_PATH="$(brew --prefix openssl@3)/lib"
           unset DYLD_FALLBACK_LIBRARY_PATH
           EXPECTED_VERSION=18.07.0002
-          BASELINE=()
+          PROBE_OPTIONS=(--label "published-$PACKAGE_VERSION")
           if [[ "$PACKAGE_VERSION" == 1.19.0 ]]; then
             EXPECTED_VERSION=18.06.0002
-            BASELINE=(--baseline)
+            PROBE_OPTIONS+=(--baseline)
           fi
           cd "$RUNNER_TEMP/issue685"
           python probes/qualify_odbc_issues.py --require-arm64 \
             --expected-version "$EXPECTED_VERSION" --openssl-major 3 \
-            --cases shutdown active-exit --repetitions 25 --timeout 900 \
-            --label "published-$PACKAGE_VERSION" "${BASELINE[@]}" \
+            --cases shutdown active-exit --repetitions 25 --timeout 240 \
+            "${PROBE_OPTIONS[@]}" \
             --output "$GITHUB_WORKSPACE/evidence/teardown.json"
       - name: Collect native crash reports
         if: always()
