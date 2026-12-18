@@ -3,6 +3,10 @@ name: ODBC issue qualification
 on:
   workflow_dispatch:
     inputs:
+      published_teardown:
+        description: Test published 1.19.0 and 1.20.0 wheels for issue 685 only
+        type: boolean
+        default: false
       repetitions:
         description: Candidate repetitions per case per shard (default total 50 per Python)
         type: number
@@ -30,6 +34,7 @@ permissions:
 
 jobs:
   macos-arm64:
+    if: ${{ !inputs.published_teardown }}
     runs-on: macos-26
     timeout-minutes: 180
     strategy:
@@ -144,3 +149,126 @@ jobs:
           name: macos-arm64-odbc-${{ matrix.python }}-shard-${{ matrix.shard }}
           path: evidence/
           if-no-files-found: warn
+
+  published-teardown:
+    if: ${{ inputs.published_teardown }}
+    runs-on: macos-26
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+        package: ['1.19.0', '1.20.0']
+        shard: [0, 1]
+    env:
+      MSSQL_PYTHON_NATIVE_PROVIDER: msodbcsql18
+      DOCKER_CONTEXT: colima
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: arm64
+      - name: Install published wheels and disposable SQL prerequisites
+        env:
+          PACKAGE_VERSION: ${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          python -c "import platform; assert platform.machine() == 'arm64', platform.machine()"
+          brew install openssl@3 docker colima qemu lima-additional-guestagents
+          python -m pip install --only-binary=:all: "mssql-python==$PACKAGE_VERSION"
+          mkdir -p "$RUNNER_TEMP/issue685/probes" "$GITHUB_WORKSPACE/evidence"
+          cp eng/scripts/qualify_odbc_issues.py "$RUNNER_TEMP/issue685/probes/"
+          touch "$RUNNER_TEMP/issue685/started"
+          cd "$RUNNER_TEMP/issue685"
+          python - <<'PY'
+          import importlib.metadata as metadata
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import sys
+          import mssql_python
+          assert metadata.version("mssql-python") == os.environ["PACKAGE_VERSION"]
+          assert not Path(mssql_python.__file__).resolve().is_relative_to(
+              Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          ), mssql_python.__file__
+          receipt = {
+              "mssql-python": metadata.version("mssql-python"),
+              "mssql-python-odbc": metadata.version("mssql-python-odbc"),
+              "mssql-python-rs": metadata.version("mssql-python-rs"),
+              "module": mssql_python.__file__,
+              "python": sys.version,
+              "platform": platform.platform(),
+              "machine": platform.machine(),
+          }
+          print(json.dumps(receipt, indent=2))
+          (Path(os.environ["GITHUB_WORKSPACE"]) / "evidence/packages.json").write_text(
+              json.dumps(receipt, indent=2)
+          )
+          PY
+      - name: Start disposable SQL Server with SNAPSHOT isolation
+        run: |
+          set -euo pipefail
+          python -c "import subprocess; subprocess.run(['colima', 'start', '--arch', 'x86_64', '--vm-type', 'qemu', '--mount-type', '9p', '--cpu', '4', '--memory', '8', '--disk', '30', '--dns', '1.1.1.1', '--dns', '8.8.8.8'], check=True, timeout=1200)"
+          DB_PASSWORD="LocalOnly!$(openssl rand -hex 16)"
+          echo "::add-mask::$DB_PASSWORD"
+          export DB_PASSWORD
+          echo "DB_PASSWORD=$DB_PASSWORD" >> "$GITHUB_ENV"
+          echo "DB_CONNECTION_STRING=Server=tcp:127.0.0.1,1433;Database=TestDB;UID=sa;PWD=$DB_PASSWORD;Encrypt=yes;TrustServerCertificate=yes" >> "$GITHUB_ENV"
+          python eng/scripts/setup_sql_container.py --name issue685 \
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB" \
+            --image mcr.microsoft.com/mssql/server:2022-latest --database TestDB --colima
+          export SQLCMDPASSWORD="$DB_PASSWORD"
+          docker exec -e SQLCMDPASSWORD issue685 /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -C -b \
+            -Q "ALTER DATABASE TestDB SET ALLOW_SNAPSHOT_ISOLATION ON"
+      - name: Repeat pooled encrypted shutdown and libc exit with published packages
+        env:
+          PACKAGE_VERSION: ${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          export DYLD_LIBRARY_PATH="$(brew --prefix openssl@3)/lib"
+          unset DYLD_FALLBACK_LIBRARY_PATH
+          EXPECTED_VERSION=18.07.0002
+          BASELINE=()
+          if [[ "$PACKAGE_VERSION" == 1.19.0 ]]; then
+            EXPECTED_VERSION=18.06.0002
+            BASELINE=(--baseline)
+          fi
+          cd "$RUNNER_TEMP/issue685"
+          python probes/qualify_odbc_issues.py --require-arm64 \
+            --expected-version "$EXPECTED_VERSION" --openssl-major 3 \
+            --cases shutdown active-exit --repetitions 25 --timeout 900 \
+            --label "published-$PACKAGE_VERSION" "${BASELINE[@]}" \
+            --output "$GITHUB_WORKSPACE/evidence/teardown.json"
+      - name: Collect native crash reports
+        if: always()
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          import time
+          marker = Path(os.environ["RUNNER_TEMP"]) / "issue685/started"
+          if marker.exists():
+              time.sleep(5)
+              destination = Path(os.environ["GITHUB_WORKSPACE"]) / "evidence/crashes"
+              destination.mkdir(parents=True, exist_ok=True)
+              for report in (Path.home() / "Library/Logs/DiagnosticReports").glob("*.ips"):
+                  if report.stat().st_mtime >= marker.stat().st_mtime:
+                      shutil.copy2(report, destination / report.name)
+          PY
+      - name: Clean up owned SQL container
+        if: always()
+        run: |
+          python eng/scripts/setup_sql_container.py --cleanup --name issue685 \
+            --owner "$GITHUB_RUN_ID.$GITHUB_JOB" --colima
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: issue685-${{ matrix.package }}-py${{ matrix.python }}-${{ matrix.shard }}
+          path: evidence/
+          if-no-files-found: error
