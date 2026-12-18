@@ -246,7 +246,7 @@ def post(args):
     except (OSError, UnicodeError):
         warn("No readable GitHub checkout token; skipping coverage comment.")
         return 0
-    if not re.fullmatch(r"ghs_[A-Za-z0-9_]+", token):
+    if not re.fullmatch(r"[!-~]+", token):
         warn("Unexpected GitHub checkout token format; skipping coverage comment.")
         return 0
     try:
