@@ -2894,9 +2894,11 @@ jobs:
         fi
         echo "##vso[task.logissue type=warning]Coverage comment tooling is not on the target branch yet; using this PR's copy."
       fi
+      # Snippets are off: diff-cover would otherwise copy source lines (which a PR could
+      # symlink to the token file) into the public comment.
       if ! python -I -m pip install --disable-pip-version-check --quiet --require-hashes \
           -r "$TOOLS/requirements.txt" \
-        || ! python -I -c 'import sys; from diff_cover.diff_cover_tool import main; sys.exit(main())' \
+        || ! python -I -c 'import sys; from diff_cover.report_generator import MarkdownReportGenerator; MarkdownReportGenerator.include_snippets = False; from diff_cover.diff_cover_tool import main; sys.exit(main())' \
           "$COVERAGE_XML" --compare-branch=HEAD^1 --ignore-staged --ignore-unstaged \
           --format "markdown:$OUT/diff-coverage.md,json:$OUT/diff-coverage.json" \
           2>&1 | sed 's/#/# /g'; then
