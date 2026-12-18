@@ -1,7 +1,10 @@
 """Fixed workloads shared by the base and candidate profiler benchmark builds."""
 
+import asyncio
 from functools import partial
+import os
 import time
+import warnings
 
 from profiler import scenarios
 
@@ -405,6 +408,50 @@ def narrow_fetchall_control(conn, ctx, integers=False):
             ctx.disable()
 
 
+ASYNC_POOL_CHECKOUTS = 100
+
+
+def async_pool_checkout(_conn, ctx):
+    """Time warm pooled async checkouts; pool setup, warm-up and shutdown are not timed."""
+    from mssql_python.async_query import _AsyncConnection, _AsyncPool
+
+    # The profiler's own connection uses the same string; pooling needs it unparsed.
+    connection_string = os.environ["DB_CONNECTION_STRING"]
+
+    async def checkouts():
+        pool = _AsyncPool(acquire_timeout=30, cleanup_timeout=30, shutdown_timeout=30, max_size=1)
+        try:
+            # Open the single physical session first so every timed checkout is a hit.
+            warm = await _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
+            await warm.close()
+            ctx.enable()
+            try:
+                start = time.perf_counter()
+                for _ in range(ASYNC_POOL_CHECKOUTS):
+                    connection = await _AsyncConnection.connect(
+                        connection_string, autocommit=True, pool=pool
+                    )
+                    await connection.close()
+                wall_ms = (time.perf_counter() - start) * 1000
+                cpp, py = ctx.collect()
+            finally:
+                ctx.disable()
+            return wall_ms, cpp, py
+        finally:
+            await pool.aclose()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        wall_ms, cpp, py = asyncio.run(checkouts())
+    return dict(
+        title="Async pool checkout",
+        wall_ms=wall_ms,
+        cpp=cpp,
+        py=py,
+        detail=f"Checkouts: {ASYNC_POOL_CHECKOUTS}; max_size: 1; mode: warm",
+    )
+
+
 def row_to_dict(conn, table, ctx):
     """Convert fetched rows with warm mapping metadata; fetch and validation are not timed."""
     names = tuple(f"c{column}" for column in range(32))
@@ -487,5 +534,6 @@ def registry():
             )
     result["narrow_varchar_fetchall"] = (narrow_fetchall_control, False)
     result["narrow_integer_fetchall"] = (partial(narrow_fetchall_control, integers=True), False)
+    result["async_pool_checkout"] = (async_pool_checkout, False)
     result["row_to_dict"] = (row_to_dict, True)
     return result
