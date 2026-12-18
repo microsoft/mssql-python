@@ -12,7 +12,7 @@ Functions:
 import pytest
 import os
 import re
-from mssql_python import connect
+from mssql_python import SQL_DRIVER_NAME, connect
 from mssql_python.connection_string_parser import sanitize_connection_string
 import time
 
@@ -49,6 +49,11 @@ def is_azure_sql_connection(conn_str):
     # Look for Server= or server= followed by database.windows.net
     server_match = re.search(r"server\s*=\s*[^;]*database\.windows\.net", conn_str_lower)
     return server_match is not None
+
+
+def loads_mssql_odbc(connection):
+    # Cross-repo CI swaps the DLL/SO without changing the Python provider ID.
+    return connection.getinfo(SQL_DRIVER_NAME).lower().startswith("mssqlodbc.")
 
 
 def pytest_configure(config):

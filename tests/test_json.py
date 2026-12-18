@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from conftest import loads_mssql_odbc
 from mssql_python import (
     Cursor,
     DataError,
@@ -28,6 +29,7 @@ from mssql_python import (
     SQL_SS_JSON,
     SQL_VARCHAR,
     connect,
+    get_native_provider_info,
 )
 from mssql_python.json import _decode_json, _reject_json_parameters
 
@@ -238,6 +240,11 @@ def test_async_json_batch_guard_preserves_iterator_boundary(monkeypatch):
     assert consumed == ["first"]
 
 
+def _assert_native_json_metadata(cursor):
+    cursor.execute("SELECT CAST(N'{}' AS JSON) OPTION (RECOMPILE)")
+    assert cursor._column_sql_types == [SQL_SS_JSON], "Provider must report native JSON"
+
+
 @pytest.fixture
 def json_connection(conn_str):
     """Run preview success cases on a server isolated from shipped-driver CI legs."""
@@ -245,9 +252,34 @@ def json_connection(conn_str):
         pytest.skip("Set MSSQL_TEST_NATIVE_JSON=1 with a qualified JSON provider and server")
     with connect(conn_str) as connection:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT CAST(N'{}' AS JSON) OPTION (RECOMPILE)")
-            assert cursor._column_sql_types == [SQL_SS_JSON], "Provider must report native JSON"
+            _assert_native_json_metadata(cursor)
         yield connection
+
+
+@pytest.fixture
+def scalar_json_connection(conn_str, request):
+    if os.environ.get("MSSQL_TEST_NATIVE_JSON") == "1":
+        yield request.getfixturevalue("json_connection")
+        return
+    if get_native_provider_info()["id"] != "msodbcsql18":
+        pytest.skip("Requires the msodbcsql18 Python provider")
+    with connect(conn_str) as connection:
+        if not loads_mssql_odbc(connection):
+            pytest.skip("Requires the swapped mssql-odbc driver or the JSON preview")
+        with connection.cursor() as cursor:
+            if cursor.execute("SELECT TYPE_ID(N'json')").fetchval() is None:
+                pytest.skip("Server does not support JSON")
+            _assert_native_json_metadata(cursor)
+        yield connection
+
+
+@pytest.fixture
+def shipped_json_bind_connection(db_connection):
+    if get_native_provider_info()["id"] != "msodbcsql18":
+        pytest.skip("Tests native HY004 translation, not the alternate-provider Python guard")
+    if loads_mssql_odbc(db_connection):
+        pytest.skip("mssql-odbc supports native JSON scalar binding")
+    return db_connection
 
 
 @pytest.mark.skipif(
@@ -256,13 +288,11 @@ def json_connection(conn_str):
 )
 @pytest.mark.parametrize("operation", ["execute", "executemany"])
 def test_json_unsupported_bind_preserves_diagnostics_and_cursor_reuse(
-    db_connection, monkeypatch, operation
+    shipped_json_bind_connection, monkeypatch, operation
 ):
-    from mssql_python import ddbc_bindings, get_native_provider_info
+    from mssql_python import ddbc_bindings
 
-    if get_native_provider_info()["id"] != "msodbcsql18":
-        pytest.skip("Tests native HY004 translation, not the alternate-provider Python guard")
-
+    db_connection = shipped_json_bind_connection
     with db_connection.cursor() as cursor:
         cursor.execute("CREATE TABLE #json_hy004 (id INT, doc NVARCHAR(MAX))")
         try:
@@ -307,12 +337,8 @@ def test_json_unsupported_bind_preserves_diagnostics_and_cursor_reuse(
     reason="Unsupported-bind regression requires the shipped driver, not the JSON preview",
 )
 @pytest.mark.parametrize("inout", [False, True])
-def test_json_callproc_output_unsupported_bind(db_connection, inout):
-    from mssql_python import get_native_provider_info
-
-    if get_native_provider_info()["id"] != "msodbcsql18":
-        pytest.skip("Tests native HY004 translation, not the alternate-provider Python guard")
-    with db_connection.cursor() as cursor:
+def test_json_callproc_output_unsupported_bind(shipped_json_bind_connection, inout):
+    with shipped_json_bind_connection.cursor() as cursor:
         cursor.execute("""
             CREATE PROCEDURE #json_unsupported_output @value NVARCHAR(MAX) OUTPUT AS
             BEGIN SET NOCOUNT ON; SET @value=N'{}'; END
@@ -587,9 +613,9 @@ def test_json_fetch_modes(json_connection, fetch, mode, serialized):
 
 
 @pytest.mark.parametrize("size", [10, 4000, 4001, 70000])
-def test_json_large_array_binding_and_nulls(json_connection, size):
+def test_json_large_array_binding_and_nulls(scalar_json_connection, size):
     document = {"payload": "\U0001f600" * size}
-    with json_connection.cursor() as cursor:
+    with scalar_json_connection.cursor() as cursor:
         cursor.execute("CREATE TABLE #json_batch (id INT, doc JSON NULL)")
         rows = [(0, None), (1, Json(document)), (2, Json([]))]
         cursor.executemany("INSERT INTO #json_batch VALUES (?, ?)", rows)
@@ -1068,8 +1094,8 @@ def test_json_parameter_styles_and_streamed_companion(json_connection):
         assert tuple(cursor.fetchone()) == (1, 2)
 
 
-def test_json_large_scalar_and_cursor_reuse(json_connection):
-    with json_connection.cursor() as cursor:
+def test_json_large_scalar_and_cursor_reuse(scalar_json_connection):
+    with scalar_json_connection.cursor() as cursor:
         cursor.json_output = "objects"
         for value in [{}, {"v": "\U0001f600" * 70000}, []]:
             cursor.execute("SELECT CAST(? AS JSON)", Json(value))
@@ -1145,8 +1171,8 @@ def test_json_callproc_execution_snapshot_and_nextset(json_connection, monkeypat
 
 @pytest.mark.parametrize("mode", ["text", "objects"])
 @pytest.mark.parametrize("initial", [None, {"v": []}, {"v": "\U0001f600\u4e2d" * 10000, "n": None}])
-def test_json_callproc_bound_outputs_and_reuse(json_connection, mode, initial):
-    with json_connection.cursor() as cursor:
+def test_json_callproc_bound_outputs_and_reuse(scalar_json_connection, mode, initial):
+    with scalar_json_connection.cursor() as cursor:
         cursor.execute("""
             CREATE PROCEDURE #json_outputs @out JSON OUTPUT, @io JSON OUTPUT AS
             BEGIN

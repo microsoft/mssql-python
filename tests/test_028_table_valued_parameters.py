@@ -38,8 +38,8 @@ from mssql_python import (
     SQL_TYPE_TIMESTAMP,
     SQL_GUID,
     SQL_JSON,
-    SQL_DRIVER_NAME,
 )
+from conftest import loads_mssql_odbc
 from mssql_python.constants import ConstantsDDBC
 from test_023_ssh_tunnel_gil_release import (
     WATCHDOG_SECONDS,
@@ -704,12 +704,6 @@ def test_json_tvp_failure_preserves_error_and_recovers(json_tvp_schema, cursor, 
     assert cursor.fetchval() == "[]"
 
 
-def _loads_mssql_odbc(db_connection):
-    # The cross-repo mssql-rs job replaces the bundled msodbcsql18 binary with mssql-odbc
-    # and keeps the msodbcsql18 provider identity, so only the loaded driver tells them apart.
-    return db_connection.getinfo(SQL_DRIVER_NAME).lower().startswith("mssqlodbc")
-
-
 @pytest.mark.skipif(
     os.environ.get("MSSQL_TEST_NATIVE_JSON") == "1",
     reason="Unsupported JSON TVP binding requires the shipped driver, not the preview",
@@ -719,7 +713,7 @@ def test_json_tvp_unsupported_bind_does_not_consume_or_fallback(cursor, db_conne
 
     if get_native_provider_info()["id"] != "msodbcsql18":
         pytest.skip("Tests classic driver's native JSON binding, not alternate-provider guard")
-    if _loads_mssql_odbc(db_connection):
+    if loads_mssql_odbc(db_connection):
         pytest.skip("mssql-odbc supports JSON TVP columns")
     seen = []
 
@@ -742,7 +736,7 @@ def test_json_tvp_unsupported_bind_does_not_consume_or_fallback(cursor, db_conne
 
 
 def test_json_tvp_bind_reaches_nvarchar_column_on_mssql_odbc(cursor, db_connection, tvp_schema):
-    if not _loads_mssql_odbc(db_connection):
+    if not loads_mssql_odbc(db_connection):
         pytest.skip("Requires mssql-odbc JSON TVP column support")
     value = TableValuedParameter(
         "Items",
