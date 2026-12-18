@@ -1109,7 +1109,8 @@ with connect(connection_string, VectorTypeSupport="v2") as source_connection:
 ```
 
 Vector unit tests run without SQL Server. End-to-end tests in
-`tests/test_025_vector.py` exercise v1/FLOAT32, v2/FLOAT32, and v2/FLOAT16:
+`tests/test_025_vector.py` exercise the same matrix with either `msodbcsql18` or
+`mssql-odbc`: v1/FLOAT32, v2/FLOAT32, and v2/FLOAT16:
 scalar and batch binding (including explicitly hinted lists, pyformat,
 typed/all-NULL arrays and streamed text), numeric boundaries and error recovery,
 every row fetch method including `fetchval()`, metadata/row access, output converters,
@@ -1124,24 +1125,41 @@ bridge is absent; native Arrow fetch coverage does not require that bridge.
 Set `DB_CONNECTION_STRING` outside source control to enable the live tests.
 The database principal needs permission to create tables, procedures, and table
 types in `dbo`; named test objects use unique names and are dropped in cleanup.
-The v2 cases additionally require `MSSQL_TEST_VECTOR_FLOAT16=1`, ODBC 18.7.1.1+,
-and a FLOAT16-capable server. For example, from PowerShell:
+The v2 cases additionally require `MSSQL_TEST_VECTOR_FLOAT16=1`, a v2-capable
+provider (ODBC 18.7.1.1+ for `msodbcsql18`), and a FLOAT16-capable server.
+Install both provider packages in the test environment; when qualifying a Rust
+change, install the `mssql-python-rs` wheel containing that candidate driver.
+Run each provider in a separate Python process against the same endpoint,
+because provider selection freezes when the native driver loads. For example,
+from PowerShell after provisioning a compatible server and both drivers:
 
 ```powershell
-python -m pytest tests\test_025_vector.py -k live -v
-# Enable the full v2 matrix only after provisioning a compatible driver/server:
 $env:MSSQL_TEST_VECTOR_FLOAT16 = "1"
-python -m pytest tests\test_025_vector.py -v
+$env:MSSQL_PYTHON_NATIVE_PROVIDER = "msodbcsql18"
+python -m pytest tests\test_025_vector.py -k "live and not bulkcopy" -v --junitxml=vector-msodbcsql18.xml
+$env:MSSQL_PYTHON_NATIVE_PROVIDER = "mssql-odbc"
+python -m pytest tests\test_025_vector.py -k "live and not bulkcopy" -v --junitxml=vector-mssql-odbc.xml
 ```
 
-Servers without the built-in vector type and the unqualified alternate provider
-are explicitly skipped, so existing SQL Server 2022 validation legs remain
-usable. The server check reads `sys.types`, not a version banner, and does not
-suppress connection or query errors.
+The JUnit reports record `vector_` suite properties for the actual provider ID,
+package version, resolved library path, driver version, and server version.
+Missing driver or server version metadata fails qualification with provider,
+package-version, and library-path diagnostics rather than recording `"None"`.
+Run these commands without pytest-xdist (`-n`): pytest does not support
+`record_testsuite_property` with xdist. Bulk-copy tests are excluded above
+because they exercise the separate pycore/TDS bridge, not the selected ODBC
+provider; run the full file separately to qualify that bridge.
+
+Servers without the built-in vector type and unsupported providers are
+explicitly skipped, so existing SQL Server 2022 validation legs remain usable.
+The server check reads `sys.types`, not a version banner, and does not suppress
+connection or query errors.
 
 Missing database/capability configuration causes explicit skips. Once enabled,
 connection failures and unsupported backend behavior fail the tests rather than
-being converted to skips.
+being converted to skips. Release qualification requires passing live results
+from both providers, including actual v2/FLOAT16 cases; missing configuration,
+skips, and expected v1 FLOAT16 refusals do not establish that qualification.
 
 ### Batch parameter inference
 
