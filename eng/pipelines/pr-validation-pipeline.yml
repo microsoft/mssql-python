@@ -2858,19 +2858,27 @@ jobs:
     artifact: unified-coverage-xml
     displayName: 'Download unified coverage.xml'
 
-  # HEAD is refs/pull/N/merge, so HEAD^1 is the target branch tip. Both steps load the
-  # comment tooling from there, not from the PR, and run Python isolated (-I) so modules
-  # in the checkout cannot be imported.
+  # HEAD is refs/pull/N/merge, so HEAD^1 is the target branch tip and HEAD^2 is the PR head.
+  # Both steps load the comment tooling from the target branch, not from the PR, and run
+  # Python isolated (-I) so modules in the checkout cannot be imported. Only while the
+  # target branch does not have the tooling yet (the PR that adds it) do they fall back
+  # to the PR's own copy.
   - bash: |
       set -uo pipefail
       TOOLS="$(Agent.TempDirectory)/coverage-comment-tools"
       OUT="$(Agent.TempDirectory)/coverage-comment"
       COVERAGE_XML="$(Pipeline.Workspace)/unified-coverage-xml/coverage.xml"
       mkdir -p "$TOOLS" "$OUT"
-      if ! git show HEAD^1:eng/scripts/post_coverage_comment.py > "$TOOLS/post_coverage_comment.py" \
-        || ! git show HEAD^1:eng/scripts/coverage-comment-requirements.txt > "$TOOLS/requirements.txt"; then
-        echo "##vso[task.logissue type=warning]Coverage comment tooling is not on the target branch yet; skipping."
-        exit 0
+      load_tools() {
+        git show "$1:eng/scripts/post_coverage_comment.py" > "$TOOLS/post_coverage_comment.py" 2>/dev/null \
+          && git show "$1:eng/scripts/coverage-comment-requirements.txt" > "$TOOLS/requirements.txt" 2>/dev/null
+      }
+      if ! load_tools HEAD^1; then
+        if ! load_tools HEAD^2; then
+          echo "##vso[task.logissue type=warning]Coverage comment tooling was not found; skipping."
+          exit 0
+        fi
+        echo "##vso[task.logissue type=warning]Coverage comment tooling is not on the target branch yet; using this PR's copy."
       fi
       if ! python -I -m pip install --disable-pip-version-check --quiet --require-hashes \
           -r "$TOOLS/requirements.txt" \
@@ -2907,9 +2915,13 @@ jobs:
         echo "No coverage comment was rendered; skipping."
         exit 0
       fi
-      if ! git -C "$(Build.SourcesDirectory)" show HEAD^1:eng/scripts/post_coverage_comment.py > "$SCRIPT"; then
-        echo "##vso[task.logissue type=warning]Coverage comment script is not on the target branch yet; skipping."
-        exit 0
+      SCRIPT_PATH=eng/scripts/post_coverage_comment.py
+      if ! git -C "$(Build.SourcesDirectory)" show "HEAD^1:$SCRIPT_PATH" > "$SCRIPT" 2>/dev/null; then
+        if ! git -C "$(Build.SourcesDirectory)" show "HEAD^2:$SCRIPT_PATH" > "$SCRIPT" 2>/dev/null; then
+          echo "##vso[task.logissue type=warning]Coverage comment script was not found; skipping."
+          exit 0
+        fi
+        echo "##vso[task.logissue type=warning]Coverage comment script is not on the target branch yet; using this PR's copy."
       fi
       python -I "$SCRIPT" post \
         --body-file "$BODY" \
