@@ -127,6 +127,7 @@ class _AsyncConnection:
         acquire_timeout: int | float | None = None,
         isolation_level: str | None = None,
         managed_identity_tenant: str | None = None,
+        managed_identity_principal_id: str | None = None,
     ) -> "_AsyncConnection":
         """Establish a direct or pooled async connection.
 
@@ -136,13 +137,15 @@ class _AsyncConnection:
         credentials; it never closes a caller-supplied provider.
 
         ``pool`` borrows a reset SQL-password session from an internal
-        ``_AsyncPool``. A native runtime exposing the
-        ``managed_identity_tenant`` connect argument also accepts explicit
-        user-assigned managed identity when ``Authentication=ActiveDirectoryMSI``,
-        ``UID`` is its client ID and ``managed_identity_tenant`` is the trusted
-        tenant. The committed ``0.5.0`` native pin predates this support. That
-        mode requires a ``pool``; other Entra modes remain unpooled
-        and are rejected when a pool is supplied.
+        ``_AsyncPool``. A native runtime exposing the managed identity connect
+        arguments also accepts managed identity when
+        ``Authentication=ActiveDirectoryMSI`` and
+        ``managed_identity_tenant`` is the trusted tenant. Set ``UID`` to the
+        client ID for user-assigned identity. Omit ``UID`` for system-assigned
+        identity and pass its trusted current ARM ``principalId`` in
+        ``managed_identity_principal_id``. The committed ``0.5.0`` native pin
+        predates this support. These modes require a ``pool``; other Entra modes
+        remain unpooled and are rejected when a pool is supplied.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
@@ -161,17 +164,23 @@ class _AsyncConnection:
         if budget is None and pool is not None:
             budget = pool._acquire_timeout
         if budget is not None:
-            if (
-                isinstance(budget, bool)
-                or not isinstance(budget, (int, float))
-                or not math.isfinite(budget)
-                or budget <= 0
-            ):
+            if isinstance(budget, bool) or not isinstance(budget, (int, float)):
                 raise InterfaceError(
                     "Async operation failed",
                     "acquire_timeout must be a finite positive number of seconds",
                 )
-            budget = float(budget)
+            try:
+                budget = float(budget)
+            except OverflowError:
+                raise InterfaceError(
+                    "Async operation failed",
+                    "acquire_timeout must be a finite positive number of seconds",
+                ) from None
+            if not math.isfinite(budget) or budget <= 0:
+                raise InterfaceError(
+                    "Async operation failed",
+                    "acquire_timeout must be a finite positive number of seconds",
+                )
 
         logger_bridge = python_logger
         if logger_bridge is None and logger.is_debug_enabled:
@@ -188,6 +197,26 @@ class _AsyncConnection:
         with translate_py_core_exceptions():
             client_context_dict = build_async_connection_context(connection_str, timeout)
             py_core = load_py_core()
+            pooled_system_identity = (
+                pool is not None
+                and str(client_context_dict.get("authentication", "")).casefold()
+                == "activedirectorymsi"
+                and not client_context_dict.get("user_name")
+            )
+            if pooled_system_identity:
+                if not managed_identity_principal_id:
+                    raise InterfaceError(
+                        "Async operation failed",
+                        "pooled system-assigned managed identity requires "
+                        "managed_identity_principal_id",
+                    )
+                auth_version = getattr(py_core, "_ASYNC_POOL_AUTH_VERSION", None)
+                if type(auth_version) is not int or auth_version < 2:
+                    raise InterfaceError(
+                        "Async operation failed",
+                        "pooled system-assigned managed identity requires native "
+                        "async pool auth contract v2",
+                    )
             native_options: dict[str, Any] = {"token_provider": token_provider}
             deadline: float | None = None
             if budget is not None:
@@ -204,6 +233,8 @@ class _AsyncConnection:
                 native_options["isolation_level"] = isolation_level
             if managed_identity_tenant is not None:
                 native_options["managed_identity_tenant"] = managed_identity_tenant
+            if managed_identity_principal_id is not None:
+                native_options["managed_identity_principal_id"] = managed_identity_principal_id
 
             connect: Awaitable["AsyncCoreConnection"] = py_core.PyAsyncConnection.connect(
                 client_context_dict,
