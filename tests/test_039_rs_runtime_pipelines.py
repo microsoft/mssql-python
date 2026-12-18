@@ -85,7 +85,8 @@ def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
             "artifact": "rs-runtime-selection",
         }
     ]
-    consumers = [job for job in jobs if job is not selector]
+    # CoverageComment only posts the PR comment; it runs no driver code or tests.
+    consumers = [job for job in jobs if job is not selector and job["job"] != "CoverageComment"]
     assert len(consumers) == 12
     for job in consumers:
         assert job["dependsOn"] == "SelectRsRuntime", job["job"]

@@ -42,7 +42,6 @@ def load(name, path):
 
 
 publisher = load("post_profiler_comment", ".github/scripts/post_profiler_comment.py")
-extractor = load("extract_coverage_artifact", ".github/scripts/extract_coverage_artifact.py")
 
 
 def test_coverage_log_join_preserves_source_locations():
@@ -599,72 +598,6 @@ def zip_data(entries):
         for name, data in entries:
             archive.writestr(name, data)
     return out.getvalue()
-
-
-@pytest.mark.parametrize(
-    "kind,member,data",
-    [
-        ("html", "Code Coverage Report_1/index.html", b"<html>coverage</html>"),
-        ("xml", "unified-coverage/coverage.xml", b"<coverage />"),
-    ],
-)
-def test_coverage_artifact_reader_copies_only_expected_report(tmp_path, kind, member, data):
-    archive = tmp_path / "coverage.zip"
-    archive.write_bytes(
-        zip_data(
-            [
-                (".github/actions/post-coverage-comment/action.yml", "malicious"),
-                ("../outside.txt", "escape"),
-                (member, data),
-            ]
-        )
-    )
-    output = tmp_path / f"report.{kind}"
-    extractor.copy_report(archive, output, kind)
-    assert output.read_bytes() == data
-    assert not (tmp_path.parent / "outside.txt").exists()
-    assert not (tmp_path / ".github").exists()
-
-
-@pytest.mark.parametrize("second,valid", [("<coverage />", True), ("<different />", False)])
-def test_coverage_artifact_reader_accepts_only_identical_duplicate_reports(tmp_path, second, valid):
-    archive = tmp_path / "coverage.zip"
-    output = tmp_path / "coverage.xml"
-    archive.write_bytes(
-        zip_data(
-            [
-                ("first/coverage.xml", "<coverage />"),
-                ("second/coverage.xml", second),
-            ]
-        )
-    )
-    if valid:
-        extractor.copy_report(archive, output, "xml")
-        assert output.read_text() == "<coverage />"
-    else:
-        with pytest.raises(ValueError, match="Conflicting"):
-            extractor.copy_report(archive, output, "xml")
-
-
-def test_coverage_artifact_reader_rejects_oversized_or_unrelated_archives(tmp_path):
-    archive = tmp_path / "coverage.zip"
-    archive.write_bytes(zip_data([("test-results.xml", "<tests />")]))
-    with pytest.raises(ValueError, match="No coverage xml"):
-        extractor.copy_report(archive, tmp_path / "coverage.xml", "xml")
-    with archive.open("wb") as stream:
-        stream.seek(extractor.MAX_ARCHIVE_BYTES)
-        stream.write(b"x")
-    with pytest.raises(ValueError, match="archive exceeds"):
-        extractor.copy_report(archive, tmp_path / "coverage.xml", "xml")
-    archive.write_bytes(zip_data([("coverage.xml/", b"")]))
-    with pytest.raises(ValueError, match="No coverage xml"):
-        extractor.copy_report(archive, tmp_path / "coverage.xml", "xml")
-    directory = zipfile.ZipInfo("coverage.xml")
-    directory.create_system = 3
-    directory.external_attr = 0o40755 << 16
-    archive.write_bytes(zip_data([(directory, b"")]))
-    with pytest.raises(ValueError, match="No coverage xml"):
-        extractor.copy_report(archive, tmp_path / "coverage.xml", "xml")
 
 
 def test_artifact_read_never_extracts_paths(report):
@@ -2636,22 +2569,6 @@ def test_comment_workflow_separates_same_repo_and_fork_trust():
     assert "persist-credentials: false" in workflow
     assert "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" in workflow
     assert "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0" in workflow
-    coverage = (ROOT / ".github/workflows/pr-code-coverage.yml").read_text(encoding="utf-8")
-    assert coverage.count("extract_coverage_artifact.py") == 2
-    assert coverage.count("--max-filesize 268435456") == 2
-    assert "unzip -o" not in coverage
-    assert '-o "$COVERAGE_ARCHIVE"' in coverage
-    assert '-o "$COVERAGE_XML_ARCHIVE"' in coverage
-    assert "-o coverage-report.zip" not in coverage
-    assert "-o coverage-artifacts.zip" not in coverage
-    assert coverage.count("._links.web.href") == 1
-    assert (
-        'ADO_URL="https://dev.azure.com/sqlclientdrivers/public/_build/results?buildId=$BUILD_ID"'
-        in coverage
-    )
-    assert 'cp "$COVERAGE_XML"' not in coverage
-    assert 'diff-cover "$COVERAGE_XML"' in coverage
-    assert "COVERAGE_XML: ${{ runner.temp }}/coverage.xml" in coverage
     assert (
         "head.ref" not in workflow
         and "head.sha }}" not in workflow.split("ref:", 1)[1].split("persist", 1)[0]

@@ -2777,6 +2777,11 @@ jobs:
       failIfCoverageEmpty: true
     displayName: 'Publish unified code coverage results'
 
+  - publish: 'unified-coverage/coverage.xml'
+    artifact: unified-coverage-xml
+    displayName: 'Publish unified coverage.xml for the PR comment'
+    continueOnError: true
+
   - script: |
       python3 eng/scripts/setup_sql_container.py --cleanup \
         --name sqlserver --owner "$(Build.BuildId).$(System.JobId)"
@@ -2785,3 +2790,167 @@ jobs:
     timeoutInMinutes: 3
     env:
       DB_PASSWORD: $(DB_PASSWORD)
+
+# Posts the sticky PR coverage comment using the Azure Pipelines checkout credential.
+# It builds and runs no driver code or tests. Every failure is a warning only.
+- job: CoverageComment
+  displayName: 'Post PR coverage comment'
+  dependsOn: CodeCoverageReport
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), ne(variables['System.PullRequest.IsFork'], 'True'))
+  timeoutInMinutes: 15
+  continueOnError: true
+  pool:
+    vmImage: 'ubuntu-latest'
+
+  steps:
+  - checkout: self
+    fetchDepth: 2
+    fetchTags: false
+    persistCredentials: true
+
+  - bash: |
+      set -euo pipefail
+      umask 077
+      stash="$(Agent.TempDirectory)/coverage-comment-auth"
+      mkdir "$stash"
+      /usr/bin/python3 -I - "$stash/token" <<'PY'
+      import base64
+      import re
+      import subprocess
+      import sys
+      from pathlib import Path
+
+      key = "http.https://github.com/microsoft/mssql-python.extraheader"
+      cmd = ["/usr/bin/git", "config", "--local"]
+      header = subprocess.run(
+          [*cmd, "--get-all", key], capture_output=True, timeout=10
+      )
+      removed = subprocess.run(
+          [*cmd, "--unset-all", key], capture_output=True, timeout=10
+      )
+      if removed.returncode not in (0, 5) or (
+          header.returncode == 0 and removed.returncode != 0
+      ):
+          sys.exit("##vso[task.logissue type=warning]Could not remove the GitHub checkout header.")
+
+      # The agent stores "AUTHORIZATION: basic base64(<user>:<token>)"; the user name depends on
+      # the service connection type. Only a non-secret reason is ever printed.
+      token, reason = None, "no checkout header"
+      values = header.stdout.splitlines() if header.returncode == 0 else []
+      for value in values:
+          match = re.fullmatch(rb"authorization: *(basic|bearer) +([!-~]+)", value.strip(), re.I)
+          if not match:
+              reason = "unrecognized checkout header"
+              continue
+          candidate = match[2]
+          if match[1].lower() == b"basic":
+              try:
+                  candidate = base64.b64decode(candidate, validate=True).partition(b":")[2]
+              except ValueError:
+                  reason = "checkout header is not base64"
+                  continue
+          if re.fullmatch(rb"[!-~]+", candidate):
+              token = candidate
+              break
+          reason = "checkout header has no usable token"
+      if token is None:
+          print(f"##vso[task.logissue type=warning]No GitHub checkout token available ({reason}); skipping coverage comment.")
+      else:
+          with Path(sys.argv[1]).open("xb") as stream:
+              stream.write(token)
+      PY
+    displayName: 'Isolate the GitHub checkout token'
+    timeoutInMinutes: 1
+
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.12'
+      addToPath: true
+    displayName: 'Use Python 3.12'
+
+  - download: current
+    artifact: unified-coverage-xml
+    displayName: 'Download unified coverage.xml'
+
+  # HEAD is refs/pull/N/merge, so HEAD^1 is the target branch tip and HEAD^2 is the PR head.
+  # Both steps load the comment tooling from the target branch, not from the PR, and run
+  # Python isolated (-I) so modules in the checkout cannot be imported. Only while the
+  # target branch does not have the tooling yet (the PR that adds it) do they fall back
+  # to the PR's own copy.
+  - bash: |
+      set -uo pipefail
+      TOOLS="$(Agent.TempDirectory)/coverage-comment-tools"
+      OUT="$(Agent.TempDirectory)/coverage-comment"
+      COVERAGE_XML="$(Pipeline.Workspace)/unified-coverage-xml/coverage.xml"
+      mkdir -p "$TOOLS" "$OUT"
+      load_tools() {
+        git show "$1:eng/scripts/post_coverage_comment.py" > "$TOOLS/post_coverage_comment.py" 2>/dev/null \
+          && git show "$1:eng/scripts/coverage-comment-requirements.txt" > "$TOOLS/requirements.txt" 2>/dev/null
+      }
+      if ! load_tools HEAD^1; then
+        if ! load_tools HEAD^2; then
+          echo "##vso[task.logissue type=warning]Coverage comment tooling was not found; skipping."
+          exit 0
+        fi
+        echo "##vso[task.logissue type=warning]Coverage comment tooling is not on the target branch yet; using this PR's copy."
+      fi
+      # Snippets are off: diff-cover would otherwise copy source lines (which a PR could
+      # symlink to the token file) into the public comment.
+      if ! python -I -m pip install --disable-pip-version-check --quiet --require-hashes \
+          -r "$TOOLS/requirements.txt" \
+        || ! python -I -c 'import sys; from diff_cover.report_generator import MarkdownReportGenerator; MarkdownReportGenerator.include_snippets = False; from diff_cover.diff_cover_tool import main; sys.exit(main())' \
+          "$COVERAGE_XML" --compare-branch=HEAD^1 --ignore-staged --ignore-unstaged \
+          --format "markdown:$OUT/diff-coverage.md,json:$OUT/diff-coverage.json" \
+          2>&1 | sed 's/#/# /g'; then
+        echo "##vso[task.logissue type=warning]diff-cover failed; skipping coverage comment."
+        exit 0
+      fi
+      python -I "$TOOLS/post_coverage_comment.py" render \
+        --coverage-xml "$COVERAGE_XML" \
+        --diff-json "$OUT/diff-coverage.json" \
+        --diff-markdown "$OUT/diff-coverage.md" \
+        --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)" \
+        --build-id "$(Build.BuildId)" \
+        --head-sha "$(System.PullRequest.SourceCommitId)" \
+        --output "$OUT/comment.md"
+    displayName: 'Compute diff coverage and render PR comment'
+    # The PR controls coverage data printed here; ignore any ##vso commands it smuggles in.
+    target:
+      commands: restricted
+      settableVariables: none
+    continueOnError: true
+    timeoutInMinutes: 10
+
+  - bash: |
+      set -uo pipefail
+      BODY="$(Agent.TempDirectory)/coverage-comment/comment.md"
+      SCRIPT="$(Agent.TempDirectory)/coverage-comment-post.py"
+      TOKEN_FILE="$(Agent.TempDirectory)/coverage-comment-auth/token"
+      trap 'rm -f -- "$TOKEN_FILE"' EXIT
+      if [[ ! -s "$BODY" ]]; then
+        echo "No coverage comment was rendered; skipping."
+        exit 0
+      fi
+      SCRIPT_PATH=eng/scripts/post_coverage_comment.py
+      if ! git -C "$(Build.SourcesDirectory)" show "HEAD^1:$SCRIPT_PATH" > "$SCRIPT" 2>/dev/null; then
+        if ! git -C "$(Build.SourcesDirectory)" show "HEAD^2:$SCRIPT_PATH" > "$SCRIPT" 2>/dev/null; then
+          echo "##vso[task.logissue type=warning]Coverage comment script was not found; skipping."
+          exit 0
+        fi
+        echo "##vso[task.logissue type=warning]Coverage comment script is not on the target branch yet; using this PR's copy."
+      fi
+      python -I "$SCRIPT" post \
+        --body-file "$BODY" \
+        --token-file "$TOKEN_FILE" \
+        --repo "$(Build.Repository.Name)" \
+        --pr "$(System.PullRequest.PullRequestNumber)" \
+        --build-id "$(Build.BuildId)"
+    displayName: 'Post sticky PR coverage comment'
+    workingDirectory: '$(Agent.TempDirectory)'
+    continueOnError: true
+    timeoutInMinutes: 5
+
+  - bash: rm -f -- "$(Agent.TempDirectory)/coverage-comment-auth/token"
+    displayName: 'Remove the temporary checkout token'
+    condition: always()
+    timeoutInMinutes: 1
