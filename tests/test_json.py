@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from conftest import _JsonReleaseQualification, _json_driver_capabilities
 from mssql_python import (
     Cursor,
     DataError,
@@ -30,6 +31,99 @@ from mssql_python import (
     connect,
 )
 from mssql_python.json import _decode_json, _reject_json_parameters
+
+
+@pytest.mark.parametrize(
+    "name,version,expected",
+    [
+        ("msodbcsql18.dll", "18.07.0001", set()),
+        ("libmsodbcsql-18.7.so.2.1", "18.07.0002", set()),
+        ("libmsodbcsql.18.dylib", "18.07.0002", set()),
+        ("msodbcsql18.dll", "18.08.0001", {"scalar", "tvp", "metadata"}),
+        ("mssqlodbc.dll", "18.6.2.1", {"scalar", "tvp", "metadata"}),
+        ("mssqlodbc.so", "18.6.2.1", {"scalar", "tvp", "metadata"}),
+        ("mssqlodbc.dylib", "18.6.2.1", {"scalar", "tvp", "metadata"}),
+    ],
+)
+def test_json_driver_capability_profiles(name, version, expected):
+    assert _json_driver_capabilities(name, version, {}) == expected
+
+
+@pytest.mark.parametrize(
+    "name,version",
+    [
+        ("msodbcsql18.dll", "18.09.0001"),
+        ("mssqlodbc.so", "19.0.0.0"),
+        ("unknown.dll", "18.07.0001"),
+        ("msodbcsql18.dll", "invalid"),
+    ],
+)
+def test_json_driver_capabilities_require_explicit_unknown_profile(name, version):
+    with pytest.raises(ValueError, match="MSSQL_TEST_JSON_CAPABILITIES"):
+        _json_driver_capabilities(name, version, {})
+
+
+def test_json_driver_capabilities_are_independent():
+    for declared, expected in [
+        ("scalar", {"scalar"}),
+        ("tvp", {"tvp"}),
+        ("metadata", {"metadata"}),
+        ("scalar,metadata", {"scalar", "metadata"}),
+        ("none", set()),
+    ]:
+        assert (
+            _json_driver_capabilities(
+                "candidate.dll", "unknown", {"MSSQL_TEST_JSON_CAPABILITIES": declared}
+            )
+            == expected
+        )
+    assert _json_driver_capabilities(
+        "candidate.dll", "unknown", {"MSSQL_TEST_NATIVE_JSON": "1"}
+    ) == {"scalar", "tvp", "metadata"}
+
+
+@pytest.mark.parametrize("declared", ["", "scalar,typo", "none,metadata"])
+def test_json_driver_capabilities_reject_invalid_declaration(declared):
+    with pytest.raises(ValueError, match="MSSQL_TEST_JSON_CAPABILITIES"):
+        _json_driver_capabilities(
+            "msodbcsql18.dll", "18.07.0001", {"MSSQL_TEST_JSON_CAPABILITIES": declared}
+        )
+
+
+def test_json_driver_capabilities_reject_conflicting_preview_declaration():
+    with pytest.raises(ValueError, match="requires all JSON capabilities"):
+        _json_driver_capabilities(
+            "candidate.dll",
+            "unknown",
+            {"MSSQL_TEST_NATIVE_JSON": "1", "MSSQL_TEST_JSON_CAPABILITIES": "scalar"},
+        )
+
+
+@pytest.mark.parametrize(
+    "outcome,xfail,expected",
+    [
+        ("skipped", False, "failed"),
+        ("skipped", True, "failed"),
+        ("passed", True, "failed"),
+        ("passed", False, "passed"),
+        ("failed", False, "failed"),
+    ],
+)
+def test_json_release_qualification_requires_real_pass(outcome, xfail, expected):
+    report = pytest.TestReport(
+        nodeid="required_json_case",
+        location=("test_json.py", 0, "required_json_case"),
+        keywords={},
+        outcome=outcome,
+        longrepr="original reason",
+        when="call",
+    )
+    if xfail:
+        report.wasxfail = "known failure"
+    _JsonReleaseQualification.require_execution(report)
+    assert report.outcome == expected
+    assert not hasattr(report, "wasxfail")
+    assert "original reason" in report.longrepr
 
 
 @pytest.mark.parametrize(
@@ -250,51 +344,64 @@ def json_connection(conn_str):
         yield connection
 
 
-@pytest.mark.skipif(
-    os.environ.get("MSSQL_TEST_NATIVE_JSON") == "1",
-    reason="Unsupported-bind regression requires the shipped driver, not the JSON preview",
-)
 @pytest.mark.parametrize("operation", ["execute", "executemany"])
-def test_json_unsupported_bind_preserves_diagnostics_and_cursor_reuse(
-    db_connection, monkeypatch, operation
+def test_json_bind_preserves_diagnostics_and_cursor_reuse(
+    db_connection, json_driver_capabilities, monkeypatch, operation
 ):
     from mssql_python import ddbc_bindings, get_native_provider_info
 
     if get_native_provider_info()["id"] != "msodbcsql18":
         pytest.skip("Tests native HY004 translation, not the alternate-provider Python guard")
 
+    native = "scalar" in json_driver_capabilities
     with db_connection.cursor() as cursor:
-        cursor.execute("CREATE TABLE #json_hy004 (id INT, doc NVARCHAR(MAX))")
+        target_type = "JSON" if native else "NVARCHAR(MAX)"
+        cursor.execute(f"CREATE TABLE #json_hy004 (id INT, doc {target_type})")
         try:
             scalar = Mock(wraps=ddbc_bindings.DDBCSQLExecute)
             array = Mock(wraps=ddbc_bindings.SQLExecuteMany)
             monkeypatch.setattr(ddbc_bindings, "DDBCSQLExecute", scalar)
             monkeypatch.setattr(ddbc_bindings, "SQLExecuteMany", array)
             sql = "INSERT INTO #json_hy004 VALUES (?, ?)"
-            with pytest.raises(NotSupportedError) as caught:
+
+            def execute():
                 if operation == "execute":
                     cursor.execute(sql, 1, Json({}))
                 else:
                     cursor.executemany(sql, [(1, Json({})), (2, Json([])), (3, None)])
 
-            error = caught.value
-            assert error.sqlstate == "HY004"
-            assert error.native_error == 0
-            assert error.ddbc_error == "[Microsoft]Invalid SQL data type"
-            assert error.ddbc_error in str(error)
-            assert "does not support native JSON binding" in str(error)
+            if native:
+                execute()
+            else:
+                with pytest.raises(NotSupportedError) as caught:
+                    execute()
+                error = caught.value
+                assert error.sqlstate == "HY004"
+                assert error.native_error == 0
+                assert error.ddbc_error == "[Microsoft]Invalid SQL data type"
+                assert error.ddbc_error in str(error)
+                assert "does not support native JSON binding" in str(error)
             assert scalar.call_count == (1 if operation == "execute" else 0)
             assert array.call_count == (1 if operation == "executemany" else 0)
             with db_connection.cursor() as verifier:
-                assert verifier.execute("SELECT COUNT(*) FROM #json_hy004").fetchval() == 0
+                verifier.execute(
+                    "SELECT id, CAST(doc AS NVARCHAR(MAX)) FROM #json_hy004 ORDER BY id"
+                )
+                expected = []
+                if native:
+                    expected = [(1, "{}")]
+                    if operation == "executemany":
+                        expected += [(2, "[]"), (3, None)]
+                assert [tuple(row) for row in verifier.fetchall()] == expected
 
             # Reuse the same statement before a different query can reset its binding state.
+            recovered = Json({"recovered": True}) if native else "recovered"
             if operation == "execute":
-                cursor.execute(sql, 4, "recovered")
+                cursor.execute(sql, 4, recovered)
             else:
-                cursor.executemany(sql, [(4, "recovered"), (5, None)])
-            cursor.execute("SELECT id, doc FROM #json_hy004 ORDER BY id")
-            expected = [(4, "recovered")]
+                cursor.executemany(sql, [(4, recovered), (5, None)])
+            cursor.execute("SELECT id, CAST(doc AS NVARCHAR(MAX)) FROM #json_hy004 ORDER BY id")
+            expected.append((4, recovered._text if native else recovered))
             if operation == "executemany":
                 expected.append((5, None))
             assert [tuple(row) for row in cursor.fetchall()] == expected
@@ -302,20 +409,18 @@ def test_json_unsupported_bind_preserves_diagnostics_and_cursor_reuse(
             cursor.execute("DROP TABLE #json_hy004")
 
 
-@pytest.mark.skipif(
-    os.environ.get("MSSQL_TEST_NATIVE_JSON") == "1",
-    reason="Unsupported-bind regression requires the shipped driver, not the JSON preview",
-)
 @pytest.mark.parametrize("inout", [False, True])
-def test_json_callproc_output_unsupported_bind(db_connection, inout):
+def test_json_callproc_output_bind(db_connection, json_driver_capabilities, inout):
     from mssql_python import get_native_provider_info
 
     if get_native_provider_info()["id"] != "msodbcsql18":
         pytest.skip("Tests native HY004 translation, not the alternate-provider Python guard")
+    native = "scalar" in json_driver_capabilities
+    target_type = "JSON" if native else "NVARCHAR(MAX)"
     with db_connection.cursor() as cursor:
-        cursor.execute("""
-            CREATE PROCEDURE #json_unsupported_output @value NVARCHAR(MAX) OUTPUT AS
-            BEGIN SET NOCOUNT ON; SET @value=N'{}'; END
+        cursor.execute(f"""
+            CREATE PROCEDURE #json_unsupported_output @value {target_type} OUTPUT AS
+            BEGIN SET NOCOUNT ON; SET @value=N'{{}}'; END
         """)
         try:
             parameter = (
@@ -324,10 +429,17 @@ def test_json_callproc_output_unsupported_bind(db_connection, inout):
                 else OutputParameter(SQL_JSON, 100)
             )
             previous = parameter.value
-            with pytest.raises(NotSupportedError) as caught:
+            if native:
                 cursor.callproc("#json_unsupported_output", [parameter])
-            assert caught.value.sqlstate == "HY004"
-            assert parameter.value is previous
+                assert parameter.value == "{}"
+                cursor.json_output = "objects"
+                cursor.callproc("#json_unsupported_output", [parameter])
+                assert parameter.value == {}
+            else:
+                with pytest.raises(NotSupportedError) as caught:
+                    cursor.callproc("#json_unsupported_output", [parameter])
+                assert caught.value.sqlstate == "HY004"
+                assert parameter.value is previous
             assert cursor.execute("SELECT 1").fetchval() == 1
         finally:
             cursor.execute("DROP PROCEDURE #json_unsupported_output")
@@ -534,19 +646,13 @@ def _run_json_output_interposition(mode):
                 pointers[name].value = address
 
 
-@pytest.mark.skipif(
-    os.environ.get("MSSQL_TEST_NATIVE_JSON") == "1",
-    reason="Legacy metadata regression requires the shipped driver",
-)
 @pytest.mark.parametrize("method", ["fetchone", "fetchmany", "fetchall"])
 @pytest.mark.parametrize("mode", ["text", "objects"])
-def test_json_legacy_varchar_results(conn_str, method, mode):
-    from mssql_python import get_native_provider_info
-
-    if get_native_provider_info()["id"] != "msodbcsql18":
-        pytest.skip("Tests the classic shipped driver's JSON-as-VARCHAR path")
+def test_json_results_match_driver_metadata(conn_str, json_driver_capabilities, method, mode):
+    native = "metadata" in json_driver_capabilities
     with connect(conn_str) as connection, connection.cursor() as cursor:
         if cursor.execute("SELECT TYPE_ID(N'json')").fetchval() is None:
+            assert not native, "Native JSON test leg requires a JSON-capable SQL Server"
             pytest.skip("Server does not support JSON")
         cursor.json_output = mode
         for size in [1, 9000, 20000]:
@@ -557,11 +663,15 @@ def test_json_legacy_varchar_results(conn_str, method, mode):
             )
             # Different driver capabilities must not reuse this statement's result metadata.
             cursor.execute("SELECT CAST(? AS JSON) AS doc OPTION (RECOMPILE)", text)
-            assert cursor._column_sql_types == [12]
+            assert cursor._column_sql_types == [SQL_JSON if native else SQL_VARCHAR]
             result = getattr(cursor, method)()
             value = result[0] if method == "fetchone" else result[0][0]
-            assert value == text
-            assert type(value) is str
+            if native and mode == "objects":
+                assert value == json.loads(text)
+                assert type(value) is dict
+            else:
+                assert value == text
+                assert type(value) is str
 
 
 @pytest.mark.parametrize("fetch", ["fetchone", "fetchmany", "fetchall", "fetchval", "iteration"])
