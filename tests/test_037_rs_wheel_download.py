@@ -114,6 +114,39 @@ def test_rejects_bad_or_missing_wheels(tmp_path, monkeypatch, options, error):
     assert not (tmp_path / "out" / "transport.json").exists()
 
 
+def _multi_tag_index(monkeypatch, tags):
+    content = _wheel()
+    digest = hashlib.sha256(content).hexdigest()
+    names = [f"mssql_python_rs-0.3.0-{tag}-abi3-{platform}.whl" for tag, platform in tags]
+    page = "".join(
+        f'<a href="https://files.example.test/{name}#sha256={digest}">{name}</a>' for name in names
+    ).encode()
+    monkeypatch.setattr(
+        downloader.urllib.request,
+        "urlopen",
+        lambda url, timeout: io.BytesIO(page if url.endswith("/mssql-python-rs/") else content),
+    )
+
+
+def test_accepts_cp310_abi3_and_prefers_cp311_abi3_per_platform(tmp_path, monkeypatch):
+    _multi_tag_index(
+        monkeypatch,
+        [
+            ("cp310", "win_amd64"),
+            ("cp311", "win_amd64"),
+            ("cp310", "win_arm64"),
+            ("cp312", "macosx_15_0_universal2"),
+        ],
+    )
+    wheels = downloader.download_wheels(None, _pin(tmp_path), tmp_path / "out")
+    assert sorted(path.name for path in wheels) == [
+        "mssql_python_rs-0.3.0-cp310-abi3-win_arm64.whl",
+        "mssql_python_rs-0.3.0-cp311-abi3-win_amd64.whl",
+    ]
+    receipt = json.loads((tmp_path / "out" / "transport.json").read_text())
+    assert sorted(receipt["wheel_sha256"]) == sorted(path.name for path in wheels)
+
+
 def test_missing_requested_dev_build_does_not_fall_back(tmp_path, monkeypatch):
     _index(monkeypatch)
     monkeypatch.setenv(VERSION_ENV, "0.4.0.dev1")

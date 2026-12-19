@@ -143,23 +143,31 @@ def download_wheels(
     page = _fetch(package_url, lambda response: response.read().decode("utf-8"))
     parser = _WheelLinks()
     parser.feed(page)
-    candidates: dict[str, tuple[str, str]] = {}
+    found: dict[str, tuple[str, str, str, str]] = {}
     pattern = re.compile(
-        rf"mssql_python_rs-{re.escape(runtime.version)}-cp311-abi3-[A-Za-z0-9_]+\.whl"
+        rf"mssql_python_rs-{re.escape(runtime.version)}-(cp31[01])-abi3-([A-Za-z0-9_]+)\.whl"
     )
     for link in parser.links:
         url, fragment = urldefrag(urljoin(package_url, link))
         filename = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
-        if not pattern.fullmatch(filename):
+        match = pattern.fullmatch(filename)
+        if not match:
             continue
         if urlsplit(url).scheme != "https":
             raise ValueError(f"Wheel download must use HTTPS: {filename}")
-        if filename in candidates:
+        if filename in found:
             raise ValueError(f"Duplicate wheel filename in index: {filename}")
         hashes = parse_qs(fragment).get("sha256", [])
         if len(hashes) != 1 or not re.fullmatch(r"[a-fA-F0-9]{64}", hashes[0]):
             raise ValueError(f"Missing or invalid SHA-256 for {filename}")
-        candidates[filename] = (url, hashes[0].lower())
+        found[filename] = (url, hashes[0].lower(), *match.groups())
+    # cp310-abi3 wheels still load on the 3.11 floor; prefer cp311-abi3 once published.
+    preferred: dict[str, str] = {}
+    for filename, (_, _, python_tag, platform) in found.items():
+        current = preferred.get(platform)
+        if current is None or python_tag > found[current][2]:
+            preferred[platform] = filename
+    candidates = {filename: found[filename][:2] for filename in preferred.values()}
     if not candidates:
         raise ValueError(f"No {PACKAGE_ID}=={runtime.version} wheels found in {package_url}")
     if output_dir.exists():

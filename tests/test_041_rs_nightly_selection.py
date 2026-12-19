@@ -43,8 +43,10 @@ def clear_override(monkeypatch):
     monkeypatch.delenv(VERSION_ENV, raising=False)
 
 
-def _anchor(version=VERSION, platform="win_amd64", *, hash_value=DIGEST, yanked=False):
-    name = f"mssql_python_rs-{version}-cp311-abi3-{platform}.whl"
+def _anchor(
+    version=VERSION, platform="win_amd64", *, hash_value=DIGEST, yanked=False, python_tag="cp311"
+):
+    name = f"mssql_python_rs-{version}-{python_tag}-abi3-{platform}.whl"
     attribute = ' data-yanked="broken"' if yanked else ""
     fragment = f"#sha256={hash_value}" if hash_value is not None else ""
     return f'<a href="https://files.example.test/{name}{fragment}"{attribute}>{name}</a>'
@@ -218,12 +220,36 @@ def test_relative_wheel_urls_resolve_against_package_index():
 
 
 @pytest.mark.parametrize(
-    "tags", ["cp310-abi3-win_amd64", "cp311-abi3-unexpected", "cp311-cp311-win_amd64"]
+    "tags",
+    [
+        "cp312-abi3-win_amd64",
+        "cp39-abi3-win_amd64",
+        "cp311-abi3-unexpected",
+        "cp311-cp311-win_amd64",
+    ],
 )
 def test_rejects_unexpected_newest_wheel_tags(tags):
     page = _page().replace("cp311-abi3-win_amd64", tags)
     with pytest.raises(ValueError, match="Unexpected newest nightly wheel tags"):
         resolver.select_nightly(page)
+
+
+def test_accepts_cp310_abi3_wheels_published_before_the_311_floor():
+    selection = resolver.select_nightly(_page(python_tag="cp310"))
+    assert len(selection.wheel_sha256) == 9
+    assert all("-cp310-abi3-" in name for name in selection.wheel_sha256)
+
+
+def test_prefers_cp311_abi3_per_platform_when_both_tags_exist():
+    cp311_platforms = PLATFORMS[:4]
+    page = _page(python_tag="cp310") + _page(platforms=cp311_platforms, hash_value="12" * 32)
+    selection = resolver.select_nightly(page)
+    assert len(selection.wheel_sha256) == len(selection.wheel_urls) == 9
+    for platform in PLATFORMS:
+        tag = "cp311" if platform in cp311_platforms else "cp310"
+        name = f"mssql_python_rs-{VERSION}-{tag}-abi3-{platform}.whl"
+        assert selection.wheel_sha256[name] == ("12" * 32 if tag == "cp311" else DIGEST)
+        assert selection.wheel_urls[name] == f"https://files.example.test/{name}"
 
 
 def test_malformed_newest_wheel_name_does_not_fall_back():
