@@ -177,8 +177,8 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
-connections. The only pooling exception is explicit user-assigned managed identity,
-described below. This does not change synchronous authentication, synchronous query
+connections. The pooling exceptions are explicit user-assigned managed identity
+and a caller-owned `token_provider`, described below. This does not change synchronous authentication, synchronous query
 execution, or synchronous connection pooling. The async API remains under development
 and is not intended for production use.
 
@@ -208,7 +208,34 @@ so pinned release validation continues to skip this path. Supply all three input
 - the trusted concrete tenant in `managed_identity_tenant`
 - an explicit `_AsyncPool` in `pool`
 
-System-assigned managed identity, other Entra modes, `token_provider`,
+A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
+when the installed native runtime advertises pooled token-provider support
+(`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed `0.5.0` native pin does not
+include it; on that runtime the combination is rejected with `InterfaceError`
+before the provider is called. With support:
+
+- the provider is awaited exactly once per pooled connect, on the caller's event
+  loop and contextvars, for `https://database.windows.net/.default`, before pool
+  lookup and including when an idle session is reused
+- the returned token is the pool key: the same token reuses an idle session,
+  while a rotated token opens a new session and never reuses one logged in with
+  another token
+- an integer POSIX `expires_on` is honored with the pool's refresh margin, and a
+  token already inside that margin fails; a missing or `None` `expires_on` means
+  the expiry is unknown and the driver makes no refresh promise, while any other
+  type fails the connect
+- the driver never closes the provider and idle pooled sessions keep no reference
+  to it, its event loop or its contextvars
+- provider failures raise `OperationalError` with a sanitized cause, cancellation
+  raises `asyncio.CancelledError`, and an acquisition timeout raises
+  `OperationalError` with `pool_reason="AcquireTimeout"`; a token returned after
+  cancellation or timeout is discarded, and no other identity or unpooled
+  connection is tried
+
+The pooled provider connection string follows the custom-provider rules below
+and must not be combined with `managed_identity_tenant`.
+
+System-assigned managed identity, other Entra modes, raw access tokens,
 `Trusted_Connection=Yes` and a nonzero `ConnectRetryCount` remain unsupported
 with the async pool and fail before network I/O. Pooled user-assigned managed
 identity also rejects a supplied password. Direct, unpooled Entra connections

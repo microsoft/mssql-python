@@ -11,9 +11,13 @@ Scope:
     identity's client ID in ``UID`` and the trusted tenant passed as
     ``managed_identity_tenant``; the server's authority must match that tenant
     before any credential is used, and each physical login acquires its own
-    token. Trusted_Connection=Yes, other Entra modes (including system-assigned
-    managed identity), ``token_provider`` and a nonzero ConnectRetryCount are
-    rejected with ``InterfaceError`` before any I/O. Pooled connections have
+    token. A caller-owned async ``token_provider`` is pooled when the native
+    runtime advertises ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``: it is awaited
+    once per connect, including on reuse, and its exact token keys the pool;
+    the driver never closes it. Trusted_Connection=Yes, other Entra modes
+    (including system-assigned managed identity), raw access tokens and a
+    nonzero ConnectRetryCount are rejected with ``InterfaceError`` before any
+    I/O. Pooled connections have
     transparent session recovery disabled; an omitted ConnectRetryCount is
     treated as zero. ``mssql_python.pooling(...)`` controls only the sync pool,
     and this pool does not change sync behavior.
@@ -37,8 +41,8 @@ Configuration:
 
 Keys:
     Connections are reused only between requests whose effective settings
-    match: endpoint, database, SQL login and password or managed identity
-    client ID and tenant, application name and intent, TLS and certificate
+    match: endpoint, database, SQL login and password, managed identity
+    client ID and tenant, or exact provider token, application name and intent, TLS and certificate
     settings, packet size, keep-alive, IP preference, login timeout and
     recovery settings. Autocommit and
     ``isolation_level`` are reapplied to each checkout and do not partition.
