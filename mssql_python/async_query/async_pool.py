@@ -6,17 +6,18 @@ cleanup and the canonical pool key; this module only binds that pool to the
 Python connection-string API.
 
 Scope:
-    SQL-password authentication and explicit user-assigned managed identity are
-    pooled. Managed identity needs ``Authentication=ActiveDirectoryMSI``, the
-    identity's client ID in ``UID`` and the trusted tenant passed as
-    ``managed_identity_tenant``; the server's authority must match that tenant
-    before any credential is used, and each physical login acquires its own
-    token. Trusted_Connection=Yes, other Entra modes (including system-assigned
-    managed identity), ``token_provider`` and a nonzero ConnectRetryCount are
-    rejected with ``InterfaceError`` before any I/O. Pooled connections have
-    transparent session recovery disabled; an omitted ConnectRetryCount is
-    treated as zero. ``mssql_python.pooling(...)`` controls only the sync pool,
-    and this pool does not change sync behavior.
+    SQL-password authentication, explicit user-assigned managed identity and
+    client-secret service principal authentication are pooled. Entra modes need
+    a trusted concrete tenant passed as ``entra_tenant``; the server's authority
+    must match it before credential construction. ``managed_identity_tenant``
+    remains a managed-identity-only compatibility alias. Each physical login
+    acquires its own token. Certificate credentials, Trusted_Connection=Yes,
+    other Entra modes (including system-assigned managed identity),
+    ``token_provider`` and a nonzero ConnectRetryCount are rejected with
+    ``InterfaceError`` before any I/O. Pooled connections have transparent
+    session recovery disabled; an omitted ConnectRetryCount is treated as zero.
+    ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
+    not change sync behavior.
 
 Ownership:
     Create the pool inside a running event loop. It is bound to that loop and to
@@ -37,11 +38,12 @@ Configuration:
 
 Keys:
     Connections are reused only between requests whose effective settings
-    match: endpoint, database, SQL login and password or managed identity
-    client ID and tenant, application name and intent, TLS and certificate
-    settings, packet size, keep-alive, IP preference, login timeout and
-    recovery settings. Autocommit and
-    ``isolation_level`` are reapplied to each checkout and do not partition.
+    match: endpoint, database, SQL login and password or Entra tenant, auth
+    mode, normalized client ID and credential fingerprint, application name and
+    intent, TLS and certificate settings, packet size, keep-alive, IP
+    preference, login timeout and recovery settings. Rotating a client secret
+    selects a different physical session. Autocommit and ``isolation_level`` are
+    reapplied to each checkout and do not partition.
 
 Connect:
     ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
