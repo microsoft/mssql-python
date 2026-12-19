@@ -177,10 +177,11 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
-connections. The only pooling exception is explicit user-assigned managed identity,
-described below. This does not change synchronous authentication, synchronous query
-execution, or synchronous connection pooling. The async API remains under development
-and is not intended for production use.
+connections. The pooling exceptions are explicit user-assigned managed identity and
+client-secret service principal authentication, described below. This does not change
+synchronous authentication, synchronous query execution, or synchronous connection
+pooling. The async API remains under development and is not intended for production
+use.
 
 Install the optional async Azure Identity dependencies:
 
@@ -201,8 +202,9 @@ The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 
 Explicit user-assigned managed identity and client-secret service principal
 authentication can opt into the internal `_AsyncPool` only when the installed
-native `mssql-python-rs` runtime exposes that support. The committed `0.5.0`
-native pin predates both paths, so pinned release validation skips them.
+native `mssql-python-rs` runtime exposes that support. The committed `0.6.0`
+native pin supports managed identity pooling but predates service principal
+pooling, so pinned release validation skips the service principal path.
 
 For managed identity, supply `Authentication=ActiveDirectoryMSI`, the non-nil
 client UUID in `UID`, the trusted concrete tenant in

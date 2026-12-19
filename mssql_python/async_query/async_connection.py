@@ -141,7 +141,8 @@ class _AsyncConnection:
         managed identity and client-secret service principal authentication.
         ``managed_identity_tenant`` remains a managed-identity-only
         compatibility alias. Tenant inputs require ``pool`` and cannot be
-        combined. The committed ``0.5.0`` native pin predates these modes.
+        combined. The committed ``0.6.0`` native pin predates service principal
+        pooling.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
