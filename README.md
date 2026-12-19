@@ -208,11 +208,21 @@ so pinned release validation continues to skip this path. Supply all three input
 - the trusted concrete tenant in `managed_identity_tenant`
 - an explicit `_AsyncPool` in `pool`
 
-System-assigned managed identity, other Entra modes, `token_provider`,
-`Trusted_Connection=Yes` and a nonzero `ConnectRetryCount` remain unsupported
-with the async pool and fail before network I/O. Pooled user-assigned managed
-identity also rejects a supplied password. Direct, unpooled Entra connections
-keep the behavior described above.
+System-assigned managed identity, other Entra modes, `token_provider` and
+`Trusted_Connection=Yes` remain unsupported with the async pool and fail before
+network I/O. Pooled user-assigned managed identity also rejects a supplied
+password. Direct, unpooled Entra connections keep the behavior described above.
+
+A native runtime exposing `_ASYNC_POOL_RECOVERY_VERSION` also recovers borrowed
+pooled connections, SQL password and managed identity alike, after a broken
+session. `ConnectRetryCount` (0-255, default 1; `0` disables recovery) and
+`ConnectRetryInterval` (1-60 seconds, default 10) behave as on direct async
+connections and partition pooled reuse. Recovery runs only before a request is
+sent and never inside an open transaction or with unread results; a request that
+may have reached the server is not replayed. Failed, refused or cancelled recovery
+makes the connection unusable, and `close()` discards it. Managed identity
+recovery acquires a new token on the caller's event loop. Pooling runtimes
+without that attribute reject a nonzero `ConnectRetryCount`.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
