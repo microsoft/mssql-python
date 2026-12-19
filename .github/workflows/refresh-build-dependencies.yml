@@ -52,8 +52,8 @@ jobs:
           enable-cache: false
       - name: Compile Linux dependency locks
         run: |
-          uv pip compile ${{ github.event_name != 'pull_request' && '--upgrade' || '' }} --universal --generate-hashes --no-emit-index-url --no-header --strip-extras --python-version 3.10 --default-index https://pypi.org/simple --output-file eng/requirements-build-linux.txt eng/requirements-build-linux.in
-          uv pip compile ${{ github.event_name != 'pull_request' && '--upgrade' || '' }} --universal --generate-hashes --no-emit-index-url --no-header --strip-extras --python-version 3.10 --default-index https://pypi.org/simple --output-file eng/requirements-test-linux.txt eng/requirements-test-linux.in
+          uv pip compile ${{ github.event_name != 'pull_request' && '--upgrade' || '' }} --universal --generate-hashes --no-emit-index-url --no-header --strip-extras --python-version 3.11 --default-index https://pypi.org/simple --output-file eng/requirements-build-linux.txt eng/requirements-build-linux.in
+          uv pip compile ${{ github.event_name != 'pull_request' && '--upgrade' || '' }} --universal --generate-hashes --no-emit-index-url --no-header --strip-extras --python-version 3.11 --default-index https://pypi.org/simple --output-file eng/requirements-test-linux.txt eng/requirements-test-linux.in
       - name: Verify committed Linux locks are current
         if: github.event_name == 'pull_request'
         run: |
@@ -101,9 +101,9 @@ jobs:
           version: "0.12.6"
           enable-cache: false
       - name: Compile ${{ matrix.name }} dependency lock
-        # Python 3.10 is the oldest supported release, so every lock remains
-        # installable throughout the release pipeline's Python 3.10-3.14 matrix.
-        run: uv pip compile ${{ github.event_name != 'pull_request' && '--upgrade' || '' }} ${{ matrix.universal }} --generate-hashes --no-emit-index-url --no-header --strip-extras --python-version 3.10 --default-index https://pypi.org/simple --output-file "${{ matrix.output }}" "${{ matrix.input }}"
+        # Python 3.11 is the oldest supported release, so every lock remains
+        # installable throughout the release pipeline's Python 3.11-3.14 matrix.
+        run: uv pip compile ${{ github.event_name != 'pull_request' && '--upgrade' || '' }} ${{ matrix.universal }} --generate-hashes --no-emit-index-url --no-header --strip-extras --python-version 3.11 --default-index https://pypi.org/simple --output-file "${{ matrix.output }}" "${{ matrix.input }}"
       - name: Verify committed ${{ matrix.name }} lock is current
         if: github.event_name == 'pull_request'
         shell: bash
@@ -130,7 +130,7 @@ jobs:
           - name: Linux build
             artifact: linux
             lock: requirements-build-linux.txt
-            versions: "3.10 3.11 3.12 3.13 3.14"
+            versions: "3.11 3.12 3.13 3.14"
             platforms: "x86_64-manylinux_2_28 aarch64-manylinux_2_28 x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
           # Python 3.15 dependencies may need source builds until wheels are published.
           - name: Linux build Python 3.15
@@ -142,7 +142,7 @@ jobs:
           - name: Linux test
             artifact: linux
             lock: requirements-test-linux.txt
-            versions: "3.10 3.11 3.12 3.13 3.14"
+            versions: "3.11 3.12 3.13 3.14"
             platforms: "x86_64-manylinux_2_28 aarch64-manylinux_2_28 x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
           - name: Linux test Python 3.15
             artifact: linux
@@ -153,7 +153,7 @@ jobs:
           - name: macOS
             artifact: macos
             lock: requirements-build-macos.txt
-            versions: "3.10 3.11 3.12 3.13 3.14"
+            versions: "3.11 3.12 3.13 3.14"
             platforms: "x86_64-apple-darwin aarch64-apple-darwin"
           - name: macOS Python 3.15
             artifact: macos
@@ -166,7 +166,7 @@ jobs:
           - name: Windows build host
             artifact: windows
             lock: requirements-build-windows.txt
-            versions: "3.10 3.11 3.12 3.13 3.14"
+            versions: "3.11 3.12 3.13 3.14"
             platforms: "x86_64-pc-windows-msvc"
           - name: Windows build host Python 3.15
             artifact: windows
@@ -271,7 +271,7 @@ jobs:
           -------------------------------------------------------------------
           ### Summary
 
-          Refreshes the platform-specific, SHA-256-locked dependencies used to build and test release wheels. The weekly workflow resolves the latest stable versions compatible with Python 3.10+ from PyPI on Linux, macOS, and Windows.
+          Refreshes the platform-specific, SHA-256-locked dependencies used to build and test release wheels. The weekly workflow resolves the latest stable versions compatible with Python 3.11+ from PyPI on Linux, macOS, and Windows.
           EOF
             gh pr create \
               --base main \

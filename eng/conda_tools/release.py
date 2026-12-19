@@ -386,7 +386,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--allowed-subdirs",
         default="win-64,win-arm64,osx-64,osx-arm64,linux-64,linux-aarch64",
     )
-    parser.add_argument("--pythons", default="3.10,3.11,3.12,3.13,3.14,3.15")
+    parser.add_argument("--pythons", default="3.11,3.12,3.13,3.14,3.15")
     parser.add_argument(
         "--subdir-pythons",
         default=_DEFAULT_SUBDIR_PYTHONS,

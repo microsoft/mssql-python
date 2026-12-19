@@ -906,7 +906,7 @@ def test_cp315_selects_ordinary_binding_and_existing_rs_abi3(tmp_path, subdir, p
     assert not contracts.binding_wheel_matches_target(
         binding.replace("-cp315-cp315-", "-cp315-cp315t-"), subdir, ["3.15"]
     )
-    selected = tmp_path / f"mssql_python_rs-0.3.0-cp310-abi3-{platform}.whl"
+    selected = tmp_path / f"mssql_python_rs-0.3.0-cp311-abi3-{platform}.whl"
     selected.touch()
     (tmp_path / f"mssql_python_rs-0.3.0-cp315-cp315t-{platform}.whl").touch()
     (tmp_path / f"mssql_python_rs-0.3.0-cp316-abi3-{platform}.whl").touch()
@@ -1059,7 +1059,7 @@ def test_gather_selects_real_target_and_preserves_whole_rs_wheel(tmp_path, abi3)
         core = next(name for name in payload if name.endswith(".pyd"))
         payload["mssql_py_core/mssql_py_core.pyd"] = payload.pop(core)
         selected.unlink()
-        selected = rs / "mssql_python_rs-0.1.0-cp310-abi3-win_amd64.whl"
+        selected = rs / "mssql_python_rs-0.1.0-cp311-abi3-win_amd64.whl"
         _write_wheel(selected, payload=payload)
     _write_wheel(rs / "mssql_python_rs-0.1.0-cp313-cp313-win_arm64.whl")
     _write_wheel(rs / "mssql_python_rs-0.1.0-cp312-cp312-win_amd64.whl")

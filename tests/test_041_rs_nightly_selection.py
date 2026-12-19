@@ -44,7 +44,7 @@ def clear_override(monkeypatch):
 
 
 def _anchor(version=VERSION, platform="win_amd64", *, hash_value=DIGEST, yanked=False):
-    name = f"mssql_python_rs-{version}-cp310-abi3-{platform}.whl"
+    name = f"mssql_python_rs-{version}-cp311-abi3-{platform}.whl"
     attribute = ' data-yanked="broken"' if yanked else ""
     fragment = f"#sha256={hash_value}" if hash_value is not None else ""
     return f'<a href="https://files.example.test/{name}{fragment}"{attribute}>{name}</a>'
@@ -218,16 +218,16 @@ def test_relative_wheel_urls_resolve_against_package_index():
 
 
 @pytest.mark.parametrize(
-    "tags", ["cp311-abi3-win_amd64", "cp310-abi3-unexpected", "cp310-cp310-win_amd64"]
+    "tags", ["cp310-abi3-win_amd64", "cp311-abi3-unexpected", "cp311-cp311-win_amd64"]
 )
 def test_rejects_unexpected_newest_wheel_tags(tags):
-    page = _page().replace("cp310-abi3-win_amd64", tags)
+    page = _page().replace("cp311-abi3-win_amd64", tags)
     with pytest.raises(ValueError, match="Unexpected newest nightly wheel tags"):
         resolver.select_nightly(page)
 
 
 def test_malformed_newest_wheel_name_does_not_fall_back():
-    page = _page("0.3.0.dev20261025") + _anchor().replace("-cp310-abi3-win_amd64", "")
+    page = _page("0.3.0.dev20261025") + _anchor().replace("-cp311-abi3-win_amd64", "")
     with pytest.raises(ValueError, match="Unexpected newest nightly wheel tags"):
         resolver.select_nightly(page)
 

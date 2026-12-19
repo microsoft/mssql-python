@@ -265,7 +265,7 @@ stages:
           
           # Retag wheel to universal2 — the .so binary is already universal2 (CMake cross-compiles
           # both arm64 + x86_64), but bdist_wheel may tag as x86_64 when the Python interpreter
-          # lacks universal2 support (e.g. Python 3.10 from UsePythonVersion@0 is x86_64-only).
+          # lacks universal2 support (e.g. an x86_64-only Python from UsePythonVersion@0).
           # Same approach used in mssql-tds Rust pipeline (build-python-wheels-template.yml).
           - script: |
               for whl in dist/*.whl; do

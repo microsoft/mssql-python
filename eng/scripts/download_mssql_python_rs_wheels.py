@@ -145,7 +145,7 @@ def download_wheels(
     parser.feed(page)
     candidates: dict[str, tuple[str, str]] = {}
     pattern = re.compile(
-        rf"mssql_python_rs-{re.escape(runtime.version)}-cp310-abi3-[A-Za-z0-9_]+\.whl"
+        rf"mssql_python_rs-{re.escape(runtime.version)}-cp311-abi3-[A-Za-z0-9_]+\.whl"
     )
     for link in parser.links:
         url, fragment = urldefrag(urljoin(package_url, link))
