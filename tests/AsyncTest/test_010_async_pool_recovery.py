@@ -279,7 +279,8 @@ async def test_refused_login_setup_skips_without_leaving_the_login(recovery_stri
 )
 async def test_pool_rejects_invalid_recovery_settings_before_io(option):
     async with _borrowing(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1) as borrow:
-        with pytest.raises((InterfaceError, ValueError)):
+        # Parsed and rejected in Python, like a direct connection's options.
+        with pytest.raises(ValueError, match="(?i)connectretry"):
             await borrow("Server=pool-validation.invalid;UID=user;PWD=secret;" + option)
 
 
@@ -307,6 +308,42 @@ async def test_killed_borrowed_session_recovers_on_the_same_lease(recovery_strin
         await reused.close()
 
 
+async def test_default_retry_settings_recover_a_killed_session(async_connection_string, admin):
+    # Neither option: the default count (1) and interval (10 s) apply.
+    params = _ConnectionStringParser()._parse(async_connection_string)
+    if any(
+        (_ConnectionStringParser.normalize_key(key) or "").startswith("ConnectRetry")
+        for key in params
+    ):
+        pytest.skip("the configured connection string sets its own retry options")
+    async with _borrowing() as borrow:
+        connection = await borrow(async_connection_string, autocommit=True)
+        old = await _identity(connection)
+        _kill(admin, old)
+        await _let_client_observe_close()
+        assert await _scalar(connection, "SELECT 42") == 42
+        new = await _identity(connection)
+        assert new != old
+        await connection.close()
+
+        # max_size=1: the same lease recovered and returned to the pool.
+        reused = await borrow(async_connection_string, autocommit=True)
+        assert await _identity(reused) == new
+        await reused.close()
+
+
+async def test_cursor_timeout_is_fixed_when_the_cursor_is_created(async_connection_string):
+    async with _borrowing() as borrow:
+        connection = await borrow(async_connection_string, autocommit=True)
+        cursor = connection.cursor()
+        connection.timeout = 2
+        assert cursor.timeout == 0
+        with pytest.raises(AttributeError):
+            cursor.timeout = 2
+        assert connection.cursor().timeout == 2
+        await connection.close()
+
+
 async def test_return_after_recovery_still_rolls_back(recovery_string, admin):
     with _global_table(admin) as table:
         async with _borrowing() as borrow:
@@ -329,6 +366,14 @@ async def test_return_after_recovery_still_rolls_back(recovery_string, admin):
         assert _admin_scalar(admin, f"SELECT COUNT(*) FROM {table}") == 0
 
 
+async def _wait_for_committed_row(admin, table, timeout=10):
+    deadline = time.monotonic() + timeout
+    # READPAST skips the uncommitted row instead of waiting on its lock.
+    while _admin_scalar(admin, f"SELECT COUNT(*) FROM {table} WITH (READPAST)") != 1:
+        assert time.monotonic() < deadline, "the INSERT did not commit before the deadline"
+        await asyncio.sleep(0.05)
+
+
 async def test_session_lost_mid_execute_is_not_replayed(recovery_string, admin):
     with _global_table(admin) as table:
         async with _borrowing() as borrow:
@@ -340,7 +385,15 @@ async def test_session_lost_mid_execute_is_not_replayed(recovery_string, admin):
                     f"INSERT INTO {table} VALUES (1); WAITFOR DELAY '00:00:10'", use_prepare=False
                 )
             )
-            await asyncio.sleep(1)
+            # KILL only once the INSERT has committed, so the final count tells
+            # replay apart from a statement that never ran.
+            try:
+                await _wait_for_committed_row(admin, table)
+            except BaseException:
+                pending.cancel()
+                with suppress(BaseException):
+                    await pending
+                raise
             _kill(admin, identity)
             with pytest.raises(Error):
                 await asyncio.wait_for(pending, 10)

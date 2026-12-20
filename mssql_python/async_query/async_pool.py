@@ -21,8 +21,9 @@ Recovery:
     connection recovers transparently from a broken session, like a direct async
     connection. ConnectRetryCount (0-255, default 1; zero disables recovery) is
     the total number of reconnection attempts, ConnectRetryInterval (1-60
-    seconds, default 10) the wait between them; other values raise
-    ``InterfaceError`` before any I/O. Recovery happens only before a request is
+    seconds, default 10) the wait between them. Connection-string parsing
+    rejects other values with ``ValueError`` before the native runtime or any
+    I/O, as for direct connections. Recovery happens only before a request is
     sent, and never inside an open transaction or with unread results. It keeps
     the connection's pool slot, may change the server session (and SPID) and
     prepares statements again. A request that may have reached the server is
