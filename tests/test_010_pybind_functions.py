@@ -306,7 +306,11 @@ def test_executemany_rejects_unsafe_size_before_handle_access(param_set_size):
 
 
 @pytest.mark.skipif(not DDBC_AVAILABLE, reason="ddbc_bindings not available")
-def test_native_guid_array_validates_uuid_bytes_and_allows_reuse(conn_str):
+@pytest.mark.parametrize("row_index", [0, 1], ids=["first-row", "later-row"])
+@pytest.mark.parametrize("preceding_column", [False, True], ids=["guid-only", "bound-column"])
+def test_native_guid_array_validates_uuid_bytes_and_allows_reuse(
+    conn_str, row_index, preceding_column
+):
     env = os.environ.copy()
     env["DB_CONNECTION_STRING"] = str(conn_str)
     result = subprocess.run(
@@ -315,39 +319,78 @@ def test_native_guid_array_validates_uuid_bytes_and_allows_reuse(conn_str):
             "-c",
             textwrap.dedent("""
                 import os
+                import sys
                 import uuid
+                import pytest
                 import mssql_python
                 from mssql_python import ddbc_bindings as ddbc
 
                 class CustomUUID(uuid.UUID):
                     @property
                     def bytes_le(self):
+                        if isinstance(payload, Exception):
+                            raise payload
                         return payload
 
+                row_index = int(sys.argv[1])
+                preceding_column = sys.argv[2] == "True"
                 identifier = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
                 info = ddbc.ParamInfo()
                 info.paramCType = -11
                 info.paramSQLType = -11
                 info.inputOutputType = 1
                 info.columnSize = 36
+                int_info = ddbc.ParamInfo()
+                int_info.paramCType = 4
+                int_info.paramSQLType = 4
+                int_info.inputOutputType = 1
+                int_info.columnSize = 10
+                malformed = [
+                    ((identifier.bytes_le + b"\\x00")[:size], RuntimeError, "exactly 16 bytes")
+                    for size in (0, 15, 17)
+                ]
+                malformed.extend([
+                    (None, TypeError, "not an instance of 'bytes'"),
+                    ("x" * 16, TypeError, "not an instance of 'bytes'"),
+                    (
+                        ValueError("injected bytes_le property failure"),
+                        ValueError,
+                        "injected bytes_le property failure",
+                    ),
+                ])
                 with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
                     with conn.cursor() as cur:
-                        cur.execute("CREATE TABLE #native_guid_lengths (value UNIQUEIDENTIFIER)")
-                        query = "INSERT INTO #native_guid_lengths VALUES (?)"
-                        for size in (0, 15, 17):
-                            payload = (identifier.bytes_le + b"\\x00")[:size]
-                            for value in (payload, CustomUUID(int=identifier.int)):
-                                try:
-                                    ddbc.SQLExecuteMany(cur.hstmt, query, [[value]], [info], 1, {})
-                                except RuntimeError as exc:
-                                    assert "exactly 16 bytes" in str(exc), str(exc)
-                                else:
-                                    raise AssertionError(f"Accepted GUID with {size} bytes")
+                        cur.execute(
+                            "CREATE TABLE #native_guid_lengths (id INT, value UNIQUEIDENTIFIER)"
+                        )
+                        query = (
+                            "INSERT INTO #native_guid_lengths (id, value) VALUES (?, ?)"
+                            if preceding_column
+                            else "INSERT INTO #native_guid_lengths (value) VALUES (?)"
+                        )
+
+                        def execute(values):
+                            columns, infos = [values], [info]
+                            if preceding_column:
+                                columns.insert(0, list(range(len(values))))
+                                infos.insert(0, int_info)
+                            return ddbc.SQLExecuteMany(
+                                cur.hstmt, query, columns, infos, len(values), {}
+                            )
+
+                        for payload, error, message in malformed:
+                            invalid = [CustomUUID(int=identifier.int)]
+                            if isinstance(payload, bytes):
+                                invalid.insert(0, payload)
+                            for value in invalid:
+                                with pytest.raises(error, match=message):
+                                    execute([identifier] * row_index + [value])
+                                with conn.cursor() as check:
+                                    check.execute("SELECT COUNT(*) FROM #native_guid_lengths")
+                                    assert check.fetchone()[0] == 0
                         payload = identifier.bytes_le
                         values = [identifier, CustomUUID(int=identifier.int), payload, None]
-                        assert ddbc.SQLExecuteMany(
-                            cur.hstmt, query, [values], [info], len(values), {}
-                        ) in (0, 1)
+                        assert execute(values) in (0, 1)
                         cur.execute(
                             "SELECT value FROM #native_guid_lengths "
                             "ORDER BY CASE WHEN value IS NULL THEN 1 ELSE 0 END"
@@ -356,6 +399,8 @@ def test_native_guid_array_validates_uuid_bytes_and_allows_reuse(conn_str):
                             (identifier,), (identifier,), (identifier,), (None,)
                         ]
             """),
+            str(row_index),
+            str(preceding_column),
         ],
         cwd=Path(__file__).resolve().parents[1],
         env=env,

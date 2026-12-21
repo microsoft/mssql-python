@@ -44,6 +44,21 @@ _INVALID_ROW_COUNT_CASES = (
     "fetchall-zero-rows",
     "fetchall-oversized-rows",
     "fetchall-oversized-active-rowset",
+    "fetchmany-max-rows",
+    "fetchall-max-rows",
+    "fetchmany-warning-zero-rows",
+    "fetchall-warning-zero-rows",
+    "fetchmany-warning-oversized-rows",
+    "fetchall-warning-oversized-rows",
+)
+
+_FETCH_STATUS_CASES = (
+    "fetchmany-warning-valid-rows",
+    "fetchall-warning-valid-rows",
+    "fetchmany-no-data-count",
+    "fetchall-no-data-count",
+    "fetchmany-error-count",
+    "fetchall-error-count",
 )
 
 
@@ -91,6 +106,7 @@ def test_checked_fetch_buffer_preconditions(item_size, terminator):
         "repeat-cleanup",
         "lob",
         *_INVALID_ROW_COUNT_CASES,
+        *_FETCH_STATUS_CASES,
     ],
 )
 def test_fetchall_buffer_contract(conn_str, case):
@@ -166,6 +182,7 @@ def _run_case(case):
     text_binding = None
     rowsets = []
     fetches = []
+    fetch_results = []
     events = []
     current_size = 1
     rows_fetched = None
@@ -260,9 +277,24 @@ def _run_case(case):
                 residency.append(_resident_pages(data, stride * current_size))
             except OSError as exc:
                 residency.append(exc)  # ctypes callbacks cannot propagate exceptions.
-        result = original(handle, orientation, offset)
+        if case in _FETCH_STATUS_CASES and case.endswith("error-count"):
+            result = original(handle, 0, offset)  # Invalid orientation supplies real diagnostics.
+        else:
+            result = original(handle, orientation, offset)
         if case in _INVALID_ROW_COUNT_CASES and result in (0, 1):
-            rows_fetched[0] = 0 if case.endswith("zero-rows") else current_size + 1
+            if case.endswith("max-rows"):
+                rows_fetched[0] = sql_ulen(-1).value
+            else:
+                rows_fetched[0] = 0 if case.endswith("zero-rows") else current_size + 1
+        elif case in _FETCH_STATUS_CASES:
+            if case.endswith("no-data-count") and result in (0, 1):
+                rows_fetched[0] = sql_ulen(-1).value
+                result = 100
+            elif case.endswith("error-count"):
+                rows_fetched[0] = sql_ulen(-1).value
+        if "-warning-" in case and result in (0, 1):
+            result = 1
+        fetch_results.append(result)
         return result
 
     def arrow_fetch(original, handle):
@@ -417,11 +449,35 @@ def _run_case(case):
                         else:
                             cursor.fetchall()
                     assert fetches == [100]
+                    assert fetch_results == [1 if "-warning-" in case else 0]
                     assert rowsets == [100, 1]
                     assert "unbind" in events
                     if case == "fetchall-oversized-active-rowset":
                         row_bytes = sum(length + ct.sizeof(sql_len) for _, _, length in bindings)
                         assert budget // row_bytes > 100
+                elif case in _FETCH_STATUS_CASES:
+                    fetch_rows = (
+                        (lambda: cursor.fetchmany(100))
+                        if case.startswith("fetchmany-")
+                        else cursor.fetchall
+                    )
+                    if case.endswith("error-count"):
+                        with pytest.raises(ms.DatabaseError) as failure:
+                            fetch_rows()
+                        assert failure.value.sqlstate == "HY106"
+                        assert fetch_results == [-1]
+                    elif case.endswith("no-data-count"):
+                        assert fetch_rows() == []
+                        assert fetch_results == [100]
+                    else:
+                        rows = fetch_rows()
+                        expected_count = 100 if case.startswith("fetchmany-") else count
+                        assert [tuple(row) for row in rows] == [
+                            (i, *expected) for i in range(expected_count)
+                        ]
+                        assert 1 in fetch_results
+                    assert rowsets[-1] == 1
+                    assert "unbind" in events
                 elif case.endswith("-failure"):
                     error = (
                         RuntimeError
@@ -506,6 +562,7 @@ def _run_case(case):
                 and case != "lob"
                 and not case.endswith("-failure")
                 and case not in _INVALID_ROW_COUNT_CASES
+                and case not in _FETCH_STATUS_CASES
             ):
                 ncols = len(columns) + 1
                 first = bindings[:ncols]
