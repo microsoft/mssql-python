@@ -3869,8 +3869,11 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                             std::memset(&guidArray[i], 0, sizeof(SQLGUID));
                             strLenOrIndArray[i] = SQL_NULL_DATA;
                             continue;
-                        } else if (py::isinstance<py::bytes>(element)) {
-                            py::bytes b = element.cast<py::bytes>();
+                        } else if (py::isinstance<py::bytes>(element) ||
+                                   py::isinstance(element, uuid_class)) {
+                            py::bytes b = py::isinstance<py::bytes>(element)
+                                              ? element.cast<py::bytes>()
+                                              : element.attr("bytes_le").cast<py::bytes>();
                             if (PyBytes_GET_SIZE(b.ptr()) != 16) {
                                 LOG("BindParameterArray: GUID bytes wrong "
                                     "length - param_index=%d, row=%zu, "
@@ -3880,9 +3883,6 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                                 ThrowStdException("UUID binary data must be "
                                                   "exactly 16 bytes long.");
                             }
-                            std::memcpy(uuid_bytes.data(), PyBytes_AS_STRING(b.ptr()), 16);
-                        } else if (py::isinstance(element, uuid_class)) {
-                            py::bytes b = element.attr("bytes_le").cast<py::bytes>();
                             std::memcpy(uuid_bytes.data(), PyBytes_AS_STRING(b.ptr()), 16);
                         } else {
                             LOG("BindParameterArray: GUID type mismatch - "
@@ -5991,12 +5991,15 @@ SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& 
 }
 
 void ValidateFetchedRowCount(const ColumnBuffers& buffers, SQLUSMALLINT numCols,
-                             SQLULEN numRowsFetched) {
+                             SQLULEN numRowsFetched, int fetchSize) {
     if (numRowsFetched == 0) {
         ThrowStdException("Driver reported a successful fetch with zero rows");
     }
     if (numCols == 0) {
         ThrowStdException("Driver returned rows for a result set with no columns");
+    }
+    if (numRowsFetched > static_cast<SQLULEN>(fetchSize)) {
+        ThrowStdException("Driver returned more rows than the requested fetch size");
     }
     for (SQLUSMALLINT col = 0; col < numCols; ++col) {
         if (numRowsFetched > buffers.indicators[col].size()) {
@@ -6411,7 +6414,7 @@ static py::list TestBoundDecimalRows(SQLSMALLINT dataType, SQLLEN indicator) {
 template <typename Metadata>
 SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
                          py::list& rows, SQLUSMALLINT numCols, SQLULEN& numRowsFetched,
-                         const std::vector<SQLUSMALLINT>& lobColumns,
+                         int fetchSize, const std::vector<SQLUSMALLINT>& lobColumns,
                          const std::string& charEncoding = "utf-16le", int charCtype = SQL_C_WCHAR,
                          py::handle messages = {}, py::handle converters = {}) {
     PERF_TIMER("FetchBatchData");
@@ -6426,6 +6429,7 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
     if (!SQL_SUCCEEDED(ret)) {
         return ret;
     }
+    ValidateFetchedRowCount(buffers, numCols, numRowsFetched, fetchSize);
     ConvertBufferedRows(hStmt, buffers, columnNames, rows, numCols, numRowsFetched,
                          lobColumns, charEncoding, charCtype, messages, converters);
     return ret;
@@ -6691,8 +6695,8 @@ SQLRETURN FetchMany_wrap(SqlHandlePtr StatementHandle, py::list& rows, py::handl
 
     fetchStateGuard.configure(fetchSize);
 
-    ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, lobColumns,
-                         charEncoding, charCtype, messages, converters);
+    ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, fetchSize,
+                         lobColumns, charEncoding, charCtype, messages, converters);
     CheckFetchError(StatementHandle, ret);
     if (!SQL_SUCCEEDED(ret) && ret != SQL_NO_DATA) {
         LOG("FetchMany_wrap: Error when fetching data - SQLRETURN=%d", ret);
@@ -7116,13 +7120,13 @@ py::object RunFetchValidationTest(const std::string& scenario) {
         return binding.toPython();
     } else if (scenario == "oversized_rows") {
         ColumnBuffers buffers(1, 1);
-        ValidateFetchedRowCount(buffers, 1, 2);
+        ValidateFetchedRowCount(buffers, 1, 2, 2);
     } else if (scenario == "rows_without_columns") {
         ColumnBuffers buffers(0, 1);
-        ValidateFetchedRowCount(buffers, 0, 1);
+        ValidateFetchedRowCount(buffers, 0, 1, 1);
     } else if (scenario == "zero_rows") {
         ColumnBuffers buffers(1, 1);
-        ValidateFetchedRowCount(buffers, 1, 0);
+        ValidateFetchedRowCount(buffers, 1, 0, 1);
     } else if (scenario == "odd_wchar") {
         ColumnBuffers buffers(1, 1);
         buffers.wcharBuffers[0].resize(2);
@@ -8733,8 +8737,8 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
     fetchStateGuard.configure(fetchSize);
 
     while (ret != SQL_NO_DATA) {
-        ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, lobColumns,
-                             charEncoding, charCtype, messages, converters);
+        ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, fetchSize,
+                             lobColumns, charEncoding, charCtype, messages, converters);
         CheckFetchError(StatementHandle, ret);
         if (!SQL_SUCCEEDED(ret) && ret != SQL_NO_DATA) {
             LOG("FetchAll_wrap: Error when fetching data - SQLRETURN=%d", ret);

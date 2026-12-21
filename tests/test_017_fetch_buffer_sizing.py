@@ -38,6 +38,14 @@ _RETAINED_CASES = (
     "parent-cleanup-failure",
 )
 
+_INVALID_ROW_COUNT_CASES = (
+    "fetchmany-zero-rows",
+    "fetchmany-oversized-rows",
+    "fetchall-zero-rows",
+    "fetchall-oversized-rows",
+    "fetchall-oversized-active-rowset",
+)
+
 
 @pytest.mark.parametrize("item_size,terminator", [(0, 0), (1, sys.maxsize + 1)])
 def test_checked_fetch_buffer_preconditions(item_size, terminator):
@@ -82,6 +90,7 @@ def test_checked_fetch_buffer_preconditions(item_size, terminator):
         "parent-cleanup-failure",
         "repeat-cleanup",
         "lob",
+        *_INVALID_ROW_COUNT_CASES,
     ],
 )
 def test_fetchall_buffer_contract(conn_str, case):
@@ -159,6 +168,7 @@ def _run_case(case):
     fetches = []
     events = []
     current_size = 1
+    rows_fetched = None
     statement = None
     lifetime = None
     persistent = case in _RETAINED_CASES
@@ -198,7 +208,9 @@ def _run_case(case):
         return original(handle, col, ctype, data, length, indicator)
 
     def attr(original, handle, attribute, value, length):
-        nonlocal current_size
+        nonlocal current_size, rows_fetched
+        if attribute == 26 and value:  # SQL_ATTR_ROWS_FETCHED_PTR
+            rows_fetched = ct.cast(value, ct.POINTER(sql_ulen))
         if (
             case in ("persistent-rows-fetched-failure", "arrow-cleanup-failure")
             and attribute == 26
@@ -248,7 +260,10 @@ def _run_case(case):
                 residency.append(_resident_pages(data, stride * current_size))
             except OSError as exc:
                 residency.append(exc)  # ctypes callbacks cannot propagate exceptions.
-        return original(handle, orientation, offset)
+        result = original(handle, orientation, offset)
+        if case in _INVALID_ROW_COUNT_CASES and result in (0, 1):
+            rows_fetched[0] = 0 if case.endswith("zero-rows") else current_size + 1
+        return result
 
     def arrow_fetch(original, handle):
         fetches.append(current_size)
@@ -282,7 +297,7 @@ def _run_case(case):
         id_column = row_number
         if case == "paged-unbind-failure":
             columns = ["CAST('x' AS varchar(8000))"]
-        elif case == "paged-text-growth":
+        elif case in ("paged-text-growth", "fetchall-oversized-active-rowset"):
             id_column = f"CAST({row_number} AS nvarchar(4000))"
             columns = [
                 f"CAST(CASE WHEN {row_number}=100 THEN REPLICATE(N'x', 3998) + "
@@ -390,6 +405,23 @@ def _run_case(case):
                         cursor.fetchall()
                     assert not bindings
                     assert not fetches
+                elif case in _INVALID_ROW_COUNT_CASES:
+                    message = (
+                        "successful fetch with zero rows"
+                        if case.endswith("zero-rows")
+                        else "more rows than the requested fetch size"
+                    )
+                    with pytest.raises(RuntimeError, match=message):
+                        if case.startswith("fetchmany-"):
+                            cursor.fetchmany(100)
+                        else:
+                            cursor.fetchall()
+                    assert fetches == [100]
+                    assert rowsets == [100, 1]
+                    assert "unbind" in events
+                    if case == "fetchall-oversized-active-rowset":
+                        row_bytes = sum(length + ct.sizeof(sql_len) for _, _, length in bindings)
+                        assert budget // row_bytes > 100
                 elif case.endswith("-failure"):
                     error = (
                         RuntimeError
@@ -469,7 +501,12 @@ def _run_case(case):
                         assert tuple(sibling.fetchone()) == (42,)
                 return
 
-            if not case.startswith("overflow-") and case != "lob" and not case.endswith("-failure"):
+            if (
+                not case.startswith("overflow-")
+                and case != "lob"
+                and not case.endswith("-failure")
+                and case not in _INVALID_ROW_COUNT_CASES
+            ):
                 ncols = len(columns) + 1
                 first = bindings[:ncols]
                 row_bytes = sum(length + ct.sizeof(sql_len) for _, _, length in first)

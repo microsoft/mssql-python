@@ -306,6 +306,67 @@ def test_executemany_rejects_unsafe_size_before_handle_access(param_set_size):
 
 
 @pytest.mark.skipif(not DDBC_AVAILABLE, reason="ddbc_bindings not available")
+def test_native_guid_array_validates_uuid_bytes_and_allows_reuse(conn_str):
+    env = os.environ.copy()
+    env["DB_CONNECTION_STRING"] = str(conn_str)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""
+                import os
+                import uuid
+                import mssql_python
+                from mssql_python import ddbc_bindings as ddbc
+
+                class CustomUUID(uuid.UUID):
+                    @property
+                    def bytes_le(self):
+                        return payload
+
+                identifier = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
+                info = ddbc.ParamInfo()
+                info.paramCType = -11
+                info.paramSQLType = -11
+                info.inputOutputType = 1
+                info.columnSize = 36
+                with mssql_python.connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("CREATE TABLE #native_guid_lengths (value UNIQUEIDENTIFIER)")
+                        query = "INSERT INTO #native_guid_lengths VALUES (?)"
+                        for size in (0, 15, 17):
+                            payload = (identifier.bytes_le + b"\\x00")[:size]
+                            for value in (payload, CustomUUID(int=identifier.int)):
+                                try:
+                                    ddbc.SQLExecuteMany(cur.hstmt, query, [[value]], [info], 1, {})
+                                except RuntimeError as exc:
+                                    assert "exactly 16 bytes" in str(exc), str(exc)
+                                else:
+                                    raise AssertionError(f"Accepted GUID with {size} bytes")
+                        payload = identifier.bytes_le
+                        values = [identifier, CustomUUID(int=identifier.int), payload, None]
+                        assert ddbc.SQLExecuteMany(
+                            cur.hstmt, query, [values], [info], len(values), {}
+                        ) in (0, 1)
+                        cur.execute(
+                            "SELECT value FROM #native_guid_lengths "
+                            "ORDER BY CASE WHEN value IS NULL THEN 1 ELSE 0 END"
+                        )
+                        assert [tuple(row) for row in cur.fetchall()] == [
+                            (identifier,), (identifier,), (identifier,), (None,)
+                        ]
+            """),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(not DDBC_AVAILABLE, reason="ddbc_bindings not available")
 @pytest.mark.parametrize(
     ("c_type", "sql_type", "column_type", "empty"),
     [
