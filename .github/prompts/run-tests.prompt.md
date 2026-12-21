@@ -66,6 +66,9 @@ The typing harness checks only `mssql_python` source/stub files, not `tests` or
 extension, run `python -m pytest tests/test_typing.py -m typing -v`
 without completing the database checks below.
 
+Release dependency checks also need no database. After building the native
+extension, run `python -m pytest tests/test_000_dependencies.py -v`.
+
 ### Step 3: Verify Database Connection String
 
 ```bash
@@ -215,6 +218,73 @@ python -m pytest --ff -v
 ```
 
 ---
+
+### JSON driver capability regressions
+
+The JSON bind, procedure-output, TVP-bind, and result-metadata regressions select
+strict expectations from the **loaded** driver's `SQL_DRIVER_NAME` and
+`SQL_DRIVER_VER`, not the Python provider/package identity. This also covers
+cross-repo CI that replaces the binary without changing the provider. Run them
+with:
+
+```console
+python -m pytest tests/test_json.py tests/test_028_table_valued_parameters.py -k "driver_capabilit or test_json_bind_preserves or test_json_callproc_output_bind or test_json_results_match or test_json_tvp_bind_consumption" -v
+```
+
+The test profiles in `tests/conftest.py` cover Microsoft 18.7.1.1/18.7.2.1
+(legacy), the Microsoft 18.8.1.1 binary reported in the issue's earlier native
+probe, and the Rust driver's reported 18.6.2.1 (native). The 18.8.1.1 reference
+is historical probe evidence, not the next ODBC release version; that version
+is unknown until a release candidate is identified. Windows `SQL_DRIVER_VER`
+omits the last file-version component.
+These profiles are expected contracts, not capability probes: the tests
+independently verify scalar binding, TVP binding, and metadata. A native bind
+failure cannot downgrade the run to legacy assertions, and native metadata must
+be exactly `SQL_JSON`, not either `SQL_JSON` or `SQL_VARCHAR`.
+
+For an unrecognized/candidate binary, explicitly declare the expected capability
+set with `MSSQL_TEST_JSON_CAPABILITIES=scalar,tvp,metadata`. Subsets such as
+`scalar,metadata` support mixed-capability qualification; `none` selects legacy
+expectations. Unknown versions without a declaration fail rather than guessing
+that a newer driver supports everything. The existing `MSSQL_TEST_NATIVE_JSON=1`
+remains an all-capabilities assertion and enables the broader preview suite; it
+cannot be combined with a partial capability declaration. These settings never
+change production provider admission rules.
+
+Native cases require a JSON-capable SQL Server (SQL Server 2025 or a qualified
+Azure SQL endpoint). Legacy bind rejection still runs on older servers; only
+the legacy JSON-result cases skip when the server lacks the JSON type. The
+fixture records the loaded driver name, version, and expected capabilities in
+pytest test properties. For reproducible qualification, also retain the loaded
+binary's path/hash and use isolated copies, never overwrite a shared installed
+driver.
+
+For release qualification, add `--json-release-qualification` to an **explicit
+required test list**. It converts collection/setup/test skips, xfails, and
+xpasses into failures; it does not enable features or remove ordinary gates.
+Use `-m ""` for that list so required stress/typing cases are not deselected.
+Do not treat a default-suite pass with skipped native cases as qualification.
+
+Keep separate required lists for:
+
+| Leg | Prerequisites / gates |
+|---|---|
+| ODBC scalar, batch, fetch, TVP, procedure outputs, Arrow fetch | `MSSQL_TEST_NATIVE_JSON=1`, JSON-capable server, qualified loaded binary; synchronous native JSON still requires the `msodbcsql18` Python provider |
+| Rust/TDS async scalar, batch, TVP, results | `MSSQL_TEST_ASYNC_JSON=1`; snapshot, streaming-TVP, and result bridge version 1 as exercised; JSON-capable server |
+| Rust/TDS bulk and Arrow ingestion | Native `BulkCopyJson` carrier; `json_bulk_runtime` enables the existing **test-only** qualification switch; JSON-capable destinations; PyArrow 21+ for JSON extension types |
+| Legacy/control and native interposition | Keep rejection/unsupported-runtime assertions; build with `MSSQL_ARROW_TEST_INTERPOSITION=1`; Arrow pending-row JSON coverage is stress-marked |
+| Public source/stub consumer typing | Run the explicit JSON consumer cases with the typing marker included; install the documented typing dependencies |
+
+Once actual release candidates are identified, pin their exact package versions
+in an isolated environment; do not infer the next ODBC version from an earlier
+probe or assume it matches a test profile. Verify the
+loaded driver path/name/version and binary hash, and separately record the
+Rust/TDS extension path/hash and bridge markers. An installed ODBC wheel can be
+shadowed by the checkout's `mssql_python_odbc` directory: package metadata alone
+is not proof that the candidate binary ran. The Rust ODBC compatibility leg
+uses an isolated binary replacement with the Python provider identity retained,
+not a change to production admission for `mssql-odbc`. Never overwrite the
+shared installed/bundled driver.
 
 ## STEP 3: Understanding Test Output
 

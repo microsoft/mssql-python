@@ -8,13 +8,16 @@ when every parameter definition matches and resets them otherwise. These tests c
 cases where a stale binding could leak into the next execution: changed types and sizes,
 NULLs resolved through SQLDescribeParam, changed SQL, parameter-free executes,
 executemany, data-at-execution values, and failures part-way through binding. Uses the
-project's fixtures from conftest.py.
+project's fixtures from conftest.py. Isolated interposition probes also check NULL
+bind elision while changing lengths and native JSON keep their original binding
+paths and actual payload lengths.
 """
 
 import datetime
 import decimal
 import gc
 import os
+from pathlib import Path
 import subprocess
 import sys
 import textwrap
@@ -76,6 +79,8 @@ def _bind_calls(stats):
         ([b""], [b""]),
         ([bytearray(b"ab")], [bytearray(b"cd")]),
         ([12, "abc", 1.25, True], [34, "def", -2.5, False]),
+        ([None], [None]),
+        ([12, None, "abc", b"\x00a"], [34, None, "def", b"b\x00"]),
     ],
     ids=[
         "small-int",
@@ -90,6 +95,8 @@ def _bind_calls(stats):
         "empty-binary",
         "bytearray",
         "mixed",
+        "null",
+        "mixed-null",
     ],
 )
 def test_native_binding_reuse_counts(db_connection, binding_measurement, first, second):
@@ -106,8 +113,8 @@ def test_native_binding_reuse_counts(db_connection, binding_measurement, first, 
 
 @pytest.mark.parametrize(
     "excluded",
-    [None, datetime.date(2024, 1, 2), decimal.Decimal("12.34"), b"x" * 9000],
-    ids=["null", "date", "decimal", "dae"],
+    [datetime.date(2024, 1, 2), decimal.Decimal("12.34"), b"x" * 9000],
+    ids=["date", "decimal", "dae"],
 )
 def test_native_binding_reuse_fallback_recovery(db_connection, binding_measurement, excluded):
     with db_connection.cursor() as current:
@@ -165,16 +172,29 @@ def test_native_binding_reuse_invalidates_on_codec_change(db_connection, binding
 
 def test_native_binding_reuse_conversion_failure(db_connection, binding_measurement):
     with db_connection.cursor() as current:
-        sizes = [(SQL.SQL_INTEGER.value, 10, 0), (SQL.SQL_SMALLINT.value, 5, 0)]
+        sql = "SELECT ?,?,?"
+        sizes = [
+            (SQL.SQL_VARCHAR.value, 20, 0),
+            (SQL.SQL_INTEGER.value, 10, 0),
+            (SQL.SQL_SMALLINT.value, 5, 0),
+        ]
         current.setinputsizes(sizes)
-        current.execute("SELECT ?,?", [12, 13]).fetchone()
+        assert tuple(current.execute(sql, [None, 12, 13]).fetchone()) == (None, 12, 13)
+        current.setinputsizes(sizes)
+        with binding_measurement() as cached:
+            assert tuple(current.execute(sql, [None, 14, 15]).fetchone()) == (None, 14, 15)
+        assert _bind_calls(cached) == 0
         current.setinputsizes(sizes)
         with pytest.raises((RuntimeError, OverflowError, DatabaseError)):
-            current.execute("SELECT ?,?", [14, 2**40])
+            current.execute(sql, [None, 16, 2**40])
         current.setinputsizes(sizes)
         with binding_measurement() as recovered:
-            assert tuple(current.execute("SELECT ?,?", [15, 16]).fetchone()) == (15, 16)
-        assert _bind_calls(recovered) == 2
+            assert tuple(current.execute(sql, [None, 17, 18]).fetchone()) == (None, 17, 18)
+        assert _bind_calls(recovered) == 3
+        current.setinputsizes(sizes)
+        with binding_measurement() as reused:
+            assert tuple(current.execute(sql, [None, 19, 20]).fetchone()) == (None, 19, 20)
+        assert _bind_calls(reused) == 0
 
 
 def test_native_binding_reuse_owns_no_python_values(db_connection, binding_measurement):
@@ -202,6 +222,18 @@ def test_native_binding_reuse_high_parameter_counts(db_connection, binding_measu
         with binding_measurement() as measured:
             assert current.execute(sql, [100001] * count).fetchone()[0] == 100001 * count
         assert _bind_calls(measured) == 0
+
+
+@pytest.mark.parametrize("count", [100, 2000])
+def test_native_binding_reuse_null_heavy_counts(db_connection, binding_measurement, count):
+    sql = "SELECT SUM(v) FROM (VALUES " + ",".join("(?)" for _ in range(count)) + ") AS p(v)"
+    with db_connection.cursor() as current:
+        for value in (100000, 100001, 100002):
+            params = [value if index % 5 == 0 else None for index in range(count)]
+            current.setinputsizes([(SQL.SQL_INTEGER.value, 10, 0)] * count)
+            with binding_measurement() as measured:
+                assert current.execute(sql, params).fetchone()[0] == value * (count // 5)
+            assert _bind_calls(measured) == (count if value == 100000 else 0)
 
 
 def test_native_binding_reuse_is_statement_local(db_connection, binding_measurement):
@@ -424,7 +456,8 @@ def test_native_binding_reuse_narrow_codec_lengths(conn_str):
 
 
 @pytest.mark.parametrize("fail_cleanup", [False, True], ids=["reset-succeeds", "reset-free-fail"])
-def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
+@pytest.mark.parametrize("with_null", [False, True], ids=["scalars", "null-companion"])
+def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup, with_null):
     _run_binding_subprocess(
         conn_str,
         """
@@ -434,6 +467,7 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
         from mssql_python import connect, ddbc_bindings as ddbc, DatabaseError, pooling
 
         fail_cleanup = sys.argv[1] == "True"
+        with_null = sys.argv[2] == "True"
         pooling(enabled=False)
         callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
         bind_type = callback(
@@ -474,6 +508,8 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
                     ct.string_at(third[0], third[1]).decode("utf-16-le"),
                     third[2][0],
                 ))
+                if with_null:
+                    snapshots[-1] += (installed[4][0], installed[4][2][0])
 
             @bind_type
             def bind(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator):
@@ -526,10 +562,18 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
                 ):
                     pointers[name].value = ct.cast(function, ct.c_void_p).value
                 with connection.cursor() as current:
-                    sql = "SELECT ?,?,?"
+                    sql = "SELECT ?,?,?,?" if with_null else "SELECT ?,?,?"
                     def run(values):
-                        current.setinputsizes([(4, 10, 0), (-9, 100, 0), (-9, 100, 0)])
-                        return tuple(current.execute(sql, values).fetchone())
+                        sizes = [(4, 10, 0), (-9, 100, 0), (-9, 100, 0)]
+                        if with_null:
+                            sizes.append((-3, 20, 0))
+                            values = [*values, None]
+                        current.setinputsizes(sizes)
+                        row = tuple(current.execute(sql, values).fetchone())
+                        if with_null:
+                            assert row[-1] is None
+                            row = row[:-1]
+                        return row
                     assert run([12, "abc", "def"]) == (12, "abc", "def")
                     first_address = installed[1][0]
                     binds.clear()
@@ -538,8 +582,9 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
                     assert len(executions) == 2
                     failed_statement = current.hstmt
                     owners = ddbc.module._test_bound_binding_storage(failed_statement)
-                    assert len(owners) == 5, "Expected int, then two payload/indicator pairs"
-                    old_third_payload, old_third_indicator = owners[-2:]
+                    assert len(owners) == (6 if with_null else 5)
+                    old_third_payload, old_third_indicator = owners[3:5]
+                    old_null_indicator = owners[5] if with_null else None
                     assert old_third_payload() and old_third_indicator()
                     assert ct.string_at(installed[3][0], installed[3][1]).decode("utf-16-le") == "jkl"
                     assert installed[3][2][0] == 6
@@ -560,20 +605,25 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
                     assert installed[1][0] == first_address
                     # The indicator is reused and updated before the third bind fails;
                     # the previous payload remains installed in the ODBC descriptor.
-                    assert snapshots and all(
-                        item == (56, "longer", 12, "jkl", 14) for item in snapshots
-                    )
+                    expected = (56, "longer", 12, "jkl", 14)
+                    if with_null:
+                        expected += (None, -1)
+                    assert snapshots and all(item == expected for item in snapshots)
                     if fail_cleanup:
                         retained = ddbc.module._test_retained_binding_storage(failed_statement)
                         assert retained(), "Failed reset/free released reusable storage"
                         assert old_third_payload(), "Failed reset/free released old-only payload"
                         assert old_third_indicator(), "Failed reset/free released old indicator"
+                        if with_null:
+                            assert old_null_indicator(), "Failed reset/free released NULL indicator"
                         snapshot()
-                        assert snapshots[-1] == (56, "longer", 12, "jkl", 14)
+                        assert snapshots[-1] == expected
                         failed_statement._free_checked()
                         assert not retained(), "Successful native free retained failed bindings"
                         assert not old_third_payload(), "Successful native free retained old payload"
                         assert not old_third_indicator(), "Successful native free retained old indicator"
+                        if with_null:
+                            assert not old_null_indicator(), "Successful free retained NULL indicator"
                     assert run([78, "recovered", "safely"]) == (78, "recovered", "safely")
                     assert run([90, "different", "latest"]) == (90, "different", "latest")
             finally:
@@ -581,6 +631,7 @@ def test_native_binding_reuse_partial_rebind_failure(conn_str, fail_cleanup):
                     pointers[name].value = value
         """,
         str(fail_cleanup),
+        str(with_null),
     )
 
 
@@ -868,3 +919,191 @@ def test_repeat_execute_reuses_prepared_statement(conn_str):
         "prepare",
         "execute",
     ]
+
+
+@pytest.mark.parametrize("scenario", ["null", "null-sql-type", "length", "dae", "json", "recovery"])
+def test_null_reuse_and_changing_length_fallback(conn_str, scenario):
+    """Keep pointer interposition and native buffer lifetime failures isolated."""
+    from mssql_python import ddbc_bindings, get_native_provider_info
+
+    if scenario == "json" and get_native_provider_info()["id"] != "msodbcsql18":
+        pytest.skip("Native JSON binding requires msodbcsql18")
+
+    addresses = getattr(ddbc_bindings.module, "_arrow_test_pointer_addresses", {})
+    if "SQLBindParameter_ptr" not in addresses:
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested binding interposition is not compiled")
+        pytest.skip("Requires a test-interposition build")
+    env = os.environ.copy()
+    env["DB_CONNECTION_STRING"] = str(conn_str)
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), scenario],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _binding_reuse_probe(scenario):
+    import ctypes as ct
+
+    from mssql_python import Json, SQL_JSON, ddbc_bindings
+
+    callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+    bind_type = callback(
+        ct.c_short,
+        ct.c_void_p,
+        ct.c_ushort,
+        ct.c_short,
+        ct.c_short,
+        ct.c_short,
+        ct.c_size_t,
+        ct.c_short,
+        ct.c_void_p,
+        ct.c_ssize_t,
+        ct.POINTER(ct.c_ssize_t),
+    )
+    with connect(os.environ["DB_CONNECTION_STRING"]) as conn:
+        pointer = ct.c_void_p.from_address(
+            ddbc_bindings.module._arrow_test_pointer_addresses["SQLBindParameter_ptr"]
+        )
+        original = pointer.value
+        real_bind = bind_type(original)
+        bindings = []
+
+        @bind_type
+        def bind(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator):
+            bindings.append(
+                (ordinal, ctype, sqltype, size, data, length, indicator[0] if indicator else None)
+            )
+            # Exercise native JSON allocation layouts even on pre-JSON servers.
+            if sqltype == SQL_JSON:
+                sqltype, size = -9, 2000  # SQL_WVARCHAR
+            return real_bind(
+                stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator
+            )
+
+        try:
+            pointer.value = ct.cast(bind, ct.c_void_p).value
+            with conn.cursor() as cur:
+                if scenario == "null":
+                    sql = (
+                        "SELECT CAST(? AS VARBINARY(20)), CAST(? AS UNIQUEIDENTIFIER), "
+                        "CAST(? AS XML), CAST(? AS DECIMAL(10,2))"
+                    )
+                    for _ in range(3):
+                        cur.setinputsizes([(-3, 20, 0), (-11, 36, 0), (-152, 100, 0), (3, 10, 2)])
+                        cur.execute(sql, [None] * 4)
+                        assert tuple(cur.fetchone()) == (None,) * 4
+                    assert len(bindings) == 4, bindings
+                    assert all(row[-1] == -1 for row in bindings)
+                    for _ in range(2):
+                        cur.execute(sql, [None] * 4)
+                        assert tuple(cur.fetchone()) == (None,) * 4
+                    assert len(bindings) == 8, bindings  # Describe once, then reuse.
+                    # A value/NULL transition must install the new C type.
+                    cur.execute(sql, [b"\x00a", None, None, decimal.Decimal("1.25")])
+                    assert tuple(cur.fetchone()) == (b"\x00a", None, None, decimal.Decimal("1.25"))
+                    cur.execute(sql, [None] * 4)
+                    assert tuple(cur.fetchone()) == (None,) * 4
+                    cur.execute(
+                        "CREATE PROCEDURE #null_binding_proc @b VARBINARY(20), "
+                        "@g UNIQUEIDENTIFIER, @x XML, @d DECIMAL(10,2) AS "
+                        "SELECT @b, @g, @x, @d"
+                    )
+                    procedure_bind_start = len(bindings)
+                    for _ in range(2):
+                        cur.setinputsizes([(-3, 20, 0), (-11, 36, 0), (-152, 100, 0), (3, 10, 2)])
+                        cur.execute("{CALL #null_binding_proc(?,?,?,?)}", [None] * 4)
+                        assert tuple(cur.fetchone()) == (None,) * 4
+                        assert len(bindings) == procedure_bind_start + 4, bindings
+                elif scenario == "null-sql-type":
+                    sql = "SELECT CAST(? AS NVARCHAR(20))"
+                    for sqltype, calls in [
+                        (SQL.SQL_VARCHAR.value, 1),
+                        (SQL.SQL_VARCHAR.value, 0),
+                        (SQL.SQL_WVARCHAR.value, 1),
+                        (SQL.SQL_WVARCHAR.value, 0),
+                    ]:
+                        start = len(bindings)
+                        cur.setinputsizes([(sqltype, 20, 0)])
+                        assert _roundtrip(cur, sql, (None,)) is None
+                        assert len(bindings) - start == calls, bindings[start:]
+                        assert bindings[-1][1:4] == (SQL.SQL_C_DEFAULT.value, sqltype, 20)
+                        assert bindings[-1][-1] == -1
+                elif scenario == "length":
+                    for hint, values in [
+                        ((-9, 100, 0), ["\u03bb" * 60, "\U0001f600\x00x", "z" * 4, "", "y" * 60]),
+                        ((-3, 100, 0), [b"x" * 60, b"\x00ab", bytearray(b"def"), b"", b"z" * 60]),
+                        (None, ["x" * 60, "abc", "def", "", "y" * 60]),
+                    ]:
+                        start = len(bindings)
+                        for value in values:
+                            cur.setinputsizes(None if hint is None else [hint])
+                            assert _roundtrip(cur, "SELECT ?", (value,)) == value
+                        installed = bindings[start:]
+                        assert len(installed) == len(values) - 1, installed
+                        for row, value in zip(installed, [*values[:2], *values[3:]]):
+                            size = (
+                                len(value.encode("utf-16-le"))
+                                if isinstance(value, str)
+                                else len(value)
+                            )
+                            assert row[5] == row[6] == size
+                    start = len(bindings)
+                    for value in ("x" * 60, "y" * 300, "z" * 300):
+                        cur.setinputsizes([(-9, 1000, 0)])
+                        assert _roundtrip(cur, "SELECT ?", (value,)) == value
+                    assert len(bindings) - start == 2, bindings[start:]
+                    cur.setinputsizes(None)
+                    for value in ("x" * 60, "y" * 300, "z", "\u03bb" * 4001, "\U0001f600" * 2001):
+                        assert _roundtrip(cur, "SELECT ?", (value,)) == value
+                elif scenario == "dae":
+                    sql = "SELECT CAST(? AS VARBINARY(20)), CAST(? AS NVARCHAR(MAX))"
+                    for value in ("\u03bb" * 5001, "\u03b1" * 5001):
+                        cur.execute(sql, [None, value])
+                        assert tuple(cur.fetchone()) == (None, value)
+                    assert len(bindings) == 4, bindings  # DAE keeps the original binding path.
+                    for value in ("small", "\U0001f600" * 2001, "inline again"):
+                        cur.execute(sql, [None, value])
+                        assert tuple(cur.fetchone()) == (None, value)
+                elif scenario == "json":
+                    for value in (Json("{}"), None, Json('{"longer":true}'), None, Json("[]")):
+                        cur.setinputsizes([SQL_JSON])
+                        assert _roundtrip(cur, "SELECT ?", (value,)) == (
+                            None if value is None else value._text
+                        )
+                    assert len(bindings) == 5, bindings
+                else:
+                    sql = "SELECT ?, CAST(? AS DATE)"
+                    cur.setinputsizes([(-9, 1000, 0), (91, 10, 0)])
+                    cur.execute(sql, ("x" * 80, datetime.date(2024, 1, 1)))
+                    cur.fetchone()
+                    with pytest.raises(Exception, match="Date out of range"):
+                        cur.setinputsizes([(-9, 1000, 0), (91, 10, 0)])
+                        cur.execute(sql, ("y" * 200, datetime.date(1500, 1, 1)))
+                    cur.setinputsizes([(-9, 1000, 0), (91, 10, 0)])
+                    cur.execute(sql, ("recovered", datetime.date(2024, 2, 1)))
+                    assert tuple(cur.fetchone()) == ("recovered", datetime.date(2024, 2, 1))
+                    with pytest.raises(Exception):
+                        cur.execute("SELECT ?, 10 / CAST(? AS INT)", ("grown" * 50, 0)).fetchone()
+                    assert (
+                        _roundtrip(cur, "SELECT ?", ("after server error",)) == "after server error"
+                    )
+                    with pytest.raises(RuntimeError, match="Unable to cast"):
+                        cur.execute("SELECT ?", ("\ud800",))
+                    assert (
+                        _roundtrip(cur, "SELECT ?", ("after codec error",)) == "after codec error"
+                    )
+                    cur.execute("CREATE TABLE #inline_array (value NVARCHAR(100))")
+                    cur.executemany("INSERT INTO #inline_array VALUES (?)", [("array",), ("row",)])
+                    assert _roundtrip(cur, "SELECT ?", ("after array",)) == "after array"
+        finally:
+            pointer.value = original
+
+
+if __name__ == "__main__":
+    _binding_reuse_probe(sys.argv[1])

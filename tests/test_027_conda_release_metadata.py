@@ -2017,7 +2017,7 @@ def test_dry_release_shares_the_official_publisher_without_credentials():
     assert "path: s" in guarded_job
     assert (
         "WindowsContainerImage: 'onebranch.azurecr.io/windows/ltsc2022/vse2022"
-        "@sha256:d627cfbe15f21c34cfde8db6131c39adcc6577fc3b9d504cb4b43bfcef5de87a'"
+        "@sha256:989020a7f347552ad8679ce400e00f54eaa160741e4cb02ecc81af94e44a911f'"
         in guarded_job.split("            steps:\n", 1)[0]
     )
     assert pipeline.count("task: UsePythonVersion@0") == 1

@@ -571,8 +571,13 @@ def json_tvp_schema(request):
     cursor = request.getfixturevalue("cursor")
     cursor.execute("SELECT CAST(N'{}' AS JSON) OPTION (RECOMPILE)")
     assert cursor._column_sql_types == [SQL_JSON], "Provider must report native JSON"
-    schema = request.getfixturevalue("tvp_schema")
-    connection = request.getfixturevalue("db_connection")
+    return request.getfixturevalue("json_tvp_objects")
+
+
+@pytest.fixture
+def json_tvp_objects(cursor, tvp_schema, db_connection):
+    schema = tvp_schema
+    connection = db_connection
     cursor.execute(f"CREATE TYPE [{schema}].Documents AS TABLE (id int, doc json)")
     cursor.execute(f"""
         CREATE PROCEDURE [{schema}].EchoJson @items [{schema}].Documents READONLY
@@ -703,15 +708,40 @@ def test_json_tvp_failure_preserves_error_and_recovers(json_tvp_schema, cursor, 
     assert cursor.fetchval() == "[]"
 
 
-@pytest.mark.skipif(
-    os.environ.get("MSSQL_TEST_NATIVE_JSON") == "1",
-    reason="Unsupported JSON TVP binding requires the shipped driver, not the preview",
-)
-def test_json_tvp_unsupported_bind_does_not_consume_or_fallback(cursor, tvp_schema):
+def test_json_tvp_bind_consumption_and_reuse(cursor, tvp_schema, json_driver_capabilities, request):
     from mssql_python import get_native_provider_info
 
     if get_native_provider_info()["id"] != "msodbcsql18":
         pytest.skip("Tests classic driver's native JSON binding, not alternate-provider guard")
+    if "tvp" in json_driver_capabilities:
+        schema = request.getfixturevalue("json_tvp_objects")
+        previous_mode = cursor.json_output
+        try:
+            for mode in ("text", "objects"):
+                seen = []
+
+                def rows():
+                    for row in [(1, Json({"n": 1})), (2, None)]:
+                        seen.append(row[0])
+                        yield row
+
+                value = json_items(schema, rows())
+                assert seen == []
+                cursor.json_output = mode
+                cursor.execute(f"EXEC [{schema}].EchoJson ?", value)
+                metadata = SQL_JSON if "metadata" in json_driver_capabilities else SQL_VARCHAR
+                assert cursor._column_sql_types == [SQL_INTEGER, metadata]
+                expected = {"n": 1} if metadata == SQL_JSON and mode == "objects" else '{"n":1}'
+                assert [tuple(row) for row in cursor.fetchall()] == [(1, expected), (2, None)]
+                assert seen == [1, 2]
+                assert cursor.nextset()
+                assert cursor.fetchval() == 2
+                assert not cursor.nextset()
+        finally:
+            cursor.json_output = previous_mode
+        assert cursor.execute(f"SELECT COUNT(*) FROM [{schema}].Calls").fetchval() == 2
+        assert cursor.execute("SELECT 1").fetchval() == 1
+        return
     seen = []
 
     def rows():
