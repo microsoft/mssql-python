@@ -258,7 +258,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Buffered `fetchmany()` and `fetchall()` reject successful fetches reporting zero
   rows or more rows than the active rowset or allocated buffers before converting
   results. Native UUID array binding also validates subclass-provided `bytes_le`
-  lengths before copying.
+  lengths before copying. Partially bound parameter arrays remain owned until
+  parameter reset succeeds; a failed exception-cleanup reset retires the statement
+  and retains its buffers until successful statement release or disconnect.
 - JSON decoding errors identify the failing column without its payload.
 - Async busy-connection errors retain the public `OperationalError` classification
   with both stable and nightly Rust-core exception representations.

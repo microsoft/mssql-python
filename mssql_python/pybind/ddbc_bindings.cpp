@@ -3226,7 +3226,6 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
 
 SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list& columnwise_params,
                              std::vector<ParamInfo>& paramInfos, size_t paramSetSize,
-                             std::vector<std::shared_ptr<void>>& paramBuffers,
                              const std::string& charEncoding = "utf-8") {
     PERF_TIMER("BindParameterArray");
     LOG("BindParameterArray: Starting column-wise array binding - "
@@ -3236,7 +3235,8 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
         ThrowStdException("Parameter count does not match parameter metadata count");
     }
 
-    std::vector<std::shared_ptr<void>> tempBuffers;
+    // ODBC can retain earlier columns even if converting a later column throws.
+    auto& tempBuffers = handle.boundParamBuffers;
 
     try {
         SQLRETURN describeRc = PreResolveUdtTypes(handle, hStmt, paramInfos);
@@ -3960,12 +3960,15 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
     } catch (...) {
         LOG("BindParameterArray: Exception during binding, cleaning up "
             "buffers");
+        if (!SQL_SUCCEEDED(ResetParamBindings(handle, hStmt))) {
+            LOG_ERROR("Failed to reset array parameter bindings; retaining storage");
+            handle.retainFailedParameters(std::move(tempBuffers));
+        }
         throw;
     }
-    paramBuffers.insert(paramBuffers.end(), tempBuffers.begin(), tempBuffers.end());
     LOG("BindParameterArray: Successfully bound all parameters - "
         "total_params=%zu, buffer_count=%zu",
-        columnwise_params.size(), paramBuffers.size());
+        columnwise_params.size(), tempBuffers.size());
     return SQL_SUCCESS;
 }
 
@@ -4077,16 +4080,16 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
         LOG("SQLExecuteMany: Using array binding (non-DAE) - calling "
             "BindParameterArray with encoding '%s'",
             charEncoding.c_str());
-        std::vector<std::shared_ptr<void>> paramBuffers;
-        rc = BindParameterArray(*statementHandle, hStmt, columnwise_params, paramInfos, paramSetSize, paramBuffers,
-                                charEncoding);
+        if (statementHandle->paramsBound) {
+            rc = ResetParamBindings(*statementHandle, hStmt);
+            if (!SQL_SUCCEEDED(rc)) return rc;
+        }
+        rc = BindParameterArray(*statementHandle, hStmt, columnwise_params, paramInfos,
+                                paramSetSize, charEncoding);
         if (!SQL_SUCCEEDED(rc)) {
             LOG("SQLExecuteMany: BindParameterArray failed - rc=%d", rc);
             return rc;
         }
-        // Cancellation can unwind before Python resets the statement.
-        statementHandle->boundParamBuffers.swap(paramBuffers);
-
         rc = SQLSetStmtAttr_ptr(hStmt, SQL_ATTR_PARAMSET_SIZE, (SQLPOINTER)paramSetSize, 0);
         if (!SQL_SUCCEEDED(rc)) {
             LOG("SQLExecuteMany: SQLSetStmtAttr(PARAMSET_SIZE) failed - rc=%d", rc);

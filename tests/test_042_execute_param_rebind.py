@@ -391,6 +391,160 @@ def _run_binding_subprocess(conn_str, script, *args):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("fail_reset", [False, True], ids=["reset", "failed-reset"])
+@pytest.mark.parametrize("uuid_object", [False, True], ids=["raw-bytes", "uuid-subclass"])
+def test_native_guid_array_partial_binding_lifetime(conn_str, fail_reset, uuid_object):
+    _run_binding_subprocess(
+        conn_str,
+        """
+        import ctypes as ct
+        import gc
+        import os
+        import sys
+        import uuid
+        import pytest
+        from mssql_python import connect, ddbc_bindings as ddbc, ProgrammingError, pooling
+
+        fail_reset, uuid_object = (value == "True" for value in sys.argv[1:])
+        class MalformedUUID(uuid.UUID):
+            @property
+            def bytes_le(self):
+                return b"x" * 15
+
+        pooling(enabled=False)
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        bind_type = callback(
+            ct.c_short, ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_short,
+            ct.c_short, ct.c_size_t, ct.c_short, ct.c_void_p, ct.c_ssize_t,
+            ct.POINTER(ct.c_ssize_t),
+        )
+        reset_type = callback(ct.c_short, ct.c_void_p, ct.c_ushort)
+        execute_type = callback(ct.c_short, ct.c_void_p)
+        with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+            pointers = {
+                name: ct.c_void_p.from_address(ddbc.module._arrow_test_pointer_addresses[name])
+                for name in ("SQLBindParameter_ptr", "SQLFreeStmt_ptr", "SQLExecute_ptr")
+            }
+            originals = {name: pointer.value for name, pointer in pointers.items()}
+            real_bind = bind_type(originals["SQLBindParameter_ptr"])
+            real_reset = reset_type(originals["SQLFreeStmt_ptr"])
+            real_execute = execute_type(originals["SQLExecute_ptr"])
+            owners, snapshots, resets, executions = [], [], [], []
+            inject = False
+            data_address = indicator_address = None
+
+            def snapshot():
+                if owners and all(owner() for owner in owners):
+                    snapshots.append((
+                        tuple((ct.c_int * 2).from_address(data_address)),
+                        tuple((ct.c_ssize_t * 2).from_address(indicator_address)),
+                    ))
+
+            @bind_type
+            def bind(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator):
+                global data_address, indicator_address
+                rc = real_bind(
+                    stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator
+                )
+                if inject and ordinal == 1 and rc in (0, 1):
+                    data_address = data
+                    indicator_address = ct.addressof(indicator.contents)
+                    owners.extend(ddbc.module._test_bound_binding_storage(statement))
+                return rc
+
+            @reset_type
+            def reset(stmt, option):
+                if inject and option == 3 and owners:  # SQL_RESET_PARAMS
+                    resets.append(stmt)
+                    snapshot()
+                    if fail_reset:
+                        return -1
+                return real_reset(stmt, option)
+
+            @execute_type
+            def execute(stmt):
+                executions.append(stmt)
+                return real_execute(stmt)
+
+            int_info = ddbc.ParamInfo()
+            int_info.paramCType = int_info.paramSQLType = 4
+            int_info.inputOutputType = 1
+            int_info.columnSize = 10
+            guid_info = ddbc.ParamInfo()
+            guid_info.paramCType = guid_info.paramSQLType = -11
+            guid_info.inputOutputType = 1
+            guid_info.columnSize = 36
+            identifier = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
+            query = "INSERT INTO #guid_binding_lifetime VALUES (?, ?)"
+            try:
+                for name, function in (
+                    ("SQLBindParameter_ptr", bind), ("SQLFreeStmt_ptr", reset),
+                    ("SQLExecute_ptr", execute),
+                ):
+                    pointers[name].value = ct.cast(function, ct.c_void_p).value
+                with connection.cursor() as current:
+                    current.execute(
+                        "CREATE TABLE #guid_binding_lifetime (id INT, value UNIQUEIDENTIFIER)"
+                    )
+                    statement = current.hstmt
+                    bad = MalformedUUID(int=0) if uuid_object else b"x" * 15
+                    executions.clear()
+                    inject = True
+                    with pytest.raises(RuntimeError, match="exactly 16 bytes"):
+                        ddbc.SQLExecuteMany(
+                            statement, query, [[12, 34], [identifier, bad]],
+                            [int_info, guid_info], 2, {},
+                        )
+                    inject = False
+                    gc.collect()
+                    assert len(owners) == 2, "Earlier array must be owned before SQLBindParameter"
+                    assert len(resets) == 1, "The failed bind must attempt parameter reset"
+                    assert snapshots == [((12, 34), (0, 0))]
+                    assert executions == [], "Binding failure must not execute a partial batch"
+                    if fail_reset:
+                        assert all(owner() for owner in owners)
+                        snapshot()
+                        assert snapshots[-1] == ((12, 34), (0, 0))
+                        retained = ddbc.module._test_retained_binding_storage(statement)
+                        assert retained(), "Failed reset must retain native storage"
+                        with pytest.raises(ProgrammingError, match="failed binding cleanup"):
+                            ddbc.SQLExecuteMany(
+                                statement, query, [[56], [identifier]],
+                                [int_info, guid_info], 1, {},
+                            )
+                        statement._free_checked()
+                        assert not retained()
+                        assert all(not owner() for owner in owners)
+                    else:
+                        assert all(not owner() for owner in owners)
+                        assert ddbc.SQLExecuteMany(
+                            statement, query, [[56], [identifier]],
+                            [int_info, guid_info], 1, {},
+                        ) in (0, 1)
+                        previous = ddbc.module._test_bound_binding_storage(statement)
+                        assert len(previous) == 4 and all(owner() for owner in previous)
+                        assert ddbc.SQLExecuteMany(
+                            statement, query, [[78], [identifier]],
+                            [int_info, guid_info], 1, {},
+                        ) in (0, 1)
+                        assert all(not owner() for owner in previous)
+                        assert len(ddbc.module._test_bound_binding_storage(statement)) == 4
+                    with connection.cursor() as check:
+                        check.execute("SELECT id, value FROM #guid_binding_lifetime ORDER BY id")
+                        expected = [] if fail_reset else [(56, identifier), (78, identifier)]
+                        assert [tuple(row) for row in check.fetchall()] == expected
+                        check.execute("SELECT 42")
+                        assert tuple(check.fetchone()) == (42,)
+            finally:
+                inject = False
+                for name, value in originals.items():
+                    pointers[name].value = value
+        """,
+        str(fail_reset),
+        str(uuid_object),
+    )
+
+
 def test_native_binding_reuse_narrow_codec_lengths(conn_str):
     _run_binding_subprocess(
         conn_str,

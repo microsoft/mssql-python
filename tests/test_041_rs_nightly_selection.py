@@ -43,8 +43,10 @@ def clear_override(monkeypatch):
     monkeypatch.delenv(VERSION_ENV, raising=False)
 
 
-def _anchor(version=VERSION, platform="win_amd64", *, hash_value=DIGEST, yanked=False):
-    name = f"mssql_python_rs-{version}-cp310-abi3-{platform}.whl"
+def _anchor(
+    version=VERSION, platform="win_amd64", *, hash_value=DIGEST, yanked=False, python_tag="cp310"
+):
+    name = f"mssql_python_rs-{version}-{python_tag}-abi3-{platform}.whl"
     attribute = ' data-yanked="broken"' if yanked else ""
     fragment = f"#sha256={hash_value}" if hash_value is not None else ""
     return f'<a href="https://files.example.test/{name}{fragment}"{attribute}>{name}</a>'
@@ -82,6 +84,13 @@ def test_selects_all_nine_platforms_with_hash_and_url_evidence(monkeypatch):
         assert digest == DIGEST
         assert selection.wheel_urls[name] == f"https://files.example.test/{name}"
     assert requests == [(DEV_INDEX + "mssql-python-rs/", 120)]
+
+
+def test_selects_cp311_nightly_for_the_pr_matrix():
+    selection = resolver.select_nightly(_page(python_tag="cp311"))
+    assert selection.version == VERSION
+    assert len(selection.wheel_sha256) == 9
+    assert all("-cp311-abi3-" in name for name in selection.wheel_urls)
 
 
 @pytest.mark.parametrize(
@@ -218,7 +227,8 @@ def test_relative_wheel_urls_resolve_against_package_index():
 
 
 @pytest.mark.parametrize(
-    "tags", ["cp311-abi3-win_amd64", "cp310-abi3-unexpected", "cp310-cp310-win_amd64"]
+    "tags",
+    ["cp312-abi3-win_amd64", "cp311-abi3-unexpected", "cp311-cp311-win_amd64"],
 )
 def test_rejects_unexpected_newest_wheel_tags(tags):
     page = _page().replace("cp310-abi3-win_amd64", tags)

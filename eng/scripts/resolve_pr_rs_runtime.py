@@ -141,9 +141,11 @@ def select_nightly(page: str, index_url: str = DEV_INDEX) -> RuntimeSelection:
         parts = urlsplit(url)
         if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
             raise ValueError(f"Wheel download must use HTTPS without credentials: {filename}")
-        platform = tags.removeprefix("cp310-abi3-")
-        if not tags.startswith("cp310-abi3-") or platform not in EXPECTED_PLATFORMS:
+        # The PR matrix's oldest interpreter is Python 3.11.
+        abi3 = re.fullmatch(r"cp3(?:10|11)-abi3-(.+)", tags)
+        if not abi3 or abi3[1] not in EXPECTED_PLATFORMS:
             raise ValueError(f"Unexpected newest nightly wheel tags: {filename}")
+        platform = abi3[1]
         digest = parse_qs(fragment, keep_blank_values=True).get("sha256", [])
         if len(digest) != 1 or not re.fullmatch(r"[a-fA-F0-9]{64}", digest[0]):
             raise ValueError(f"Missing or invalid SHA-256 for {filename}")
