@@ -391,9 +391,13 @@ def _run_binding_subprocess(conn_str, script, *args):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("fail_reset", [False, True], ids=["reset", "failed-reset"])
+@pytest.mark.parametrize("cleanup", ["reset", "failed-reset", "failed-reset-allocation"])
 @pytest.mark.parametrize("uuid_object", [False, True], ids=["raw-bytes", "uuid-subclass"])
-def test_native_guid_array_partial_binding_lifetime(conn_str, fail_reset, uuid_object):
+def test_native_guid_array_partial_binding_lifetime(conn_str, cleanup, uuid_object):
+    if not hasattr(ddbc_bindings.module, "_test_binding_retention_allocation_failure"):
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested native retention allocation control is unavailable")
+        pytest.skip("Requires the retention allocation test control")
     _run_binding_subprocess(
         conn_str,
         """
@@ -405,7 +409,9 @@ def test_native_guid_array_partial_binding_lifetime(conn_str, fail_reset, uuid_o
         import pytest
         from mssql_python import connect, ddbc_bindings as ddbc, ProgrammingError, pooling
 
-        fail_reset, uuid_object = (value == "True" for value in sys.argv[1:])
+        cleanup, uuid_object = sys.argv[1], sys.argv[2] == "True"
+        fail_reset = cleanup != "reset"
+        fail_allocation = cleanup == "failed-reset-allocation"
         class MalformedUUID(uuid.UUID):
             @property
             def bytes_le(self):
@@ -458,6 +464,8 @@ def test_native_guid_array_partial_binding_lifetime(conn_str, fail_reset, uuid_o
                     resets.append(stmt)
                     snapshot()
                     if fail_reset:
+                        if fail_allocation:
+                            ddbc.module._test_binding_retention_allocation_failure(True)
                         return -1
                 return real_reset(stmt, option)
 
@@ -496,6 +504,8 @@ def test_native_guid_array_partial_binding_lifetime(conn_str, fail_reset, uuid_o
                             [int_info, guid_info], 2, {},
                         )
                     inject = False
+                    failures = ddbc.module._test_binding_retention_allocation_failure(False)
+                    assert failures == int(fail_allocation)
                     gc.collect()
                     assert len(owners) == 2, "Earlier array must be owned before SQLBindParameter"
                     assert len(resets) == 1, "The failed bind must attempt parameter reset"
@@ -537,11 +547,171 @@ def test_native_guid_array_partial_binding_lifetime(conn_str, fail_reset, uuid_o
                         assert tuple(check.fetchone()) == (42,)
             finally:
                 inject = False
+                ddbc.module._test_binding_retention_allocation_failure(False)
                 for name, value in originals.items():
                     pointers[name].value = value
         """,
-        str(fail_reset),
+        cleanup,
         str(uuid_object),
+    )
+
+
+@pytest.mark.parametrize("failure", ["later-bind", "paramset-size", "pre-bind-reset"])
+def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, failure):
+    _run_binding_subprocess(
+        conn_str,
+        """
+        import ctypes as ct
+        import os
+        import sys
+        import uuid
+        from mssql_python import connect, ddbc_bindings as ddbc, pooling
+
+        failure = sys.argv[1]
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        bind_type = callback(
+            ct.c_short, ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_short,
+            ct.c_short, ct.c_size_t, ct.c_short, ct.c_void_p, ct.c_ssize_t,
+            ct.POINTER(ct.c_ssize_t),
+        )
+        attr_type = callback(ct.c_short, ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int)
+        reset_type = callback(ct.c_short, ct.c_void_p, ct.c_ushort)
+        execute_type = callback(ct.c_short, ct.c_void_p)
+        diag_type = callback(
+            ct.c_short, ct.c_short, ct.c_void_p, ct.c_short,
+            ct.POINTER(ct.c_uint16), ct.POINTER(ct.c_int), ct.POINTER(ct.c_uint16),
+            ct.c_short, ct.POINTER(ct.c_short),
+        )
+        pooling(enabled=False)
+        with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+            pointers = {
+                name: ct.c_void_p.from_address(ddbc.module._arrow_test_pointer_addresses[name])
+                for name in (
+                    "SQLBindParameter_ptr", "SQLSetStmtAttr_ptr", "SQLFreeStmt_ptr",
+                    "SQLExecute_ptr", "SQLGetDiagRec_ptr",
+                )
+            }
+            originals = {name: pointer.value for name, pointer in pointers.items()}
+            real_bind = bind_type(originals["SQLBindParameter_ptr"])
+            real_attr = attr_type(originals["SQLSetStmtAttr_ptr"])
+            real_reset = reset_type(originals["SQLFreeStmt_ptr"])
+            real_execute = execute_type(originals["SQLExecute_ptr"])
+            real_diag = diag_type(originals["SQLGetDiagRec_ptr"])
+            binds, resets, executions, faults = [], [], [], []
+            inject = False
+            data_address = indicator_address = None
+            message = "injected native array " + failure
+
+            @bind_type
+            def bind(stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator):
+                global data_address, indicator_address
+                binds.append(ordinal)
+                if inject and failure == "later-bind" and ordinal == 2:
+                    faults.append(failure)
+                    return -1
+                rc = real_bind(
+                    stmt, ordinal, direction, ctype, sqltype, size, scale, data, length, indicator
+                )
+                if ordinal == 1 and rc in (0, 1):
+                    data_address = data
+                    indicator_address = ct.addressof(indicator.contents)
+                return rc
+
+            @attr_type
+            def attr(stmt, attribute, value, length):
+                if inject and failure == "paramset-size" and attribute == 22:
+                    faults.append(failure)
+                    return -1
+                return real_attr(stmt, attribute, value, length)
+
+            @reset_type
+            def reset(stmt, option):
+                if option == 3:
+                    resets.append(stmt)
+                    if inject and failure == "pre-bind-reset":
+                        faults.append(failure)
+                        return -1
+                return real_reset(stmt, option)
+
+            @execute_type
+            def execute(stmt):
+                executions.append(stmt)
+                return real_execute(stmt)
+
+            @diag_type
+            def diagnostic(kind, handle, record, state, number, text, capacity, length):
+                if not (inject and faults):
+                    return real_diag(kind, handle, record, state, number, text, capacity, length)
+                if record != 1:
+                    return 100
+                for index, char in enumerate("HY000\\0"):
+                    state[index] = ord(char)
+                for index, char in enumerate(message + "\\0"):
+                    text[index] = ord(char)
+                number[0] = 761
+                length[0] = len(message)
+                return 0
+
+            int_info = ddbc.ParamInfo()
+            int_info.paramCType = int_info.paramSQLType = 4
+            int_info.inputOutputType = 1
+            int_info.columnSize = 10
+            guid_info = ddbc.ParamInfo()
+            guid_info.paramCType = guid_info.paramSQLType = -11
+            guid_info.inputOutputType = 1
+            guid_info.columnSize = 36
+            identifier = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
+            query = "INSERT INTO #array_return_failure VALUES (?, ?)"
+            try:
+                for name, function in (
+                    ("SQLBindParameter_ptr", bind), ("SQLSetStmtAttr_ptr", attr),
+                    ("SQLFreeStmt_ptr", reset), ("SQLExecute_ptr", execute),
+                    ("SQLGetDiagRec_ptr", diagnostic),
+                ):
+                    pointers[name].value = ct.cast(function, ct.c_void_p).value
+                with connection.cursor() as current:
+                    current.execute("CREATE TABLE #array_return_failure (id INT, value UNIQUEIDENTIFIER)")
+                    statement = current.hstmt
+                    if failure == "pre-bind-reset":
+                        assert ddbc.SQLExecuteMany(
+                            statement, query, [[11], [identifier]], [int_info, guid_info], 1, {}
+                        ) in (0, 1)
+                    binds.clear()
+                    resets.clear()
+                    executions.clear()
+                    inject = True
+                    rc = ddbc.SQLExecuteMany(
+                        statement, query, [[22], [identifier]], [int_info, guid_info], 1, {}
+                    )
+                    assert rc == -1
+                    assert faults == [failure]
+                    error = ddbc.DDBCSQLCheckError(3, statement, rc)
+                    assert error.sqlState == "HY000"
+                    assert message in error.ddbcErrorMsg
+                    assert error.nativeError == 761
+                    owners = ddbc.module._test_bound_binding_storage(statement)
+                    assert len(owners) == 4 and all(owner() for owner in owners)
+                    assert ct.c_int.from_address(data_address).value == (
+                        11 if failure == "pre-bind-reset" else 22
+                    )
+                    assert ct.c_ssize_t.from_address(indicator_address).value == 0
+                    assert executions == []
+                    assert binds == ([] if failure == "pre-bind-reset" else [1, 2])
+                    assert len(resets) == int(failure == "pre-bind-reset")
+                    inject = False
+                    assert ddbc.SQLExecuteMany(
+                        statement, query, [[33], [identifier]], [int_info, guid_info], 1, {}
+                    ) in (0, 1)
+                    assert all(not owner() for owner in owners)
+                    current.execute("SELECT id, value FROM #array_return_failure ORDER BY id")
+                    expected = [(11, identifier)] if failure == "pre-bind-reset" else []
+                    assert [tuple(row) for row in current.fetchall()] == expected + [(33, identifier)]
+            finally:
+                inject = False
+                for name, value in originals.items():
+                    pointers[name].value = value
+        """,
+        failure,
     )
 
 

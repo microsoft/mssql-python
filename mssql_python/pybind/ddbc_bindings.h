@@ -279,6 +279,7 @@ class FailedBindingBuffers {
     explicit FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers);
     ~FailedBindingBuffers();
     void release() { _buffers.reset(); }
+    void adopt(std::vector<std::shared_ptr<void>>& buffers) noexcept { _buffers->swap(buffers); }
 #ifdef MSSQL_ARROW_TEST_INTERPOSITION
     std::weak_ptr<void> firstBufferForTest() const {
         if (_buffers && !_buffers->empty()) return _buffers->front();

@@ -2224,11 +2224,27 @@ void DriverLoader::loadDriver() {
     }
 }
 
-FailedBindingBuffers::FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers)
-    : _buffers(std::make_unique<std::vector<std::shared_ptr<void>>>(std::move(buffers))) {}
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+static thread_local bool failBindingRetentionAllocation = false;
+static thread_local size_t bindingRetentionAllocationFailures = 0;
+
+static void TestBindingRetentionAllocation() {
+    if (failBindingRetentionAllocation) {
+        ++bindingRetentionAllocationFailures;
+        throw std::bad_alloc();
+    }
+}
+#endif
+
+FailedBindingBuffers::FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers) {
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    TestBindingRetentionAllocation();
+#endif
+    _buffers = std::make_unique<std::vector<std::shared_ptr<void>>>(std::move(buffers));
+}
 
 FailedBindingBuffers::~FailedBindingBuffers() {
-    if (_buffers) {
+    if (_buffers && !_buffers->empty()) {
         // If even parent teardown failed, the driver may still use these addresses.
         // Abandon native storage to process teardown rather than free bound buffers.
         std::fputs("mssql-python: retaining binding storage after failed native teardown\n", stderr);
@@ -2453,6 +2469,9 @@ void SqlHandle::retainFailedBindings(std::shared_ptr<FailedBindingBuffers> buffe
     if (!_handle || _implicitly_freed || (_cleanupState && _cleanupState->disconnected)) {
         _failedBindingBuffers->release();
     } else if (_cleanupState) {
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+        TestBindingRetentionAllocation();
+#endif
         _cleanupState->failedBindingBuffers.push_back(_failedBindingBuffers);
     }
 }
@@ -3237,6 +3256,8 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
 
     // ODBC can retain earlier columns even if converting a later column throws.
     auto& tempBuffers = handle.boundParamBuffers;
+    auto retention = std::make_shared<FailedBindingBuffers>(
+        std::vector<std::shared_ptr<void>>{});
 
     try {
         SQLRETURN describeRc = PreResolveUdtTypes(handle, hStmt, paramInfos);
@@ -3958,11 +3979,17 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
             }
         }
     } catch (...) {
-        LOG("BindParameterArray: Exception during binding, cleaning up "
-            "buffers");
         if (!SQL_SUCCEEDED(ResetParamBindings(handle, hStmt))) {
-            LOG_ERROR("Failed to reset array parameter bindings; retaining storage");
-            handle.retainFailedParameters(std::move(tempBuffers));
+            retention->adopt(tempBuffers);
+            std::fputs("mssql-python: failed to reset array parameter bindings; retaining storage\n",
+                       stderr);
+            try {
+                handle.retainFailedBindings(std::move(retention));
+            } catch (const std::bad_alloc&) {
+                // Retirement and ownership transfer precede parent registration.
+                std::fputs("mssql-python: failed to register retained array storage with the "
+                           "connection; the retired statement retains it\n", stderr);
+            }
         }
         throw;
     }
@@ -9309,6 +9336,12 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         .def("request_close", &ArrowReaderState::requestClose);
 
 #ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    m.def("_test_binding_retention_allocation_failure", [](bool enabled) {
+        failBindingRetentionAllocation = enabled;
+        const size_t failures = bindingRetentionAllocationFailures;
+        bindingRetentionAllocationFailures = 0;
+        return failures;
+    });
     m.def("_test_sql_handle", [](SQLSMALLINT type, std::uintptr_t handle,
                                  const SqlHandlePtr& parent) {
         return std::make_shared<SqlHandle>(type, reinterpret_cast<SQLHANDLE>(handle),
