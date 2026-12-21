@@ -117,6 +117,23 @@ def test_official_entry_points_keep_stable_defaults_without_nightly_resolution()
     }
 
 
+def test_arm64_pr_runtime_matches_the_selected_abi_floor():
+    pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
+    job = next(job for job in pipeline["jobs"] if job["job"] == "PytestOnLinux_ARM64")
+    image = job["strategy"]["matrix"]["Ubuntu_ARM64"]["dockerImage"]
+    distribution, version = image.split(":")
+    assert distribution == "ubuntu" and tuple(map(int, version.split("."))) >= (24, 4)
+    scripts = "\n".join(step.get("script", "") for step in job["steps"])
+    assert f"config/ubuntu/{version}/packages-microsoft-prod.deb" in scripts
+    environment = next(
+        step["script"]
+        for step in job["steps"]
+        if "python3 -m venv /opt/venv" in step.get("script", "")
+    )
+    guard = "assert sys.version_info >= (3, 11)"
+    assert environment.index(guard) < environment.index("python3 -m venv /opt/venv")
+
+
 def test_modified_pipeline_yaml_parses():
     for folder in (ROOT / "eng/pipelines", PIPELINES):
         for path in folder.rglob("*.yml"):
