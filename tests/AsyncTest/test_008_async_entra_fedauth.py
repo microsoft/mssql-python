@@ -658,6 +658,37 @@ def _raise_private_failure(name):
         raise error from cause
 
 
+def _rendered_chain(error):
+    """Renders every exception reachable from `error`, including suppressed contexts."""
+    rendered, pending, seen = [], [error], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        rendered.extend(traceback.format_exception(current))
+        rendered.append(repr(current))
+        rendered.extend(map(repr, current.args))
+        rendered.extend(getattr(current, "__notes__", ()))
+        pending.extend((current.__cause__, current.__context__))
+    return "".join(rendered)
+
+
+def test_rendered_chain_reaches_a_suppressed_context():
+    try:
+        try:
+            _raise_private_failure("chain")
+        except RuntimeError:
+            raise OperationalError("sanitized", "sanitized") from None
+    except OperationalError as error:
+        assert "private-chain-outer-diagnostic" not in "".join(traceback.format_exception(error))
+        rendered = _rendered_chain(error)
+    for sentinel in ("inner-diagnostic", "outer-diagnostic", "note"):
+        if sentinel == "note" and sys.version_info < (3, 11):
+            continue
+        assert f"private-chain-{sentinel}" in rendered
+
+
 async def test_private_failure_fixture_preserves_explicit_chain():
     with pytest.raises(RuntimeError, match="private-fixture-outer-diagnostic") as caught:
         _raise_private_failure("fixture")
@@ -699,7 +730,7 @@ async def test_pooled_managed_identity_wrapper_redacts_provider_failures(
 
         failed = credentials.instances[0]
         await asyncio.wait_for(failed.closed.wait(), 5)
-        rendered = "".join(traceback.format_exception(caught.value))
+        rendered = _rendered_chain(caught.value)
         for sentinel in (
             f"private-{failure}-inner-diagnostic",
             f"private-{failure}-outer-diagnostic",
@@ -840,7 +871,7 @@ async def test_pooled_token_provider_inside_refresh_margin_fails_closed(
             with pytest.raises(OperationalError) as caught:
                 await _pooled_provider_connect(connection_string, pool, provider)
         assert caught.value.pool_reason == "TokenExpired"
-        assert provider.token not in "".join(traceback.format_exception(caught.value))
+        assert provider.token not in _rendered_chain(caught.value)
         assert pooled_provider_server.connection_count() == 0
     finally:
         await provider.close()
@@ -861,7 +892,7 @@ async def test_pooled_token_provider_redacts_failures_without_fallback(
                 await _pooled_provider_connect(
                     connection_string, pool, provider, python_logger=driver_logging.logger
                 )
-            rendered = "".join(traceback.format_exception(caught.value))
+            rendered = _rendered_chain(caught.value)
             for sentinel in (
                 "private-pooled-provider-inner-diagnostic",
                 "private-pooled-provider-outer-diagnostic",
