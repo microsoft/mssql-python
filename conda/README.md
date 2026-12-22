@@ -258,8 +258,28 @@ only from its process and children so the CLI uploader uses the same reviewed cr
 User/machine environment settings and saved credentials are not modified.
 
 The `PublishConda` job pins the Windows 2022 image to
-`onebranch.azurecr.io/windows/ltsc2022/vse2022@sha256:d627cfbe15f21c34cfde8db6131c39adcc6577fc3b9d504cb4b43bfcef5de87a`
-instead of the moving `latest` tag. The publisher uses this image's existing
+`onebranch.azurecr.io/windows/ltsc2022/vse2022@sha256:989020a7f347552ad8679ce400e00f54eaa160741e4cb02ecc81af94e44a911f`
+instead of the moving `latest` tag. This candidate was resolved by successful
+OneBranch managed release runs
+[201172](https://dev.azure.com/SqlClientDrivers/mssql-python/_build/results?buildId=201172)
+and [201378](https://dev.azure.com/SqlClientDrivers/mssql-python/_build/results?buildId=201378)
+on host-image version `20261214.1.170709701`. Their container initialization took
+about 14 and 78 seconds respectively; the latter included a Docker-start retry.
+The non-publishing, managed NonOfficial
+[bootstrap diagnostic 201396](https://dev.azure.com/SqlClientDrivers/mssql-python/_build/results?buildId=201396)
+then initialized this digest in 25.49 seconds on a Central US Windows 2022 worker
+with the same host-image version; Docker reported the image already up to date.
+The unchanged publisher bootstrap passed its CPython 3.13.18 Windows x64,
+prefix/stdlib/SSL, fresh-venv, hash-locked proxy installation, dependency and pinned
+client API/CLI checks. The network-isolation `Enforce` task succeeded with
+`Permissive`, `CFSClean`, `CFSClean2` and `CFSClean3` policies; this does not establish
+equivalence to the official release policy. No Anaconda authentication or
+publication was attempted. These observations do not guarantee cache availability
+or cold-pull performance on another worker, nor validate the full official release
+path. The candidate still requires the complete official false-token Conda
+rehearsal before production adoption; do not compensate with a longer timeout or
+weaker checks.
+The publisher requires the pinned image's existing
 Python 3.13 with a Windows x64 dependency lock; the separate validation job remains
 on Python 3.12 with its own lock. Package versions stay pinned, but native wheel
 hashes are specific to each interpreter target. A replacement image digest must
