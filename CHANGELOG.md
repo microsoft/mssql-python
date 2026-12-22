@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Changed
+- Bulk copy with `Authentication=ActiveDirectoryServicePrincipal` now requires
+  the server-supplied SPN to be the Azure SQL resource and the STS URL to be a
+  public Entra authority, and always requests the
+  `https://database.windows.net/.default` scope. Other values fail before a
+  credential is created. This matches the async Entra authentication path.
 - `fetchall()` starts bounded-column fetching with at most 100 rows, growing
   once after a full batch to at most 1,000 rows. Batch sizing targets 8 MiB
   of native column data and length/null indicators, accounting for character

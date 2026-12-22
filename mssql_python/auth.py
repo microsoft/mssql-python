@@ -352,10 +352,13 @@ class AADAuth:
 
 
 _RESERVED_TENANTS = frozenset({"common", "organizations", "consumers"})
+_PUBLIC_AUTHORITY_HOSTS = frozenset(
+    {"login.microsoftonline.com", "login.windows.net", "sts.windows.net"}
+)
 
 
 def _parse_tenant_id(sts_url: str) -> Optional[str]:
-    """Extract tenant ID (GUID or domain) from a FedAuthInfo STS URL.
+    """Extract the tenant ID from a FedAuthInfo STS URL on a public Entra authority.
 
     Expected formats:
       https://login.microsoftonline.com/<tenant>/
@@ -365,6 +368,11 @@ def _parse_tenant_id(sts_url: str) -> Optional[str]:
     or a verified domain (e.g. ``contoso.onmicrosoft.com``). Both forms are
     accepted by ``azure.identity.ClientSecretCredential``.
 
+    The STS URL is server-supplied, so it must be HTTPS on a known public Entra
+    host (``login.microsoftonline.com``, ``login.windows.net`` or
+    ``sts.windows.net``) on the default port, with no user info. This mirrors
+    the check in mssql-py-core's async Entra path.
+
     Returns ``None`` for the multi-tenant aliases ``common`` / ``organizations``
     / ``consumers``: confidential clients (SP) cannot authenticate against
     them and AAD responds with a cryptic ``AADSTS50194`` ("application is not
@@ -372,26 +380,34 @@ def _parse_tenant_id(sts_url: str) -> Optional[str]:
     clearer error than the AAD round-trip would.
     """
     # pylint: disable=import-outside-toplevel
-    from urllib.parse import urlparse
+    import unicodedata
+    from urllib.parse import urlsplit
 
+    if not isinstance(sts_url, str) or any(
+        c.isspace() or unicodedata.category(c) == "Cc" for c in sts_url
+    ):
+        return None
     try:
-        parsed = urlparse(sts_url)
-    except (ValueError, AttributeError):
+        parsed = urlsplit(sts_url)
+        port = parsed.port
+    except ValueError:
         return None
-    # Reject anything that isn't an https URL with a netloc. ``urlparse`` will
-    # happily put a bare string like ``"tenant-guid"`` into ``path``, which
-    # would then look like a valid tenant. Azure AD STS URLs are always https.
-    if parsed.scheme != "https" or not parsed.netloc:
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in _PUBLIC_AUTHORITY_HOSTS
+        or port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         return None
-    path = (parsed.path or "").strip("/")
-    if not path:
+    tenant = parsed.path.lstrip("/").split("/", 1)[0]
+    if (
+        not tenant
+        or not all(c.isascii() and (c.isalnum() or c in "-.") for c in tenant)
+        or tenant.lower() in _RESERVED_TENANTS
+    ):
         return None
-    first_segment = path.split("/", 1)[0]
-    if not first_segment:
-        return None
-    if first_segment.lower() in _RESERVED_TENANTS:
-        return None
-    return first_segment
+    return tenant
 
 
 class ServicePrincipalAuth:
@@ -408,6 +424,10 @@ class ServicePrincipalAuth:
 
         Signature: ``(spn: str, sts_url: str, auth_method: str) -> bytes``.
         Returns the JWT encoded as UTF-16LE bytes (the TDS FedAuth wire format).
+        The server-supplied SPN must be the Azure public SQL resource, and the
+        STS URL a public Entra authority; anything else is rejected before a
+        credential is created or reused. The token is always requested for the
+        fixed SQL scope, matching mssql-py-core's async Entra path.
 
         ``ClientSecretCredential`` instances are reused across calls via the
         module-level ``_credential_cache``, keyed by
@@ -428,6 +448,19 @@ class ServicePrincipalAuth:
         secret_hash = hashlib.sha256(client_secret.encode("utf-8")).hexdigest()
 
         def _factory(spn: str, sts_url: str, _auth_method: str) -> bytes:
+            resource = (spn or "").rstrip("/")
+            if not resource:
+                raise RuntimeError(
+                    "ServicePrincipal token factory: empty SPN from server "
+                    "(cannot construct token scope)"
+                )
+            requested = resource if resource.endswith("/.default") else resource + "/.default"
+            if requested != _SQL_SCOPE:
+                raise RuntimeError("ServicePrincipal token factory: unsupported SPN from server")
+            tenant_id = _parse_tenant_id(sts_url)
+            if not tenant_id:
+                raise RuntimeError(f"Could not extract tenant_id from STS URL: {sts_url!r}")
+
             # pylint: disable=import-outside-toplevel
             try:
                 from azure.identity import ClientSecretCredential
@@ -438,15 +471,6 @@ class ServicePrincipalAuth:
                     "Azure authentication libraries are not installed. "
                     "Please install with: pip install azure-identity azure-core"
                 ) from e
-
-            if not spn:
-                raise RuntimeError(
-                    "ServicePrincipal token factory: empty SPN from server "
-                    "(cannot construct token scope)"
-                )
-            tenant_id = _parse_tenant_id(sts_url)
-            if not tenant_id:
-                raise RuntimeError(f"Could not extract tenant_id from STS URL: {sts_url!r}")
 
             try:
                 # Reuse the shared credential cache (introduced for MSI in PR #573)
@@ -495,15 +519,12 @@ class ServicePrincipalAuth:
                             read_timeout=15,
                         )
                         # KNOWN LIMITATION: ``authority=`` is not passed,
-                        # so this defaults to the public-cloud authority
+                        # so this uses the public-cloud authority
                         # (login.microsoftonline.com). Sovereign clouds
                         # (Azure US Gov, Azure China) are not supported on
-                        # this code path today: AAD will fail with
-                        # "tenant not found" because the tenant lives in
-                        # the sovereign cloud's AAD, not the public one.
-                        # Tracked as a follow-up; the fix is to derive
-                        # ``authority`` from ``urlparse(sts_url).netloc``.
-                        # Out of scope for the initial #534 work.
+                        # this code path. Supporting them needs a trusted
+                        # SQL-resource/authority pairing, not an authority
+                        # taken from the server-supplied STS URL.
                         credential = ClientSecretCredential(
                             tenant_id=tenant_id,
                             client_id=client_id,
@@ -511,9 +532,7 @@ class ServicePrincipalAuth:
                             transport=transport,
                         )
                         _credential_cache[cache_key] = credential
-                # mssql-tds passes the resource SPN; azure-identity wants a scope.
-                scope = spn if spn.endswith("/.default") else spn.rstrip("/") + "/.default"
-                token = credential.get_token(scope).token
+                token = credential.get_token(_SQL_SCOPE).token
                 logger.info(
                     "ServicePrincipal token factory: token acquired, length=%d chars",
                     len(token),
