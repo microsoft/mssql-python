@@ -22,7 +22,9 @@ jobs:
   displayName: 'Select one published Rust nightly for the validation run'
   timeoutInMinutes: 90
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
   steps:
   - checkout: self
   - task: UsePythonVersion@0
@@ -48,7 +50,9 @@ jobs:
   displayName: 'Native pool sanitation tests'
   timeoutInMinutes: 20
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - checkout: self
@@ -79,105 +83,31 @@ jobs:
         --timeout 120 -R '^pool_sanitation$'
     displayName: 'Build and run native pool sanitation tests'
 
-- job: AsyncEntraNative
-  dependsOn: SelectRsRuntime
-  variables:
-    MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
-    RUSTUP_TOOLCHAIN: '1.95'
-    CARGO_BUILD_JOBS: '2'
-  displayName: 'Async Entra authentication regressions'
-  timeoutInMinutes: 45
-  pool:
-    vmImage: '$(imageName)'
+- template: jobs/async-entra-native.yml
+  parameters:
+    legName: Linux
+    buildRequirements: 'eng/requirements-build-linux.txt'
+    pool:
+      name: Python-1ES-pool
+      demands:
+      - imageOverride -equals PYTHON-1ES-UB2404
 
-  strategy:
-    matrix:
-      Linux:
-        imageName: 'ubuntu-latest'
-        buildRequirements: 'eng/requirements-build-linux.txt'
-      Windows:
-        imageName: 'windows-latest'
-        buildRequirements: 'eng/requirements-build-windows.txt'
-      macOS:
-        imageName: 'macos-latest'
-        buildRequirements: 'eng/requirements-build-macos.txt'
+- template: jobs/async-entra-native.yml
+  parameters:
+    legName: Windows
+    buildRequirements: 'eng/requirements-build-windows.txt'
+    pool:
+      name: Python-1ES-pool
+      demands:
+      - imageOverride -equals PYTHON-1ES-MMS2022
 
-  steps:
-  - checkout: self
-    persistCredentials: false
-
-  - task: UsePythonVersion@0
-    inputs:
-      versionSpec: '3.12'
-      addToPath: true
-
-  - bash: |
-      set -euo pipefail
-      sudo apt-get update
-      sudo apt-get install -y build-essential cmake unixodbc-dev pkg-config libssl-dev
-    condition: and(succeeded(), eq(variables['Agent.OS'], 'Linux'))
-    displayName: 'Install Linux native build dependencies'
-
-  - bash: |
-      set -euo pipefail
-      brew install openssl@3 pkgconf
-      echo "##vso[task.setvariable variable=OPENSSL_DIR]$(brew --prefix openssl@3)"
-    condition: and(succeeded(), eq(variables['Agent.OS'], 'Darwin'))
-    displayName: 'Install macOS mock-server OpenSSL dependencies'
-
-  - bash: |
-      set -euo pipefail
-      rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Install Rust for the native FedAuth mock server'
-
-  - bash: |
-      set -euo pipefail
-      python -m pip install --no-deps --require-hashes -r "$(buildRequirements)"
-      python -m pip install -r eng/requirements-async-entra.txt
-    displayName: 'Install async authentication test dependencies'
-
-  - bash: |
-      set -euo pipefail
-      cd mssql_python/pybind
-      ./build.sh
-    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Build Unix native Python bindings for async FedAuth tests'
-
-  - script: |
-      cd mssql_python\pybind
-      call build.bat x64
-      if errorlevel 1 exit /b 1
-    condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Build Windows native Python bindings for async FedAuth tests'
-
-  - bash: |
-      set -euo pipefail
-      python eng/scripts/install_mssql_python_rs.py
-    displayName: 'Install the selected mssql-python-rs runtime'
-
-  - bash: |
-      set -euo pipefail
-      python -c "import aiohttp, azure.identity.aio, mssql_mock_tds"
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
-    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Gate native FedAuth login, ownership, failure, cancellation, and timeout'
-
-  - bash: |
-      set -euo pipefail
-      python -c "import aiohttp, azure.identity.aio"
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
-    condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Gate Windows async authentication contracts (native FedAuth deferred)'
-
-  - task: PublishTestResults@2
-    condition: succeededOrFailed()
-    inputs:
-      testResultsFiles: 'async-entra-test-results.xml'
-      testRunTitle: 'Async Entra authentication ($(Agent.OS), Python 3.12)'
-      failTaskOnFailedTests: true
-      failTaskOnMissingResultsFile: true
-    displayName: 'Publish async authentication regression results'
+# 1ES hosted pools have no macOS images; macOS stays on Microsoft-hosted agents.
+- template: jobs/async-entra-native.yml
+  parameters:
+    legName: macOS
+    buildRequirements: 'eng/requirements-build-macos.txt'
+    pool:
+      vmImage: 'macos-latest'
 
 - job: CodeQLAnalysis
   timeoutInMinutes: 90
@@ -186,7 +116,9 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'CodeQL Security Analysis'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - script: |
@@ -241,7 +173,9 @@ jobs:
   displayName: 'Windows x64'
   timeoutInMinutes: 160
   pool:
-    vmImage: 'windows-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-MMS2022
   
   strategy:
     matrix:
@@ -286,7 +220,11 @@ jobs:
 
   # Create database and user for LocalDB
   - powershell: |
-      sqlcmd -S "(localdb)\MSSQLLocalDB" -Q "CREATE DATABASE TestDB"
+      # 1ES agents can be reused between jobs; drop state left by an earlier job before provisioning.
+      sqlcmd -S "(localdb)\MSSQLLocalDB" -b -Q "IF DB_ID('TestDB') IS NOT NULL BEGIN ALTER DATABASE [TestDB] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [TestDB]; END; IF SUSER_ID('testuser') IS NOT NULL DROP LOGIN [testuser];"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to reset TestDB state left by a previous job" }
+      sqlcmd -S "(localdb)\MSSQLLocalDB" -b -Q "CREATE DATABASE TestDB"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to create TestDB" }
       $sqlPassword = $env:DB_PASSWORD.Replace("'", "''")
       $sqlPath = Join-Path $env:TEMP ("create-testuser-{0}.sql" -f [guid]::NewGuid())
       $sqlBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("CREATE LOGIN testuser WITH PASSWORD = '$sqlPassword'`n")
@@ -313,6 +251,23 @@ jobs:
 
   # Install SQL Server 2022 (for SQL2022 matrix)
   - powershell: |
+      # 1ES agents can be reused between jobs. Reuse a default instance only when it is the
+      # expected version; never run setup over an instance installed by another matrix leg.
+      if (Get-Service -Name MSSQLSERVER -ErrorAction SilentlyContinue) {
+        Start-Service -Name MSSQLSERVER
+        $env:SQLCMDPASSWORD = $env:DB_PASSWORD
+        $major = $null
+        for ($attempt = 0; $attempt -lt 30 -and -not $major; $attempt++) {
+          $output = sqlcmd -S "localhost" -U "sa" -C -b -h -1 -W -Q "SET NOCOUNT ON; SELECT SERVERPROPERTY('ProductMajorVersion')" 2>$null
+          if ($LASTEXITCODE -eq 0) { $major = $output | Where-Object { "$_".Trim() } | Select-Object -First 1 } else { Start-Sleep -Seconds 2 }
+        }
+        if ("$major".Trim() -eq '16') {
+          Write-Host "Reusing the existing SQL Server 2022 default instance on this agent"
+          exit 0
+        }
+        Write-Error "This agent already has a default SQL Server instance (major version '$major'); expected SQL Server 2022 (16)."
+        exit 1
+      }
       Write-Host "Downloading SQL Server 2022 Express..."
       # Download SQL Server 2022 Express installer
       $ProgressPreference = 'SilentlyContinue'
@@ -392,7 +347,11 @@ jobs:
       }
       
       # Create database and user
-      sqlcmd -S "localhost" -U "sa" -Q "CREATE DATABASE TestDB" -C
+      # 1ES agents can be reused between jobs; drop state left by an earlier job before provisioning.
+      sqlcmd -S "localhost" -U "sa" -C -b -Q "IF DB_ID('TestDB') IS NOT NULL BEGIN ALTER DATABASE [TestDB] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [TestDB]; END; IF SUSER_ID('testuser') IS NOT NULL DROP LOGIN [testuser];"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to reset TestDB state left by a previous job" }
+      sqlcmd -S "localhost" -U "sa" -C -b -Q "CREATE DATABASE TestDB"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to create TestDB" }
       $sqlPassword = $env:DB_PASSWORD.Replace("'", "''")
       $sqlPath = Join-Path $env:TEMP ("create-testuser-{0}.sql" -f [guid]::NewGuid())
       $sqlBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("CREATE LOGIN testuser WITH PASSWORD = '$sqlPassword'`n")
@@ -419,6 +378,23 @@ jobs:
 
   # Install SQL Server 2025 (for SQL2025 matrix)
   - powershell: |
+      # 1ES agents can be reused between jobs. Reuse a default instance only when it is the
+      # expected version; never run setup over an instance installed by another matrix leg.
+      if (Get-Service -Name MSSQLSERVER -ErrorAction SilentlyContinue) {
+        Start-Service -Name MSSQLSERVER
+        $env:SQLCMDPASSWORD = $env:DB_PASSWORD
+        $major = $null
+        for ($attempt = 0; $attempt -lt 30 -and -not $major; $attempt++) {
+          $output = sqlcmd -S "localhost" -U "sa" -C -b -h -1 -W -Q "SET NOCOUNT ON; SELECT SERVERPROPERTY('ProductMajorVersion')" 2>$null
+          if ($LASTEXITCODE -eq 0) { $major = $output | Where-Object { "$_".Trim() } | Select-Object -First 1 } else { Start-Sleep -Seconds 2 }
+        }
+        if ("$major".Trim() -eq '17') {
+          Write-Host "Reusing the existing SQL Server 2025 default instance on this agent"
+          exit 0
+        }
+        Write-Error "This agent already has a default SQL Server instance (major version '$major'); expected SQL Server 2025 (17)."
+        exit 1
+      }
       Write-Host "Downloading SQL Server 2025 Express..."
       # Download SQL Server 2025 Express installer
       $ProgressPreference = 'SilentlyContinue'
@@ -498,7 +474,11 @@ jobs:
       }
       
       # Create database and user
-      sqlcmd -S "localhost" -U "sa" -Q "CREATE DATABASE TestDB" -C
+      # 1ES agents can be reused between jobs; drop state left by an earlier job before provisioning.
+      sqlcmd -S "localhost" -U "sa" -C -b -Q "IF DB_ID('TestDB') IS NOT NULL BEGIN ALTER DATABASE [TestDB] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [TestDB]; END; IF SUSER_ID('testuser') IS NOT NULL DROP LOGIN [testuser];"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to reset TestDB state left by a previous job" }
+      sqlcmd -S "localhost" -U "sa" -C -b -Q "CREATE DATABASE TestDB"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to create TestDB" }
       $sqlPassword = $env:DB_PASSWORD.Replace("'", "''")
       $sqlPath = Join-Path $env:TEMP ("create-testuser-{0}.sql" -f [guid]::NewGuid())
       $sqlBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("CREATE LOGIN testuser WITH PASSWORD = '$sqlPassword'`n")
@@ -956,7 +936,9 @@ jobs:
   displayName: 'Linux x86_64'
   timeoutInMinutes: 160
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   strategy:
     matrix:
@@ -1302,7 +1284,9 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux ARM64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   strategy:
     matrix:
@@ -1331,6 +1315,8 @@ jobs:
         docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
       fi
       docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
+      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
+      docker buildx rm multiarch >/dev/null 2>&1 || true
       docker buildx create --name multiarch --driver docker-container --use
       docker buildx inspect --bootstrap
     displayName: 'Setup Docker buildx for ARM64 emulation'
@@ -1549,7 +1535,9 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux RedHat x86_64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - script: |
@@ -1755,7 +1743,9 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux RedHat ARM64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - script: |
@@ -1765,6 +1755,8 @@ jobs:
         docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
       fi
       docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
+      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
+      docker buildx rm multiarch >/dev/null 2>&1 || true
       docker buildx create --name multiarch --driver docker-container --use
       docker buildx inspect --bootstrap
     displayName: 'Setup Docker buildx for ARM64 emulation'
@@ -1976,12 +1968,16 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux Alpine x86_64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - script: |
       # Set up Docker buildx for multi-architecture support
       docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
+      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
+      docker buildx rm multiarch >/dev/null 2>&1 || true
       docker buildx create --name multiarch --driver docker-container --use
       docker buildx inspect --bootstrap
     displayName: 'Setup Docker buildx for multi-architecture support'
@@ -2218,7 +2214,9 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux Alpine ARM64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - script: |
@@ -2228,6 +2226,8 @@ jobs:
         docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
       fi
       docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
+      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
+      docker buildx rm multiarch >/dev/null 2>&1 || true
       docker buildx create --name multiarch --driver docker-container --use
       docker buildx inspect --bootstrap
     displayName: 'Setup Docker buildx for ARM64 emulation'
@@ -2693,7 +2693,9 @@ jobs:
     MSSQL_ARROW_TEST_INTERPOSITION: '1'
   displayName: 'Full Code Coverage Report in Ubuntu x86_64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - task: UsePythonVersion@0

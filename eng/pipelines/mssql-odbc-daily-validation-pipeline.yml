@@ -28,7 +28,9 @@ jobs:
   # publish and cleanup steps still run in the worst case.
   timeoutInMinutes: 240
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   variables:
     testContainer: 'mssql-python-rust-odbc-$(Build.BuildId)'
