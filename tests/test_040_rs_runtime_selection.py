@@ -143,7 +143,7 @@ def test_installer_selects_index_and_preserves_cross_arch_behavior(
         commands.append(command)
         if "download" in command:
             target = Path(command[command.index("--dest") + 1])
-            name = "mssql_python_rs-0.4.0.dev1-cp310-abi3-win_arm64.whl"
+            name = "mssql_python_rs-0.4.0.dev1-cp311-abi3-win_arm64.whl"
             with zipfile.ZipFile(target / name, "w") as wheel:
                 wheel.writestr(
                     "mssql_python_rs-0.4.0.dev1.dist-info/METADATA",
