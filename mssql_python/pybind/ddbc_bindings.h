@@ -430,6 +430,7 @@ class SqlHandle {
     bool paramsBound = false;
     std::vector<ParamBindSignature> boundParamSignature;
     std::vector<std::shared_ptr<void>> boundParamBuffers;
+    std::shared_ptr<FailedBindingBuffers> arrayBindingRetention;
     // Address reuse additionally requires a matching nonempty signature.
     std::vector<ParamBindAddress> boundParamAddresses;
     std::string boundParamEncoding;
@@ -445,6 +446,7 @@ class SqlHandle {
     std::shared_ptr<PendingArrowRows> _pendingArrowRows;
     // The caller must release the GIL before waiting for native cleanup.
     std::unique_lock<std::mutex> lockForCleanup() const;
+    void registerFailedBindings();
     SQLSMALLINT _type;
     SQLHANDLE _handle;
     bool _implicitly_freed = false;  // Tracks if handle was freed by parent

@@ -774,6 +774,7 @@ static SQLRETURN ResetParamBindings(SqlHandle& handle, SQLHANDLE hStmt) {
     if (SQL_SUCCEEDED(rc)) {
         handle.paramsBound = false;
         handle.boundParamBuffers.clear();
+        handle.arrayBindingRetention.reset();
     }
     return rc;
 }
@@ -2466,6 +2467,11 @@ void SqlHandle::retainFailedBindings(std::shared_ptr<FailedBindingBuffers> buffe
     _failedBindingBuffers = std::move(buffers);
     py::gil_scoped_release release;
     auto cleanupLock = lockForCleanup();
+    registerFailedBindings();
+}
+
+// The caller holds the native cleanup gate, without the GIL.
+void SqlHandle::registerFailedBindings() {
     if (!_handle || _implicitly_freed || (_cleanupState && _cleanupState->disconnected)) {
         _failedBindingBuffers->release();
     } else if (_cleanupState) {
@@ -2499,6 +2505,7 @@ void SqlHandle::markImplicitlyFreed() {
     paramsBound = false;
     boundParamSignature.clear();
     boundParamBuffers.clear();
+    arrayBindingRetention.reset();
     boundParamAddresses.clear();
     boundParamEncoding.clear();
 }
@@ -2557,10 +2564,21 @@ SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
             paramsBound = false;
             boundParamSignature.clear();
             boundParamBuffers.clear();
+            arrayBindingRetention.reset();
             boundParamAddresses.clear();
             boundParamEncoding.clear();
             if (_failedBindingBuffers) _failedBindingBuffers->release();
         } else {
+            if (arrayBindingRetention && !boundParamBuffers.empty()) {
+                arrayBindingRetention->adopt(boundParamBuffers);
+                _failedBindingBuffers = std::move(arrayBindingRetention);
+                try {
+                    registerFailedBindings();
+                } catch (const std::bad_alloc&) {
+                    std::fputs("mssql-python: failed to register array storage after native free "
+                               "failure; the retired statement retains it\n", stderr);
+                }
+            }
             if (_type == SQL_HANDLE_STMT && _cleanupState) {
                 _cleanupState->childFreeFailed = true;
             }
@@ -3266,6 +3284,7 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
         describeRc = PreResolveUnknownNullTypes(handle, hStmt, paramInfos);
         if (!SQL_SUCCEEDED(describeRc))
             return describeRc;
+        handle.arrayBindingRetention = retention;
         size_t reservedParameterBytes = 0;
         for (const ParamInfo& info : paramInfos) {
             ReserveNativeParameterBytes(reservedParameterBytes, paramSetSize,

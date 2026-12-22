@@ -557,17 +557,21 @@ def test_native_guid_array_partial_binding_lifetime(conn_str, cleanup, uuid_obje
 
 
 @pytest.mark.parametrize("failure", ["later-bind", "paramset-size", "pre-bind-reset"])
-def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, failure):
+@pytest.mark.parametrize("failed_free", [False, True], ids=["reuse", "failed-free-disconnect"])
+def test_native_array_return_failure_retains_bindings_and_diagnostics(
+    conn_str, failure, failed_free
+):
     _run_binding_subprocess(
         conn_str,
         """
         import ctypes as ct
+        import gc
         import os
         import sys
         import uuid
         from mssql_python import connect, ddbc_bindings as ddbc, pooling
 
-        failure = sys.argv[1]
+        failure, failed_free = sys.argv[1], sys.argv[2] == "True"
         callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
         bind_type = callback(
             ct.c_short, ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_short,
@@ -576,6 +580,7 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, 
         )
         attr_type = callback(ct.c_short, ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int)
         reset_type = callback(ct.c_short, ct.c_void_p, ct.c_ushort)
+        free_type = callback(ct.c_short, ct.c_short, ct.c_void_p)
         execute_type = callback(ct.c_short, ct.c_void_p)
         diag_type = callback(
             ct.c_short, ct.c_short, ct.c_void_p, ct.c_short,
@@ -589,6 +594,7 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, 
                 for name in (
                     "SQLBindParameter_ptr", "SQLSetStmtAttr_ptr", "SQLFreeStmt_ptr",
                     "SQLExecute_ptr", "SQLGetDiagRec_ptr",
+                    "SQLFreeHandle_ptr",
                 )
             }
             originals = {name: pointer.value for name, pointer in pointers.items()}
@@ -596,9 +602,14 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, 
             real_attr = attr_type(originals["SQLSetStmtAttr_ptr"])
             real_reset = reset_type(originals["SQLFreeStmt_ptr"])
             real_execute = execute_type(originals["SQLExecute_ptr"])
+            real_free = free_type(originals["SQLFreeHandle_ptr"])
             real_diag = diag_type(originals["SQLGetDiagRec_ptr"])
             binds, resets, executions, faults = [], [], [], []
             inject = False
+            fail_statement_free = False
+            failed_handle = None
+            faults_handle = None
+            failed_frees = []
             data_address = indicator_address = None
             message = "injected native array " + failure
 
@@ -638,10 +649,19 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, 
                 executions.append(stmt)
                 return real_execute(stmt)
 
+            @free_type
+            def free(kind, handle):
+                if fail_statement_free and kind == 3 and handle == failed_handle:
+                    failed_frees.append(handle)
+                    return -1
+                return real_free(kind, handle)
+
             @diag_type
             def diagnostic(kind, handle, record, state, number, text, capacity, length):
+                global faults_handle
                 if not (inject and faults):
                     return real_diag(kind, handle, record, state, number, text, capacity, length)
+                faults_handle = handle
                 if record != 1:
                     return 100
                 for index, char in enumerate("HY000\\0"):
@@ -667,6 +687,7 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, 
                     ("SQLBindParameter_ptr", bind), ("SQLSetStmtAttr_ptr", attr),
                     ("SQLFreeStmt_ptr", reset), ("SQLExecute_ptr", execute),
                     ("SQLGetDiagRec_ptr", diagnostic),
+                    ("SQLFreeHandle_ptr", free),
                 ):
                     pointers[name].value = ct.cast(function, ct.c_void_p).value
                 with connection.cursor() as current:
@@ -699,19 +720,38 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, 
                     assert binds == ([] if failure == "pre-bind-reset" else [1, 2])
                     assert len(resets) == int(failure == "pre-bind-reset")
                     inject = False
-                    assert ddbc.SQLExecuteMany(
-                        statement, query, [[33], [identifier]], [int_info, guid_info], 1, {}
-                    ) in (0, 1)
-                    assert all(not owner() for owner in owners)
-                    current.execute("SELECT id, value FROM #array_return_failure ORDER BY id")
-                    expected = [(11, identifier)] if failure == "pre-bind-reset" else []
-                    assert [tuple(row) for row in current.fetchall()] == expected + [(33, identifier)]
+                    if failed_free:
+                        failed_handle = faults_handle
+                        fail_statement_free = True
+                        current.close()
+                        del statement
+                    else:
+                        assert ddbc.SQLExecuteMany(
+                            statement, query, [[33], [identifier]], [int_info, guid_info], 1, {}
+                        ) in (0, 1)
+                        assert all(not owner() for owner in owners)
+                        current.execute("SELECT id, value FROM #array_return_failure ORDER BY id")
+                        expected = [(11, identifier)] if failure == "pre-bind-reset" else []
+                        assert [tuple(row) for row in current.fetchall()] == expected + [(33, identifier)]
+                if failed_free:
+                    del current
+                    gc.collect()
+                    assert len(failed_frees) >= 2, "Close and wrapper destruction must fail"
+                    assert all(owner() for owner in owners), "Native free failure released arrays"
+                    assert ct.c_int.from_address(data_address).value == (
+                        11 if failure == "pre-bind-reset" else 22
+                    )
+                    assert ct.c_ssize_t.from_address(indicator_address).value == 0
+                    connection.close()
+                    gc.collect()
+                    assert all(not owner() for owner in owners), "Disconnect retained arrays"
             finally:
                 inject = False
                 for name, value in originals.items():
                     pointers[name].value = value
         """,
         failure,
+        str(failed_free),
     )
 
 

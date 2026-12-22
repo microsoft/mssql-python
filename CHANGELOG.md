@@ -263,6 +263,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   and retains its buffers until successful statement release or disconnect.
   Retention storage is allocated before binding, so allocation failure while
   registering failed-reset cleanup preserves native storage and the original error.
+  Array bindings also survive a failed native statement free after an error
+  return, including wrapper destruction, until disconnect succeeds.
 - JSON decoding errors identify the failing column without its payload.
 - Async busy-connection errors retain the public `OperationalError` classification
   with both stable and nightly Rust-core exception representations.
