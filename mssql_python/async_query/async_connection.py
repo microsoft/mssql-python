@@ -144,8 +144,10 @@ class _AsyncConnection:
         client ID for user-assigned identity. Omit ``UID`` for system-assigned
         identity and pass its trusted current ARM ``principalId`` in
         ``managed_identity_principal_id``. The committed ``0.5.0`` native pin
-        predates this support. These modes require a ``pool``; other Entra modes
-        remain unpooled and are rejected when a pool is supplied.
+        predates this support. The tenant and principal arguments apply only to
+        pooled connections; direct managed identity connections need neither.
+        Other Entra modes remain unpooled and are rejected when a pool is
+        supplied.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it

@@ -177,8 +177,8 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
-connections. The only pooling exception is explicit user-assigned managed identity,
-described below. This does not change synchronous authentication, synchronous query
+connections. The only pooling exception is managed identity, user-assigned or
+system-assigned, described below. This does not change synchronous authentication, synchronous query
 execution, or synchronous connection pooling. The async API remains under development
 and is not intended for production use.
 
@@ -199,20 +199,36 @@ Built-in async modes use `azure.identity.aio`:
 The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
 
-Explicit user-assigned managed identity can opt into the internal `_AsyncPool`
-only when the installed native `mssql-python-rs` runtime exposes pooled managed
-identity support. The committed `0.5.0` native pin does not include that support,
-so pinned release validation continues to skip this path. Supply all three inputs:
+Managed identity can opt into the internal `_AsyncPool` only when the installed
+native `mssql-python-rs` runtime exposes pooled managed identity support. The
+committed `0.5.0` native pin does not include that support, so pinned release
+validation continues to skip this path.
+
+For user-assigned identity, supply:
 
 - `Authentication=ActiveDirectoryMSI` with the non-nil managed identity client UUID in `UID`
 - the trusted concrete tenant in `managed_identity_tenant`
 - an explicit `_AsyncPool` in `pool`
 
-System-assigned managed identity, other Entra modes, `token_provider`,
-`Trusted_Connection=Yes` and a nonzero `ConnectRetryCount` remain unsupported
-with the async pool and fail before network I/O. Pooled user-assigned managed
-identity also rejects a supplied password. Direct, unpooled Entra connections
-keep the behavior described above.
+For system-assigned identity, omit `UID` and supply:
+
+- `Authentication=ActiveDirectoryMSI`
+- the trusted concrete tenant in `managed_identity_tenant`
+- the identity's trusted, current ARM `principalId` in `managed_identity_principal_id`.
+  The pool keys sessions on it, so update it when the identity is replaced.
+- an explicit `_AsyncPool` in `pool`
+
+Pooled system-assigned identity also needs a native runtime that implements async
+pool auth contract v2. With an earlier runtime, or without
+`managed_identity_principal_id`, the connect fails before network I/O.
+
+The tenant and principal arguments apply only to pooled connections. Direct,
+unpooled managed identity connections need neither.
+
+Other Entra modes, `token_provider`, `Trusted_Connection=Yes` and a nonzero
+`ConnectRetryCount` remain unsupported with the async pool and fail before
+network I/O. Pooled user-assigned managed identity also rejects a supplied
+password. Direct, unpooled Entra connections keep the behavior described above.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
