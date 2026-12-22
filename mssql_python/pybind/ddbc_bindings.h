@@ -334,6 +334,7 @@ class SqlHandle {
               std::shared_ptr<SqlHandle> parent = nullptr);
     ~SqlHandle();
     SQLHANDLE get() const;
+    void checkArrayBindingIdle() const;
     SQLSMALLINT type() const;
     void free();
     void freeChecked();
@@ -428,6 +429,7 @@ class SqlHandle {
     //   outlives SQLFreeHandle in ~SqlHandle), so the APD never references
     //   freed memory between executions.
     bool paramsBound = false;
+    bool bindingParameterArray = false;
     std::vector<ParamBindSignature> boundParamSignature;
     std::vector<std::shared_ptr<void>> boundParamBuffers;
     std::shared_ptr<FailedBindingBuffers> arrayBindingRetention;

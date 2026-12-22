@@ -557,10 +557,16 @@ def test_native_guid_array_partial_binding_lifetime(conn_str, cleanup, uuid_obje
 
 
 @pytest.mark.parametrize("failure", ["later-bind", "paramset-size", "pre-bind-reset"])
-@pytest.mark.parametrize("failed_free", [False, True], ids=["reuse", "failed-free-disconnect"])
-def test_native_array_return_failure_retains_bindings_and_diagnostics(
-    conn_str, failure, failed_free
-):
+@pytest.mark.parametrize(
+    "cleanup", ["reuse", "failed-free-disconnect", "failed-free-allocation-retry"]
+)
+def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, failure, cleanup):
+    if cleanup == "failed-free-allocation-retry" and not hasattr(
+        ddbc_bindings.module, "_test_binding_retention_allocation_failure"
+    ):
+        if os.getenv("MSSQL_ARROW_TEST_INTERPOSITION", "").upper() in ("1", "ON"):
+            pytest.fail("Requested native retention allocation control is unavailable")
+        pytest.skip("Requires the retention allocation test control")
     _run_binding_subprocess(
         conn_str,
         """
@@ -569,9 +575,12 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(
         import os
         import sys
         import uuid
-        from mssql_python import connect, ddbc_bindings as ddbc, pooling
+        import pytest
+        from mssql_python import connect, ddbc_bindings as ddbc, pooling, DatabaseError
 
-        failure, failed_free = sys.argv[1], sys.argv[2] == "True"
+        failure, cleanup = sys.argv[1:3]
+        failed_free = cleanup != "reuse"
+        fail_allocation = cleanup == "failed-free-allocation-retry"
         callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
         bind_type = callback(
             ct.c_short, ct.c_void_p, ct.c_ushort, ct.c_short, ct.c_short,
@@ -659,17 +668,19 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(
             @diag_type
             def diagnostic(kind, handle, record, state, number, text, capacity, length):
                 global faults_handle
-                if not (inject and faults):
+                free_error = fail_statement_free and kind == 3 and handle == failed_handle
+                if not free_error and not (inject and faults):
                     return real_diag(kind, handle, record, state, number, text, capacity, length)
                 faults_handle = handle
                 if record != 1:
                     return 100
+                error_message = "injected native statement free failure" if free_error else message
                 for index, char in enumerate("HY000\\0"):
                     state[index] = ord(char)
-                for index, char in enumerate(message + "\\0"):
+                for index, char in enumerate(error_message + "\\0"):
                     text[index] = ord(char)
-                number[0] = 761
-                length[0] = len(message)
+                number[0] = 762 if free_error else 761
+                length[0] = len(error_message)
                 return 0
 
             int_info = ddbc.ParamInfo()
@@ -723,8 +734,29 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(
                     if failed_free:
                         failed_handle = faults_handle
                         fail_statement_free = True
-                        current.close()
-                        del statement
+                        if fail_allocation:
+                            ddbc.module._test_binding_retention_allocation_failure(True)
+                            with pytest.raises(DatabaseError) as free_error:
+                                statement._free_checked()
+                            assert free_error.value.sqlstate == "HY000"
+                            assert "injected native statement free failure" in str(free_error.value)
+                            failures = ddbc.module._test_binding_retention_allocation_failure(False)
+                            assert failures == 1
+                            assert len(failed_frees) == 1
+                            assert all(owner() for owner in owners)
+                            retained = ddbc.module._test_retained_binding_storage(statement)
+                            assert retained(), "Failed registration must retain native storage"
+                            assert ct.c_int.from_address(data_address).value == (
+                                11 if failure == "pre-bind-reset" else 22
+                            )
+                            assert ct.c_ssize_t.from_address(indicator_address).value == 0
+                            fail_statement_free = False
+                            statement._free_checked()
+                            assert not retained(), "Successful retry must release retained arrays"
+                            assert all(not owner() for owner in owners)
+                        else:
+                            current.close()
+                            del statement
                     else:
                         assert ddbc.SQLExecuteMany(
                             statement, query, [[33], [identifier]], [int_info, guid_info], 1, {}
@@ -733,7 +765,7 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(
                         current.execute("SELECT id, value FROM #array_return_failure ORDER BY id")
                         expected = [(11, identifier)] if failure == "pre-bind-reset" else []
                         assert [tuple(row) for row in current.fetchall()] == expected + [(33, identifier)]
-                if failed_free:
+                if failed_free and not fail_allocation:
                     del current
                     gc.collect()
                     assert len(failed_frees) >= 2, "Close and wrapper destruction must fail"
@@ -747,11 +779,138 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(
                     assert all(not owner() for owner in owners), "Disconnect retained arrays"
             finally:
                 inject = False
+                if fail_allocation:
+                    ddbc.module._test_binding_retention_allocation_failure(False)
                 for name, value in originals.items():
                     pointers[name].value = value
         """,
         failure,
-        str(failed_free),
+        cleanup,
+    )
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "execute",
+        "native-execute",
+        "execdirect",
+        "executemany",
+        "callproc",
+        "reset",
+        "close",
+        "free",
+    ],
+)
+@pytest.mark.parametrize("propagate", [False, True], ids=["caught", "propagated"])
+def test_native_guid_array_rejects_statement_reentry(conn_str, action, propagate):
+    _run_binding_subprocess(
+        conn_str,
+        """
+        import ctypes as ct
+        import os
+        import sys
+        import uuid
+        import pytest
+        from mssql_python import connect, ddbc_bindings as ddbc, pooling, ProgrammingError
+
+        action, propagate = sys.argv[1], sys.argv[2] == "True"
+        identifier = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
+        int_info = ddbc.ParamInfo()
+        int_info.paramCType = int_info.paramSQLType = 4
+        int_info.inputOutputType = 1
+        int_info.columnSize = 10
+        guid_info = ddbc.ParamInfo()
+        guid_info.paramCType = guid_info.paramSQLType = -11
+        guid_info.inputOutputType = 1
+        guid_info.columnSize = 36
+        query = "INSERT INTO #guid_reentry VALUES (?, ?)"
+        message = "parameter array binding in progress"
+        owners, executions = [], []
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        execute_type = callback(ct.c_short, ct.c_void_p)
+
+        class ReentrantUUID(uuid.UUID):
+            @property
+            def bytes_le(self):
+                owners.extend(ddbc.module._test_bound_binding_storage(statement))
+                assert len(owners) == 4 and all(owner() for owner in owners)
+                with pytest.raises(ProgrammingError, match=message) as rejected:
+                    if action == "execute":
+                        current.execute("SELECT ?", [99])
+                    elif action == "native-execute":
+                        ddbc.DDBCSQLExecute(statement, "SELECT ?", [99], None, [False], True, {})
+                    elif action == "execdirect":
+                        ddbc.DDBCSQLExecDirect(statement, "SELECT 99")
+                    elif action == "executemany":
+                        ddbc.SQLExecuteMany(statement, query, [[99], [identifier]],
+                                            [int_info, guid_info], 1, {})
+                    elif action == "callproc":
+                        ddbc.module.DDBCCallProc(
+                            statement, "SELECT ?", [99], {}, [], "utf-16le", "utf-16le", -8
+                        )
+                    elif action == "reset":
+                        ddbc.DDBCSQLResetStmt(statement)
+                    elif action == "close":
+                        statement._close_cursor()
+                    else:
+                        statement._free_checked()
+                assert all(owner() for owner in owners), "Reentry released in-progress arrays"
+                assert not executions, "Rejected reentry executed a statement"
+                if propagate:
+                    raise rejected.value
+                return identifier.bytes_le
+
+        pooling(enabled=False)
+        with connect(os.environ["DB_CONNECTION_STRING"]) as connection:
+            with connection.cursor() as current:
+                current.execute("CREATE TABLE #guid_reentry (id INT, value UNIQUEIDENTIFIER)")
+                statement = current.hstmt
+                pointer = ct.c_void_p.from_address(
+                    ddbc.module._arrow_test_pointer_addresses["SQLExecute_ptr"]
+                )
+                original = pointer.value
+                real_execute = execute_type(original)
+
+                @execute_type
+                def execute(stmt):
+                    executions.append(stmt)
+                    return real_execute(stmt)
+
+                def execute_array():
+                    return ddbc.SQLExecuteMany(
+                        statement, query, [[12, 34], [identifier, ReentrantUUID(int=0)]],
+                        [int_info, guid_info], 2, {},
+                    )
+
+                try:
+                    pointer.value = ct.cast(execute, ct.c_void_p).value
+                    if propagate:
+                        with pytest.raises(ProgrammingError, match=message):
+                            execute_array()
+                        assert not executions
+                        assert all(not owner() for owner in owners)
+                    else:
+                        assert execute_array() in (0, 1)
+                        assert len(executions) == 1
+                        assert all(owner() for owner in owners)
+                finally:
+                    pointer.value = original
+                with connection.cursor() as check:
+                    check.execute("SELECT id, value FROM #guid_reentry ORDER BY id")
+                    expected = [] if propagate else [(12, identifier), (34, identifier)]
+                    assert [tuple(row) for row in check.fetchall()] == expected
+                assert ddbc.SQLExecuteMany(
+                    statement, query, [[56], [identifier]], [int_info, guid_info], 1, {}
+                ) in (0, 1)
+                assert all(not owner() for owner in owners), "Reuse retained old arrays"
+                current.execute("SELECT id FROM #guid_reentry ORDER BY id")
+                assert [row[0] for row in current.fetchall()] == (
+                    [56] if propagate else [12, 34, 56]
+                )
+        """,
+        action,
+        str(propagate),
     )
 
 

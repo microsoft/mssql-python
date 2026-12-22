@@ -2256,7 +2256,7 @@ FailedBindingBuffers::~FailedBindingBuffers() {
 // SqlHandle definition
 static thread_local StatementOperation* activeStatementOperation = nullptr;
 
-class RetiredStatementError : public std::runtime_error {
+class StatementStateError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
 };
@@ -2453,10 +2453,16 @@ std::unique_lock<std::mutex> SqlHandle::lockForCleanup() const {
 
 SQLHANDLE SqlHandle::get() const {
     if (_failedBindingBuffers) {
-        throw RetiredStatementError(
+        throw StatementStateError(
             "Statement is unavailable after failed binding cleanup; close the cursor");
     }
     return _handle;
+}
+
+void SqlHandle::checkArrayBindingIdle() const {
+    if (bindingParameterArray) {
+        throw StatementStateError("Statement has parameter array binding in progress");
+    }
 }
 
 void SqlHandle::retainFailedParameters(std::vector<std::shared_ptr<void>> buffers) {
@@ -2531,6 +2537,7 @@ void SqlHandle::freeChecked() {
 }
 
 SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
+    checkArrayBindingIdle();
     PERF_TIMER("SqlHandle::free");
     clearResult();
     bool pythonShuttingDown = is_python_finalizing();
@@ -2597,6 +2604,7 @@ SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
 }
 
 void SqlHandle::close_cursor() {
+    checkArrayBindingIdle();
     clearResult();
     if (is_python_finalizing()) {
         return;
@@ -2654,6 +2662,7 @@ void SqlHandle::cancel() {
 }
 
 SQLRETURN SQLResetStmt_wrap(SqlHandlePtr statementHandle) {
+    if (statementHandle) statementHandle->checkArrayBindingIdle();
     if (!statementHandle || !statementHandle->get()) {
         return SQL_INVALID_HANDLE;
     }
@@ -3028,6 +3037,7 @@ static void CheckFetchError(const SqlHandlePtr& handle, SQLRETURN ret) {
 
 // Wrap SQLExecDirect
 SQLRETURN SQLExecDirect_wrap(SqlHandlePtr StatementHandle, const std::u16string& Query) {
+    if (StatementHandle) StatementHandle->checkArrayBindingIdle();
     PERF_TIMER("SQLExecDirect_wrap");
     StatementHandle->clearResult();
     LOG("SQLExecDirect: Executing query directly - statement_handle=%p, "
@@ -3104,6 +3114,7 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
                           const std::u16string& query,
                           py::list params, const py::object& input_sizes, py::list is_stmt_prepared,
                           bool use_prepare, const py::dict& encoding_settings) {
+    if (statementHandle) statementHandle->checkArrayBindingIdle();
     PERF_TIMER("SQLExecute_wrap");
     ValidateInputSizes(input_sizes.ptr());
     if (!statementHandle || !statementHandle->get()) {
@@ -3264,6 +3275,14 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
 SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list& columnwise_params,
                              std::vector<ParamInfo>& paramInfos, size_t paramSetSize,
                              const std::string& charEncoding = "utf-8") {
+    handle.checkArrayBindingIdle();
+    struct BindingGuard {
+        SqlHandle& handle;
+        explicit BindingGuard(SqlHandle& handle) : handle(handle) {
+            handle.bindingParameterArray = true;
+        }
+        ~BindingGuard() { handle.bindingParameterArray = false; }
+    } bindingGuard(handle);
     PERF_TIMER("BindParameterArray");
     LOG("BindParameterArray: Starting column-wise array binding - "
         "param_count=%zu, param_set_size=%zu",
@@ -4079,6 +4098,7 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
                               const py::list& columnwise_params,
                               std::vector<ParamInfo>& paramInfos, py::handle paramSetSizeArg,
                               const py::dict& encodingSettings) {
+    if (statementHandle) statementHandle->checkArrayBindingIdle();
     PERF_TIMER("SQLExecuteMany_wrap");
     const size_t paramSetSize = static_cast<size_t>(
         ValidateNativeRowCountArgument(paramSetSizeArg, "Parameter set size", false));
@@ -8876,6 +8896,7 @@ py::tuple CallProcedure_wrap(SqlHandlePtr statement, const std::u16string& query
                              py::list parameters, const py::dict& encodingSettings,
                              py::list messages, const std::string& charEncoding,
                              const std::string& wcharEncoding, int charCtype) {
+    statement->checkArrayBindingIdle();
     SQLHSTMT hStmt = statement->get();
     statement->resultMetadata.clear();
     py::list values = parameters.attr("copy")().cast<py::list>();
@@ -9241,7 +9262,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
             instance.attr("ddbc_error") = py::str(error.diagnostic.ddbcErrorMsg);
             instance.attr("map_sqlstate") = py::bool_(error.mapSqlState);
             PyErr_SetObject(type.ptr(), instance.ptr());
-        } catch (const RetiredStatementError& error) {
+        } catch (const StatementStateError& error) {
             try {
                 RaiseStatementError("HY010", error.what());
             } catch (py::error_already_set& pythonError) {

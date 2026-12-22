@@ -265,6 +265,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   registering failed-reset cleanup preserves native storage and the original error.
   Array bindings also survive a failed native statement free after an error
   return, including wrapper destruction, until disconnect succeeds.
+  Reentrant execution or statement cleanup during array conversion raises
+  `ProgrammingError` without releasing in-progress parameter buffers.
 - JSON decoding errors identify the failing column without its payload.
 - Async busy-connection errors retain the public `OperationalError` classification
   with both stable and nightly Rust-core exception representations.
