@@ -36,6 +36,8 @@ EXPECTED_PLATFORMS = frozenset(
         "macosx_15_0_universal2",
     }
 )
+# cp310-abi3 wheels still load on the 3.11 floor; cp311-abi3 wins when both exist.
+ACCEPTED_PYTHON_TAGS = frozenset({"cp310", "cp311"})
 _NIGHTLY = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)\.dev([0-9]{8})")
 _WHEEL = re.compile(r"mssql_python_rs-([^-]+?)(?:-(.*))?\.whl")
 _NO_NIGHTLY = (
@@ -130,28 +132,30 @@ def select_nightly(page: str, index_url: str = DEV_INDEX) -> RuntimeSelection:
     if len(versions) != 1:
         raise ValueError(f"Ambiguous nightly version spellings: {sorted(versions)}")
     version = versions.pop()
-    hashes = {}
-    urls = {}
-    platforms = set()
+    seen = set()
+    # platform -> (python tag, filename, url, sha256)
+    preferred: dict[str, tuple[str, str, str, str]] = {}
     for _, _, tags, filename, url, fragment, yanked in selected:
-        if filename in urls:
+        if filename in seen:
             raise ValueError(f"Duplicate wheel filename in index: {filename}")
+        seen.add(filename)
         if yanked:
             raise ValueError(f"Newest nightly {version} has a yanked wheel: {filename}")
         parts = urlsplit(url)
         if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
             raise ValueError(f"Wheel download must use HTTPS without credentials: {filename}")
-        # The PR matrix's oldest interpreter is Python 3.11.
-        abi3 = re.fullmatch(r"cp3(?:10|11)-abi3-(.+)", tags)
-        if not abi3 or abi3[1] not in EXPECTED_PLATFORMS:
+        python_tag, _, platform = tags.partition("-abi3-")
+        if python_tag not in ACCEPTED_PYTHON_TAGS or platform not in EXPECTED_PLATFORMS:
             raise ValueError(f"Unexpected newest nightly wheel tags: {filename}")
-        platform = abi3[1]
         digest = parse_qs(fragment, keep_blank_values=True).get("sha256", [])
         if len(digest) != 1 or not re.fullmatch(r"[a-fA-F0-9]{64}", digest[0]):
             raise ValueError(f"Missing or invalid SHA-256 for {filename}")
-        hashes[filename] = digest[0].lower()
-        urls[filename] = url
-        platforms.add(platform)
+        current = preferred.get(platform)
+        if current is None or python_tag > current[0]:
+            preferred[platform] = (python_tag, filename, url, digest[0].lower())
+    hashes = {filename: digest for _, filename, _, digest in preferred.values()}
+    urls = {filename: url for _, filename, url, _ in preferred.values()}
+    platforms = set(preferred)
     missing = EXPECTED_PLATFORMS - platforms
     if missing:
         raise ValueError(

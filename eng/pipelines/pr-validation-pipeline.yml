@@ -1307,6 +1307,8 @@ jobs:
   strategy:
     matrix:
       Ubuntu_ARM64:
+        # Ubuntu 24.04 ships Python 3.12; 22.04's Python 3.10 cannot install
+        # mssql-python-rs nightlies, which are built as cp311-abi3.
         dockerImage: 'ubuntu:24.04'
         distroName: 'Ubuntu'
         archName: 'arm64'
