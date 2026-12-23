@@ -19,6 +19,7 @@ import pytest
 from mssql_python import Error, InterfaceError, connect
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
+from mssql_python.async_query._connection_context import build_async_connection_context
 from mssql_python.async_query._native import load_py_core
 from mssql_python.connection_string_builder import _ConnectionStringBuilder
 from mssql_python.connection_string_parser import _ConnectionStringParser
@@ -50,15 +51,15 @@ SESSION_IDENTITY = (
 
 
 def _with_options(connection_string, **options):
-    params = _ConnectionStringParser()._parse(connection_string)
+    # build() sorts keys, so collapse aliases first-wins (as connect() does) before
+    # serializing; otherwise a later Address or TLS alias could become the first.
+    params = _ConnectionStringParser._normalize_params(
+        _ConnectionStringParser()._parse(connection_string), warn_rejected=False
+    )
     for key, value in options.items():
-        canonical = _ConnectionStringParser.normalize_key(key) or key.lower()
-        params = {
-            name: kept
-            for name, kept in params.items()
-            if (_ConnectionStringParser.normalize_key(name) or name.lower()) != canonical
-        }
-        params[key.lower()] = str(value)
+        canonical = _ConnectionStringParser.normalize_key(key)
+        assert canonical, f"unknown connection option {key!r}"
+        params[canonical] = str(value)
     return _ConnectionStringBuilder(params).build()
 
 
@@ -265,6 +266,22 @@ async def test_refused_login_setup_skips_without_leaving_the_login(recovery_stri
         with _temporary_login(_RefuseGrants(login_admin), recovery_string):
             pytest.fail("setup continued after its GRANT was refused")
     assert _temporary_logins(login_admin) == before
+
+
+async def test_added_options_keep_first_alias_precedence():
+    original = (
+        "Server=localhost;Address=other.invalid;UID=user;PWD=secret;"
+        "TrustServerCertificate=yes;Trust_Server_Certificate=no"
+    )
+    combined = _with_options(original, ConnectRetryCount="3", ConnectRetryInterval="1")
+    # The borrower resolves the string for py-core; the admin session through connect().
+    borrower = build_async_connection_context(combined, 0)
+    admin = _ConnectionStringParser._normalize_params(
+        _ConnectionStringParser()._parse(combined), warn_rejected=False
+    )
+    assert (borrower["server"], borrower["trust_server_certificate"]) == ("localhost", "yes")
+    assert (admin["Server"], admin["TrustServerCertificate"]) == ("localhost", "yes")
+    assert (admin["ConnectRetryCount"], admin["ConnectRetryInterval"]) == ("3", "1")
 
 
 @pytest.mark.parametrize(
