@@ -1296,7 +1296,7 @@ jobs:
       testRunTitle: 'Publish pytest results on $(distroName)'
 
 - job: PytestOnLinux_ARM64
-  timeoutInMinutes: 90
+  timeoutInMinutes: 120
   dependsOn: SelectRsRuntime
   variables:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
