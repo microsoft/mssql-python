@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from mssql_python import Error, InterfaceError, OperationalError, connect
+from mssql_python import DatabaseError, Error, InterfaceError, OperationalError, connect
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query._connection_context import build_async_connection_context
@@ -430,8 +430,12 @@ async def test_open_transaction_is_not_recovered(recovery_string, admin):
         identity = await _identity(connection)
         _kill(admin, identity)
         await _let_client_observe_close()
-        with pytest.raises(Error):
-            await _scalar(connection, "SELECT 1")
+        cursor = connection.cursor()
+        # Recovery is configured, so the refusal comes from the open transaction.
+        with pytest.raises(
+            OperationalError, match="Connection is dead and session state does not allow recovery"
+        ):
+            await cursor.execute("SELECT 1", use_prepare=False)
         with pytest.raises(InterfaceError):
             connection.cursor()
         await connection.close()
@@ -447,8 +451,14 @@ async def test_zero_retry_count_disables_recovery(async_connection_string, admin
         identity = await _identity(connection)
         _kill(admin, identity)
         await _let_client_observe_close()
-        with pytest.raises(Error):
-            await _scalar(connection, "SELECT 1")
+        cursor = connection.cursor()
+        # No reconnect is attempted: the statement reports the lost transport (EOF, or
+        # a reset on platforms that surface one) instead of a recovery diagnostic.
+        with pytest.raises(
+            OperationalError,
+            match="Connection closed by server while reading TDS packet|IO error: ",
+        ):
+            await cursor.execute("SELECT 1", use_prepare=False)
         with pytest.raises(InterfaceError):
             connection.cursor()
         await connection.close()
@@ -462,8 +472,11 @@ async def test_failed_recovery_discards_and_releases_capacity(recovery_string, l
             _admin_execute(login_admin, f"ALTER LOGIN [{name}] DISABLE")
             _kill(login_admin, identity)
             await _let_client_observe_close()
-            with pytest.raises(Error):
-                await _scalar(connection, "SELECT 1")
+            cursor = connection.cursor()
+            # The recovery login is rejected; a non-transient login error is not retried.
+            with pytest.raises(DatabaseError, match="Login failed for user") as failure:
+                await cursor.execute("SELECT 1", use_prepare=False)
+            assert {error["number"] for error in failure.value.sql_errors} == {18470}
             with pytest.raises(InterfaceError):
                 connection.cursor()
             await connection.close()
