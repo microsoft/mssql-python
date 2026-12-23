@@ -110,6 +110,32 @@ def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
         assert "condition" not in job, "A failed selection must block all consumers"
 
 
+def test_windows_express_legs_keep_instances_and_endpoints_isolated():
+    pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
+    job = next(job for job in _pr_jobs(pipeline) if job["job"] == "pytestonwindows")
+    steps = {step["displayName"]: step for step in job["steps"] if "displayName" in step}
+    discover = steps["Resolve SQL Server test endpoint"]["powershell"]
+    provision = steps["Setup database and user for SQL Server Express"]["powershell"]
+    instances = set()
+    for version, major in (("2022", "16"), ("2025", "17")):
+        leg = job["strategy"]["matrix"][f"SQLServer{version}"]
+        install = steps[f"Install SQL Server {version} Express"]["powershell"]
+        instance = re.search(r"'INSTANCENAME=(\w+)'", install).group(1)
+        assert instance == leg["sqlVersion"]
+        assert f"'MSSQL${instance}'" in install
+        assert leg["sqlMajor"] == major
+        instances.add(instance)
+        tests = steps[f"Run tests with coverage on SQL Server {version}"]
+        assert "Server=$(sqlEndpoint);" in tests["env"]["DB_CONNECTION_STRING"]
+
+    assert len(instances) == 2 and "MSSQLSERVER" not in instances
+    assert r"lpc:.\$(sqlVersion)" in discover
+    assert "'$(sqlMajor)'" in discover
+    assert "task.setvariable variable=sqlEndpoint]" in discover
+    endpoints = re.findall(r'sqlcmd -S "([^"]+)"', provision)
+    assert endpoints and set(endpoints) == {"$(sqlEndpoint)"}
+
+
 def test_official_entry_points_keep_stable_defaults_without_nightly_resolution():
     for path in (
         PIPELINES / "build-release-package-pipeline.yml",
