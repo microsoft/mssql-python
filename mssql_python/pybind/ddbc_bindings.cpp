@@ -3283,6 +3283,7 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
     struct BindingGuard {
         SqlHandle& handle;
         explicit BindingGuard(SqlHandle& handle) : handle(handle) {
+            handle.arrayBindingAborted = false;
             handle.bindingParameterArray = true;
         }
         ~BindingGuard() { handle.bindingParameterArray = false; }
@@ -4019,7 +4020,7 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                         dataPtr, bufferLength, strLenOrIndArray);
                 });
             }
-            if (!statementLive) {
+            if (!statementLive || handle.arrayBindingAborted) {
                 throw StatementStateError("Connection was closed during parameter array binding");
             }
             if (!SQL_SUCCEEDED(rc)) {
@@ -9448,6 +9449,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     arrowTestPointers["SQLDriverConnect_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDriverConnect_ptr);
     arrowTestPointers["SQLFreeStmt_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeStmt_ptr);
     arrowTestPointers["SQLFreeHandle_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeHandle_ptr);
+    arrowTestPointers["SQLDisconnect_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDisconnect_ptr);
     m.attr("_arrow_test_pointer_addresses") = std::move(arrowTestPointers);
 #endif
 

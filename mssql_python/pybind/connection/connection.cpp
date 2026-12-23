@@ -310,7 +310,7 @@ void Connection::disconnectNoThrow() noexcept {
     }
 }
 
-bool Connection::hasActiveArrayBinding() const {
+bool Connection::abortActiveArrayBindings() const {
     std::vector<SqlHandlePtr> handles;
     {
         std::lock_guard<std::mutex> lock(_childHandlesMutex);
@@ -321,8 +321,15 @@ bool Connection::hasActiveArrayBinding() const {
         }
     }
     // Releasing the last handle can acquire the cleanup gate; do it outside the list lock.
-    return std::any_of(handles.begin(), handles.end(),
-                       [](const auto& handle) { return handle->bindingParameterArray.load(); });
+    bool aborted = false;
+    for (const auto& handle : handles) {
+        if (handle->bindingParameterArray) {
+            // Fail the binding closed even if the following disconnect fails.
+            handle->arrayBindingAborted = true;
+            aborted = true;
+        }
+    }
+    return aborted;
 }
 
 void Connection::abandonDuringFinalization() noexcept {
@@ -1075,7 +1082,7 @@ void ConnectionHandle::close(bool rollbackBeforeDisconnect) {
     if (!_conn) {
         ThrowStdException("Connection object is not initialized");
     }
-    if (_usePool && _conn->hasActiveArrayBinding()) {
+    if (_conn->abortActiveArrayBindings() && _usePool) {
         // Never pool a session whose statement is still binding parameters.
         ConnectionPoolManager::getInstance().discardConnection(_originPool, _conn);
         _conn = nullptr;

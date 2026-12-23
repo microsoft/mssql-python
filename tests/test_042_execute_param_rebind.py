@@ -914,18 +914,35 @@ def test_native_guid_array_rejects_statement_reentry(conn_str, action, propagate
     )
 
 
-@pytest.mark.parametrize("pooled", [False, True], ids=["unpooled", "pooled"])
-def test_native_guid_array_connection_close_reentry(conn_str, pooled):
+@pytest.mark.parametrize("mode", ["unpooled", "pooled", "pooled-disconnect-failure"])
+def test_native_guid_array_connection_close_reentry(conn_str, mode):
     _run_binding_subprocess(
         conn_str,
         """
+        import ctypes as ct
         import os
         import sys
         import uuid
         import pytest
         from mssql_python import connect, ddbc_bindings as ddbc, pooling, ProgrammingError
 
-        pooling(enabled=sys.argv[1] == "True")
+        mode = sys.argv[1]
+        fail_disconnect = mode == "pooled-disconnect-failure"
+        pooling(enabled=mode != "unpooled")
+        callback = ct.WINFUNCTYPE if os.name == "nt" else ct.CFUNCTYPE
+        handle_type = callback(ct.c_short, ct.c_void_p)
+        disconnects, executions = [], []
+
+        @handle_type
+        def disconnect(dbc):
+            disconnects.append(dbc)
+            return -1  # SQL_ERROR
+
+        @handle_type
+        def execute(stmt):
+            executions.append(stmt)
+            return real_execute(stmt)
+
         identifier = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
         int_info = ddbc.ParamInfo()
         int_info.paramCType = int_info.paramSQLType = 4
@@ -958,21 +975,36 @@ def test_native_guid_array_connection_close_reentry(conn_str, pooled):
         current = connection.cursor()
         current.execute("CREATE TABLE #guid_close (id INT, value UNIQUEIDENTIFIER)")
         statement = current.hstmt
-        with pytest.raises(ProgrammingError, match="closed during parameter array binding"):
-            ddbc.SQLExecuteMany(
-                statement,
-                "INSERT INTO #guid_close VALUES (?, ?)",
-                [[12, 34], [identifier, ClosingUUID(int=0)]],
-                [int_info, guid_info],
-                2,
-                {},
-            )
+        pointers = {
+            name: ct.c_void_p.from_address(ddbc.module._arrow_test_pointer_addresses[name])
+            for name in ("SQLDisconnect_ptr", "SQLExecute_ptr")
+        }
+        originals = {name: pointer.value for name, pointer in pointers.items()}
+        real_execute = handle_type(originals["SQLExecute_ptr"])
+        try:
+            pointers["SQLExecute_ptr"].value = ct.cast(execute, ct.c_void_p).value
+            if fail_disconnect:
+                pointers["SQLDisconnect_ptr"].value = ct.cast(disconnect, ct.c_void_p).value
+            with pytest.raises(ProgrammingError, match="closed during parameter array binding"):
+                ddbc.SQLExecuteMany(
+                    statement,
+                    "INSERT INTO #guid_close VALUES (?, ?)",
+                    [[12, 34], [identifier, ClosingUUID(int=0)]],
+                    [int_info, guid_info],
+                    2,
+                    {},
+                )
+        finally:
+            for name, value in originals.items():
+                pointers[name].value = value
+        assert executions == [], "Closing the connection must not execute the in-flight batch"
+        assert bool(disconnects) == fail_disconnect
         assert all(not owner() for owner in owners), "Failed binding retained arrays"
         # A pooled close must discard, not reuse, a session that was still binding.
         with connect(os.environ["DB_CONNECTION_STRING"]) as fresh:
             assert physical_connection_id(fresh) != closed_id
         """,
-        str(pooled),
+        mode,
     )
 
 

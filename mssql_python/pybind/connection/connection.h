@@ -53,7 +53,8 @@ class Connection {
     bool isAlive() const;
     bool reset(unsigned int timeoutSeconds, bool autocommit = true);
     void prepareForPool();
-    bool hasActiveArrayBinding() const;
+    // Fails in-progress parameter array bindings; returns whether any existed.
+    bool abortActiveArrayBindings() const;
     void updateLastUsed();
     std::chrono::steady_clock::time_point lastUsed() const;
     void setPoolOrigin(uint64_t pool_id, uint64_t generation) {
