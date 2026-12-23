@@ -2510,8 +2510,9 @@ void SqlHandle::markImplicitlyFreed() {
     retainedDaeBindings.reset();
     paramsBound = false;
     boundParamSignature.clear();
-    // An in-progress array binding still writes these buffers. It detects the
-    // invalidation before its next native call; free() releases them afterward.
+    // An in-progress array binding still writes these buffers. Conversion
+    // callbacks run before each guarded bind, which detects the invalidation;
+    // BindParameterArray's exception cleanup then releases them.
     if (!bindingParameterArray) {
         boundParamBuffers.clear();
         arrayBindingRetention.reset();

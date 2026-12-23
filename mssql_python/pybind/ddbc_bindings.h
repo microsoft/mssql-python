@@ -439,18 +439,21 @@ class SqlHandle {
     // boundParamBuffers: buffers the bound APD records point at. Kept alive
     //   until they are rebound, reset or the statement is freed (the member
     //   outlives SQLFreeHandle in ~SqlHandle), so the APD never references
-    //   freed memory between executions. If a reset or statement free fails,
-    //   ownership moves to _failedBindingBuffers (and, if the wrapper is
-    //   dropped, the connection's failedBindingBuffers) until native cleanup
-    //   succeeds.
+    //   freed memory between executions. When an array binding's exception-
+    //   cleanup reset fails, a statement free fails with array binding storage,
+    //   or SQLExecute_wrap's exception cleanup fails both reset and free, they
+    //   move into _failedBindingBuffers (registered with the connection
+    //   immediately) until native cleanup succeeds. Other failed resets, such
+    //   as the pre-bind reset, leave them here.
     // bindingParameterArray: set while BindParameterArray runs Python
     //   conversion callbacks; same-statement execute/free are rejected and
-    //   parent cleanup defers releasing these buffers.
+    //   parent cleanup defers releasing these buffers to BindParameterArray's
+    //   exception cleanup.
     // arrayBindingRetention: preallocated before the first array bind so a
-    //   failed reset can transfer ownership without allocating.
+    //   failed reset or free can transfer ownership without allocating.
     bool paramsBound = false;
     std::atomic<bool> bindingParameterArray{false};  // Read by GIL-less parent cleanup.
-    // Set by connection close during array binding; the next bind then fails.
+    // Set by connection close during array binding; the next guarded-bind check fails.
     std::atomic<bool> arrayBindingAborted{false};
     std::vector<ParamBindSignature> boundParamSignature;
     std::vector<std::shared_ptr<void>> boundParamBuffers;
