@@ -348,6 +348,18 @@ class SqlHandle {
     // unavailable.
     void cancel();
     bool isImplicitlyFreed() const { return _implicitly_freed; }
+    // Runs call under the parent cleanup gate unless parent cleanup already freed
+    // this statement, so disconnect cannot free it during the call. Release the
+    // GIL first.
+    template <typename Call>
+    bool runIfNotImplicitlyFreed(Call&& call) {
+        auto cleanupLock = lockForCleanup();
+        if (_implicitly_freed || (_cleanupState && _cleanupState->disconnected)) {
+            return false;
+        }
+        call();
+        return true;
+    }
     void retainFailedParameters(std::vector<std::shared_ptr<void>> buffers);
     void retainFailedBindings(std::shared_ptr<FailedBindingBuffers> buffers);
     bool cleanupFailed() const { return _cleanupState && _cleanupState->childFreeFailed; }
@@ -429,7 +441,7 @@ class SqlHandle {
     //   outlives SQLFreeHandle in ~SqlHandle), so the APD never references
     //   freed memory between executions.
     bool paramsBound = false;
-    bool bindingParameterArray = false;
+    std::atomic<bool> bindingParameterArray{false};  // Read by GIL-less parent cleanup.
     std::vector<ParamBindSignature> boundParamSignature;
     std::vector<std::shared_ptr<void>> boundParamBuffers;
     std::shared_ptr<FailedBindingBuffers> arrayBindingRetention;
@@ -451,7 +463,7 @@ class SqlHandle {
     void registerFailedBindings();
     SQLSMALLINT _type;
     SQLHANDLE _handle;
-    bool _implicitly_freed = false;  // Tracks if handle was freed by parent
+    std::atomic<bool> _implicitly_freed{false};  // Tracks if handle was freed by parent
     std::shared_ptr<ConnectionCleanupState> _cleanupState;
     // Native parameter or fetch storage left installed after failed cleanup.
     // The connection also retains this native storage if the wrapper is dropped.

@@ -2510,8 +2510,12 @@ void SqlHandle::markImplicitlyFreed() {
     retainedDaeBindings.reset();
     paramsBound = false;
     boundParamSignature.clear();
-    boundParamBuffers.clear();
-    arrayBindingRetention.reset();
+    // An in-progress array binding still writes these buffers. It detects the
+    // invalidation before its next native call; free() releases them afterward.
+    if (!bindingParameterArray) {
+        boundParamBuffers.clear();
+        arrayBindingRetention.reset();
+    }
     boundParamAddresses.clear();
     boundParamEncoding.clear();
 }
@@ -3998,15 +4002,25 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
             LOG("BindParameterArray: Calling SQLBindParameter - "
                 "param_index=%d, buffer_length=%lld",
                 paramIndex, static_cast<long long>(bufferLength));
-            RETCODE rc;
+            RETCODE rc = SQL_ERROR;
+            bool statementLive;
             {
                 PERF_TIMER("BindParameterArray::SQLBindParameter_call");
-                rc = SQLBindParameter_ptr(hStmt, static_cast<SQLUSMALLINT>(paramIndex + 1),
-                                         static_cast<SQLUSMALLINT>(info.inputOutputType),
-                                         static_cast<SQLSMALLINT>(info.paramCType),
-                                         static_cast<SQLSMALLINT>(info.paramSQLType),
-                                         info.paramSQLType == SQL_SS_JSON ? 0 : info.columnSize,
-                                         info.decimalDigits, dataPtr, bufferLength, strLenOrIndArray);
+                // Python conversion callbacks can close the parent connection,
+                // which frees hStmt. Bind only while disconnect is locked out.
+                py::gil_scoped_release release;
+                statementLive = handle.runIfNotImplicitlyFreed([&] {
+                    rc = SQLBindParameter_ptr(
+                        hStmt, static_cast<SQLUSMALLINT>(paramIndex + 1),
+                        static_cast<SQLUSMALLINT>(info.inputOutputType),
+                        static_cast<SQLSMALLINT>(info.paramCType),
+                        static_cast<SQLSMALLINT>(info.paramSQLType),
+                        info.paramSQLType == SQL_SS_JSON ? 0 : info.columnSize, info.decimalDigits,
+                        dataPtr, bufferLength, strLenOrIndArray);
+                });
+            }
+            if (!statementLive) {
+                throw StatementStateError("Connection was closed during parameter array binding");
             }
             if (!SQL_SUCCEEDED(rc)) {
                 LOG("BindParameterArray: SQLBindParameter failed - "
@@ -4017,7 +4031,19 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
             }
         }
     } catch (...) {
-        if (!SQL_SUCCEEDED(ResetParamBindings(handle, hStmt))) {
+        SQLRETURN resetRc = SQL_SUCCESS;
+        bool statementLive;
+        {
+            py::gil_scoped_release release;
+            statementLive = handle.runIfNotImplicitlyFreed(
+                [&] { resetRc = ResetParamBindings(handle, hStmt); });
+        }
+        if (!statementLive) {
+            // Parent cleanup freed hStmt and its bindings; nothing references the buffers.
+            handle.paramsBound = false;
+            handle.boundParamBuffers.clear();
+            handle.arrayBindingRetention.reset();
+        } else if (!SQL_SUCCEEDED(resetRc)) {
             retention->adopt(tempBuffers);
             std::fputs("mssql-python: failed to reset array parameter bindings; retaining storage\n",
                        stderr);

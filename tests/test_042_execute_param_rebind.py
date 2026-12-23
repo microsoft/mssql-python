@@ -914,6 +914,68 @@ def test_native_guid_array_rejects_statement_reentry(conn_str, action, propagate
     )
 
 
+@pytest.mark.parametrize("pooled", [False, True], ids=["unpooled", "pooled"])
+def test_native_guid_array_connection_close_reentry(conn_str, pooled):
+    _run_binding_subprocess(
+        conn_str,
+        """
+        import os
+        import sys
+        import uuid
+        import pytest
+        from mssql_python import connect, ddbc_bindings as ddbc, pooling, ProgrammingError
+
+        pooling(enabled=sys.argv[1] == "True")
+        identifier = uuid.UUID("12345678-9abc-def0-1234-56789abcdef0")
+        int_info = ddbc.ParamInfo()
+        int_info.paramCType = int_info.paramSQLType = 4
+        int_info.inputOutputType = 1
+        int_info.columnSize = 10
+        guid_info = ddbc.ParamInfo()
+        guid_info.paramCType = guid_info.paramSQLType = -11
+        guid_info.inputOutputType = 1
+        guid_info.columnSize = 36
+        owners = []
+
+        def physical_connection_id(connection):
+            with connection.cursor() as probe:
+                probe.execute(
+                    "SELECT connection_id FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+                )
+                return probe.fetchone()[0]
+
+        class ClosingUUID(uuid.UUID):
+            @property
+            def bytes_le(self):
+                owners.extend(ddbc.module._test_bound_binding_storage(statement))
+                connection.close()
+                assert len(owners) == 4
+                assert all(owner() for owner in owners), "Close released in-progress arrays"
+                return identifier.bytes_le
+
+        connection = connect(os.environ["DB_CONNECTION_STRING"])
+        closed_id = physical_connection_id(connection)
+        current = connection.cursor()
+        current.execute("CREATE TABLE #guid_close (id INT, value UNIQUEIDENTIFIER)")
+        statement = current.hstmt
+        with pytest.raises(ProgrammingError, match="closed during parameter array binding"):
+            ddbc.SQLExecuteMany(
+                statement,
+                "INSERT INTO #guid_close VALUES (?, ?)",
+                [[12, 34], [identifier, ClosingUUID(int=0)]],
+                [int_info, guid_info],
+                2,
+                {},
+            )
+        assert all(not owner() for owner in owners), "Failed binding retained arrays"
+        # A pooled close must discard, not reuse, a session that was still binding.
+        with connect(os.environ["DB_CONNECTION_STRING"]) as fresh:
+            assert physical_connection_id(fresh) != closed_id
+        """,
+        str(pooled),
+    )
+
+
 def test_native_binding_reuse_narrow_codec_lengths(conn_str):
     _run_binding_subprocess(
         conn_str,
