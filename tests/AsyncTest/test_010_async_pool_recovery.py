@@ -16,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 
-from mssql_python import Error, InterfaceError, connect
+from mssql_python import Error, InterfaceError, OperationalError, connect
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query._connection_context import build_async_connection_context
@@ -514,29 +514,37 @@ async def test_recovery_and_execution_share_the_query_timeout(
             _kill(login_admin, identity)
             await _let_client_observe_close()
             connection.timeout = 2
+            cursor = connection.cursor()
             started = time.monotonic()
-            with pytest.raises(Error):
-                await _scalar(connection, "SELECT 1")
+            # The deadline expires during recovery, so the diagnostic is the recovery
+            # timeout rather than a login, I/O or exhausted-retry failure.
+            with pytest.raises(
+                OperationalError, match="Insufficient time to complete session recovery"
+            ):
+                await cursor.execute("SELECT 1", use_prepare=False)
             assert time.monotonic() - started < 4
             with pytest.raises(InterfaceError):
                 connection.cursor()
             await asyncio.wait_for(connection.close(), 10)
 
 
-async def test_implicit_begin_recovery_consumes_the_statement_timeout(recovery_string, login_admin):
+@pytest.mark.parametrize("autocommit", (True, False))
+async def test_recovery_consumes_the_statement_timeout(recovery_string, login_admin, autocommit):
     with _temporary_login(login_admin, recovery_string) as (name, login_string):
         async with _borrowing() as borrow:
-            connection = await borrow(login_string, autocommit=False)
+            connection = await borrow(login_string, autocommit=autocommit)
             identity = await _identity(connection)
-            await connection.commit()
+            if not autocommit:
+                await connection.commit()
             _slow_later_logins(login_admin, name, 2)
             _kill(login_admin, identity)
             await _let_client_observe_close()
             connection.timeout = 4
             cursor = connection.cursor()
             started = time.monotonic()
-            # Recovery during the implicit BEGIN leaves under two seconds for the statement.
-            with pytest.raises(Error, match="(?i)timeout"):
+            # Recovery, before the statement or during the implicit BEGIN, leaves under
+            # two seconds of the four second budget for the three second statement.
+            with pytest.raises(OperationalError, match="Query timeout expired"):
                 await cursor.execute("WAITFOR DELAY '00:00:03'", use_prepare=False)
             assert time.monotonic() - started < 5.5
             await cursor.close()
