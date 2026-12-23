@@ -200,9 +200,10 @@ The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
 
 Managed identity can opt into the internal `_AsyncPool` only when the installed
-native `mssql-python-rs` runtime exposes pooled managed identity support. The
-committed `0.5.0` native pin does not include that support, so pinned release
-validation continues to skip this path.
+native `mssql-python-rs` runtime exposes pooled managed identity support.
+System-assigned identity also requires the native async pool auth contract v2.
+The committed `0.6.0` native pin exposes both, so pinned release validation runs
+the pooled managed identity tests.
 
 For user-assigned identity, supply:
 

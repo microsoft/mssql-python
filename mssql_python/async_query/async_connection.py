@@ -143,8 +143,9 @@ class _AsyncConnection:
         ``managed_identity_tenant`` is the trusted tenant. Set ``UID`` to the
         client ID for user-assigned identity. Omit ``UID`` for system-assigned
         identity and pass its trusted current ARM ``principalId`` in
-        ``managed_identity_principal_id``. The committed ``0.5.0`` native pin
-        predates this support. The tenant and principal arguments apply only to
+        ``managed_identity_principal_id``; this requires the native async pool
+        auth contract v2, which the committed ``0.6.0`` native pin exposes. The
+        tenant and principal arguments apply only to
         pooled connections; direct managed identity connections need neither.
         Other Entra modes remain unpooled and are rejected when a pool is
         supplied.

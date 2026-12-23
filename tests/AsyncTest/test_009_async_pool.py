@@ -199,23 +199,38 @@ async def test_pooled_connect_forwards_system_identity_binding():
     )
 
 
+_MISSING = object()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("auth_version", "principal_id", "error"),
     (
         (1, "31111111-2222-3333-4444-555555555555", "auth contract v2"),
+        (_MISSING, "31111111-2222-3333-4444-555555555555", "auth contract v2"),
+        (None, "31111111-2222-3333-4444-555555555555", "auth contract v2"),
+        (2.0, "31111111-2222-3333-4444-555555555555", "auth contract v2"),
+        ("2", "31111111-2222-3333-4444-555555555555", "auth contract v2"),
+        (True, "31111111-2222-3333-4444-555555555555", "auth contract v2"),
         (2, None, "managed_identity_principal_id"),
     ),
-    ids=("v1-contract", "missing-principal"),
+    ids=(
+        "v1-contract",
+        "missing-marker",
+        "none-marker",
+        "float-marker",
+        "string-marker",
+        "bool-marker",
+        "missing-principal",
+    ),
 )
 async def test_pooled_system_identity_rejects_incomplete_native_binding(
     auth_version, principal_id, error
 ):
     native_connect = AsyncMock()
-    backend = SimpleNamespace(
-        _ASYNC_POOL_AUTH_VERSION=auth_version,
-        PyAsyncConnection=SimpleNamespace(connect=native_connect),
-    )
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+    if auth_version is not _MISSING:
+        backend._ASYNC_POOL_AUTH_VERSION = auth_version
     pool = object.__new__(_AsyncPool)
     pool._native_pool = FakeNativePool()
     pool._acquire_timeout = 10.0
