@@ -6,15 +6,16 @@ cleanup and the canonical pool key; this module only binds that pool to the
 Python connection-string API.
 
 Scope:
-    SQL-password authentication and explicit user-assigned managed identity are
-    pooled. Managed identity needs ``Authentication=ActiveDirectoryMSI``, the
-    identity's client ID in ``UID`` and the trusted tenant passed as
-    ``managed_identity_tenant``; the server's authority must match that tenant
-    before any credential is used, and each physical login acquires its own
-    token. Trusted_Connection=Yes, other Entra modes (including system-assigned
-    managed identity) and ``token_provider`` are rejected with ``InterfaceError``
-    before any I/O. ``mssql_python.pooling(...)`` controls only the sync pool,
-    and this pool does not change sync behavior.
+    SQL-password authentication, explicit user-assigned managed identity and
+    client-secret service principal authentication are pooled. Entra modes need
+    a trusted concrete tenant passed as ``entra_tenant``; the server's authority
+    must match it before credential construction. ``managed_identity_tenant``
+    remains a managed-identity-only compatibility alias. Each physical login
+    acquires its own token. Certificate credentials, Trusted_Connection=Yes,
+    other Entra modes (including system-assigned managed identity) and
+    ``token_provider`` are rejected with ``InterfaceError`` before any I/O.
+    ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
+    not change sync behavior.
 
 Recovery:
     With a native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION``, a borrowed
@@ -31,10 +32,12 @@ Recovery:
     or is interrupted, the connection becomes unusable (``InterfaceError``) and
     ``close()`` discards it, releasing its slot. The query timeout covers
     recovery and execution together, and cancellation stops recovery and raises
-    ``CancelledError``. Managed identity recovery acquires its token through a
-    new credential on the caller's event loop. Pooling runtimes without that
-    attribute reject a nonzero ConnectRetryCount and treat an omitted one as
-    zero.
+    ``CancelledError``. Managed identity and service principal recovery acquire
+    their token through a new credential on the caller's event loop, so a
+    service principal's client secret is retained for the borrow while recovery
+    is enabled; ConnectRetryCount=0 keeps it only for the connect call. Pooling
+    runtimes without that attribute reject a nonzero ConnectRetryCount and treat
+    an omitted one as zero.
 
 Ownership:
     Create the pool inside a running event loop. It is bound to that loop and to
@@ -55,11 +58,12 @@ Configuration:
 
 Keys:
     Connections are reused only between requests whose effective settings
-    match: endpoint, database, SQL login and password or managed identity
-    client ID and tenant, application name and intent, TLS and certificate
-    settings, packet size, keep-alive, IP preference, login timeout and
-    recovery settings. Autocommit and
-    ``isolation_level`` are reapplied to each checkout and do not partition.
+    match: endpoint, database, SQL login and password or Entra tenant, auth
+    mode, normalized client ID and credential fingerprint, application name and
+    intent, TLS and certificate settings, packet size, keep-alive, IP
+    preference, login timeout and recovery settings. Rotating a client secret
+    selects a different physical session. Autocommit and ``isolation_level`` are
+    reapplied to each checkout and do not partition.
 
 Connect:
     ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
