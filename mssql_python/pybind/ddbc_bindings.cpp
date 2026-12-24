@@ -2437,7 +2437,7 @@ SqlHandle::SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle,
 
 SqlHandle::~SqlHandle() {
     if (_handle) {
-        free();
+        freeHandleUnchecked(nullptr);
     }
     if (_type == SQL_HANDLE_STMT && _cleanupState) {
         --_cleanupState->childStatementCount;
@@ -2543,6 +2543,10 @@ void SqlHandle::freeChecked() {
 
 SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
     checkArrayBindingIdle();
+    return freeHandleUnchecked(error);
+}
+
+SQLRETURN SqlHandle::freeHandleUnchecked(ErrorInfo* error) {
     PERF_TIMER("SqlHandle::free");
     clearResult();
     bool pythonShuttingDown = is_python_finalizing();

@@ -474,6 +474,9 @@ class SqlHandle {
     // The caller must release the GIL before waiting for native cleanup.
     std::unique_lock<std::mutex> lockForCleanup() const;
     void registerFailedBindings();
+    // Skips the array-binding check so the noexcept destructor cannot throw;
+    // no binding can be in progress once the last owner is gone.
+    SQLRETURN freeHandleUnchecked(ErrorInfo* error);
     SQLSMALLINT _type;
     SQLHANDLE _handle;
     std::atomic<bool> _implicitly_freed{false};  // Tracks if handle was freed by parent

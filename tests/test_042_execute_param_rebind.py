@@ -802,6 +802,7 @@ def test_native_array_return_failure_retains_bindings_and_diagnostics(conn_str, 
         "reset",
         "close",
         "free",
+        "free-unchecked",
     ],
 )
 @pytest.mark.parametrize("propagate", [False, True], ids=["caught", "propagated"])
@@ -855,6 +856,8 @@ def test_native_guid_array_rejects_statement_reentry(conn_str, action, propagate
                         ddbc.DDBCSQLResetStmt(statement)
                     elif action == "close":
                         statement._close_cursor()
+                    elif action == "free-unchecked":
+                        statement.free()
                     else:
                         statement._free_checked()
                 assert all(owner() for owner in owners), "Reentry released in-progress arrays"
