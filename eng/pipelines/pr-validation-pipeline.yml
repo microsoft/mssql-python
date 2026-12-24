@@ -2,6 +2,7 @@ name: pr-validation-pipeline
 
 # Trigger the pipeline on merge to main branch
 trigger:
+  batch: true
   branches:
     include:
       - main
