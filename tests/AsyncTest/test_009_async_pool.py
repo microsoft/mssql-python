@@ -47,6 +47,22 @@ def _native_pools_managed_identity():
     return "managed_identity_tenant" in (getattr(connect, "__text_signature__", None) or "")
 
 
+def _native_pools_entra_tenant():
+    try:
+        connect = load_py_core().PyAsyncConnection.connect
+    except ImportError:
+        return False
+    return "entra_tenant" in (getattr(connect, "__text_signature__", None) or "")
+
+
+def _native_pools_token_provider():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_TOKEN_PROVIDER_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
 # PR validation runs the latest native nightly; released runtimes before the
 # native pool skip these until the dependency pin moves forward.
 requires_native_pool = pytest.mark.skipif(
@@ -56,6 +72,12 @@ requires_native_pool = pytest.mark.skipif(
 requires_pooled_identity = pytest.mark.skipif(
     not _native_pools_managed_identity(),
     reason="installed mssql-python-rs predates pooled managed identity",
+)
+# token_provider was already a native connect argument, so pooled support is
+# advertised by a module attribute rather than a signature change.
+requires_pooled_token_provider = pytest.mark.skipif(
+    not _native_pools_token_provider(),
+    reason="installed mssql-python-rs predates pooled token providers",
 )
 
 
@@ -1438,6 +1460,10 @@ async def test_disable_discards_idle_and_reenable_resumes_reuse(async_connection
 
 @pytest.mark.asyncio
 @requires_native_pool
+@pytest.mark.skipif(
+    _native_pools_token_provider(),
+    reason="installed mssql-python-rs pools token providers",
+)
 async def test_pool_rejects_token_provider_before_io():
     class Provider:
         async def get_token(self, scope):
@@ -1452,6 +1478,99 @@ async def test_pool_rejects_token_provider_before_io():
                 token_provider=Provider(),
             )
     finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+@requires_pooled_token_provider
+@pytest.mark.parametrize("disabled", (False, True), ids=("enabled", "disabled"))
+@pytest.mark.parametrize(
+    ("options", "arguments"),
+    (
+        (";Authentication=ActiveDirectoryMSI;UID=11111111-2222-3333-4444-555555555555", {}),
+        (";Authentication=ActiveDirectoryDefault", {}),
+        (";Authentication=ActiveDirectoryServicePrincipal;UID=client;PWD=pass", {}),
+        (";Authentication=SqlPassword", {}),
+        (";UID=user;PWD=pass", {}),
+        (";UID=user", {}),
+        (";PWD=pass", {}),
+        (";Trusted_Connection=Yes", {}),
+        (";ConnectRetryCount=1", {}),
+        ("", {"managed_identity_tenant": "test-tenant"}),
+        pytest.param(
+            "",
+            {"entra_tenant": "test-tenant"},
+            marks=pytest.mark.skipif(
+                not _native_pools_entra_tenant(),
+                reason="installed mssql-python-rs predates entra_tenant",
+            ),
+        ),
+    ),
+    ids=(
+        "managed-identity",
+        "default",
+        "service-principal",
+        "sql-password-mode",
+        "sql-login",
+        "uid",
+        "pwd",
+        "trusted",
+        "retry-count",
+        "managed-identity-tenant",
+        "entra-tenant",
+    ),
+)
+async def test_pooled_token_provider_rejects_invalid_combinations_before_io(
+    monkeypatch, options, arguments, disabled
+):
+    constructed = Mock(side_effect=AssertionError("credential construction reached"))
+    aio = ModuleType("azure.identity.aio")
+    for name in (
+        "DefaultAzureCredential",
+        "ManagedIdentityCredential",
+        "ClientSecretCredential",
+    ):
+        setattr(aio, name, constructed)
+    monkeypatch.setitem(sys.modules, "azure.identity.aio", aio)
+
+    loopback = "127.0.0.1"  # DevSkim: ignore DS162092 - loopback-only preflight probe
+    listener = socket.socket()
+    listener.setblocking(False)
+    listener.bind((loopback, 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
+    if disabled:
+        pool.disable()
+
+    class ForbiddenProvider:
+        def get_token(self, _scope):
+            pytest.fail("token provider reached")
+
+        async def close(self):
+            pytest.fail("caller-owned token provider closed")
+
+    try:
+        with pytest.raises(InterfaceError):
+            await _AsyncConnection.connect(
+                f"Server={loopback},{port};Database=master{options}",
+                pool=pool,
+                token_provider=ForbiddenProvider(),
+                **arguments,
+            )
+        try:
+            connected, _ = await asyncio.wait_for(
+                asyncio.get_running_loop().sock_accept(listener),
+                timeout=0.25,
+            )
+        except asyncio.TimeoutError:
+            pass
+        else:
+            connected.close()
+            pytest.fail("invalid pooled token provider configuration opened a socket")
+        constructed.assert_not_called()
+    finally:
+        listener.close()
         await pool.aclose()
 
 
