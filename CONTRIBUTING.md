@@ -46,7 +46,12 @@ the installer never falls back to another version. Cross-architecture Windows
 builds validate the target wheel without installing it into the host Python.
 
 The GitHub PR-validation checks run in Azure DevOps using
-`eng/pipelines/pr-validation-pipeline.yml`. This validation pipeline (including
+`eng/pipelines/pr-validation-pipeline.yml`. Its Linux and Windows jobs run on the
+custom 1ES pool (`Python-1ES-pool`, images `PYTHON-1ES-UB2404` and
+`PYTHON-1ES-MMS2022`); macOS jobs stay on Microsoft-hosted `macos-latest` because
+1ES hosted pools have no macOS images. The daily ODBC validation and OneBranch
+Linux release-build, Conda, and artifact consolidation jobs also use the 1ES
+Ubuntu image. This PR validation pipeline (including
 its main-branch CI runs) defaults to the latest published nightly from the Azure
 Python feed, not the stable PyPI pin. It resolves the version once before the
 matrix and passes that exact version to every build/test job. The
@@ -57,7 +62,12 @@ Nightlies use `X.Y.Z.devYYYYMMDD`; per-merge development builds append a build I
 and are not selected automatically. Selection requires all nine platform wheels
 for the newest nightly, with valid SHA-256 links and no yanked files. Missing or
 incomplete publication fails validation rather than falling back to an older
-nightly or a stable release. Feed contents establish wheel publication, not
+nightly or a stable release. The PR selector accepts `cp310-abi3` and `cp311-abi3`
+wheels, compatible with the matrix's oldest interpreter, Python 3.11; release
+packaging and its Python compatibility requirements are unchanged.
+The Ubuntu ARM64 PR lane uses Ubuntu 24.04's Python 3.12, while Debian ARM64
+retains Python 3.11.
+Feed contents establish wheel publication, not
 the overall status or source commit of the producer's Azure build.
 
 Azure build/test pipelines expose the explicit selection as `rsVersionOverride`.
