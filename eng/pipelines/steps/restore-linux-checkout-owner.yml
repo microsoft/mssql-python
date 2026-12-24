@@ -1,0 +1,18 @@
+parameters:
+  - name: cleanup
+    type: boolean
+    default: false
+
+steps:
+  - bash: |
+      set -euo pipefail
+      if [[ -d "$CHECKOUT_DIR" && ! -L "$CHECKOUT_DIR" ]]; then
+        sudo -n find -P "$CHECKOUT_DIR" -xdev -uid 0 \
+          -exec chown --no-dereference -- "$(id -u):$(id -g)" {} +
+      fi
+    displayName: 'Restore agent ownership of container-generated checkout files'
+    workingDirectory: $(Agent.BuildDirectory)
+    ${{ if parameters.cleanup }}:
+      condition: always()
+    env:
+      CHECKOUT_DIR: $(Build.SourcesDirectory)
