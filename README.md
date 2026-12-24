@@ -436,14 +436,16 @@ and create a new one.
 |---|---|---|
 | SQL password (`UID`/`PWD`, `Authentication=SqlPassword`) | Accepted | Accepted |
 | `Trusted_Connection=Yes` | Accepted | Rejected (`InterfaceError`) |
-| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, user-assigned (client ID in `UID`, plus `managed_identity_tenant` or `entra_tenant`) | Accepted | Accepted when the native runtime exposes `managed_identity_tenant` (0.6.0 does) |
+| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, user-assigned (client ID in `UID`) | Accepted | Accepted with `managed_identity_tenant`, which 0.6.0 exposes; `entra_tenant` instead needs a newer native runtime (0.6.0 raises `NotSupportedError`) |
 | `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, system-assigned (no `UID`) | Accepted | Rejected (`InterfaceError`) |
-| `ActiveDirectoryServicePrincipal` with client secret (plus `entra_tenant`) | Accepted | Accepted only with a native runtime that exposes `entra_tenant`; 0.6.0 does not, so it raises `NotSupportedError` |
+| `ActiveDirectoryServicePrincipal` with client secret | Accepted | Requires `entra_tenant`, which needs a newer native runtime than 0.6.0 (0.6.0 raises `NotSupportedError`) |
 | `ActiveDirectoryDefault` | Accepted | Rejected (`InterfaceError`) |
 | `token_provider` (caller-owned async credential) | Accepted | Rejected (`InterfaceError`) |
 | Other `Authentication` values (for example `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, `ActiveDirectoryInteractive`) | Rejected (`NotSupportedError`) | Rejected (`NotSupportedError`) |
 
-Pooled connections also reject a nonzero `ConnectRetryCount` (omitted is treated as
+The tenant keywords (`managed_identity_tenant`, `entra_tenant`) apply only to pooled
+connects; a direct connect that passes one is rejected rather than ignored. Pooled
+connections also reject a nonzero `ConnectRetryCount` (omitted is treated as
 zero). "Accepted" means the code admits the request; it is not a support claim. In this
 repository, pooled SQL password authentication has live tests against SQL Server, and
 pooled managed identity and service principal paths have only mocked or loopback tests.

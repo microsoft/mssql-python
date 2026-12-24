@@ -271,7 +271,15 @@ async def test_public_names_reuse_a_pooled_connection(conn_str):
                         "WHERE session_id = @@SPID AND parent_connection_id IS NULL"
                     )
                     connection_ids.append((await cursor.fetchone())[0])
+                except Exception as error:
+                    if "permission" not in str(error).lower():
+                        raise
+                    permission_denied = True
+                else:
+                    permission_denied = False
                 finally:
                     await cursor.close()
+            if permission_denied:
+                pytest.skip("requires VIEW SERVER STATE to read sys.dm_exec_connections")
 
     assert connection_ids[0] == connection_ids[1]
