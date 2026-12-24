@@ -224,6 +224,12 @@ Pooled system-assigned identity also needs a native runtime that implements asyn
 pool auth contract v2. With an earlier runtime, or without
 `managed_identity_principal_id`, the connect fails before network I/O.
 
+Pooled system-assigned identity is currently scoped to Linux, the only platform
+with live qualification so far. On other platforms a pooled system-assigned
+connect fails closed with `InterfaceError` before any native call until their
+live qualification exists. Direct, unpooled system-assigned connections and
+pooled user-assigned identity are unaffected on every platform.
+
 For service principal authentication, supply
 `Authentication=ActiveDirectoryServicePrincipal`, the client UUID in `UID`,
 the client secret in `PWD`, the trusted tenant in `entra_tenant`, and the pool.

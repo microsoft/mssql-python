@@ -8,6 +8,7 @@ Warning:
 
 import asyncio
 import math
+import sys
 import time
 from collections.abc import Awaitable
 from contextlib import suppress
@@ -145,7 +146,11 @@ class _AsyncConnection:
         for system-assigned identity and pass its trusted current ARM
         ``principalId`` in ``managed_identity_principal_id``; this requires the
         native async pool auth contract v2, which the committed ``0.6.0`` native
-        pin exposes. A native runtime exposing ``entra_tenant`` also accepts
+        pin exposes. Pooled system-assigned identity is only qualified on Linux
+        so far; other platforms fail closed with ``InterfaceError`` before any
+        native call until their live qualification exists. Direct
+        system-assigned connections and pooled user-assigned identity are
+        unaffected. A native runtime exposing ``entra_tenant`` also accepts
         client-secret service principal authentication; the committed ``0.6.0``
         native pin predates it. ``managed_identity_tenant`` remains a
         managed-identity-only compatibility alias. Tenant inputs cannot be
@@ -222,6 +227,13 @@ class _AsyncConnection:
                         "Async operation failed",
                         "pooled system-assigned managed identity requires native "
                         "async pool auth contract v2",
+                    )
+                if not sys.platform.startswith("linux"):
+                    raise InterfaceError(
+                        "Async operation failed",
+                        "pooled system-assigned managed identity is only qualified on "
+                        "Linux so far; use a direct connection or user-assigned identity "
+                        "on this platform",
                     )
             native_options: dict[str, Any] = {"token_provider": token_provider}
             deadline: float | None = None

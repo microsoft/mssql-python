@@ -453,6 +453,13 @@ requires_pooled_system_identity = pytest.mark.skipif(
     reason="installed mssql-python-rs predates pooled system-assigned managed identity",
 )
 
+
+@pytest.fixture
+def linux_platform(monkeypatch):
+    # Pooled system identity is gated to Linux; the mock server is platform-neutral.
+    monkeypatch.setattr("mssql_python.async_query.async_connection.sys.platform", "linux")
+
+
 MI_CLIENT_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_MI_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
 MI_PRINCIPAL_ID = "31111111-2222-3333-4444-555555555555"
@@ -657,7 +664,7 @@ async def test_pooled_managed_identity_hit_reuses_session_without_a_token(
 
 @requires_pooled_system_identity
 async def test_pooled_system_assigned_identity_hit_reuses_session_without_client_id(
-    connection_string, pooled_identity, credentials
+    connection_string, pooled_identity, credentials, linux_platform
 ):
     async with _identity_pool() as pool:
         for _ in range(2):
@@ -685,7 +692,7 @@ async def test_pooled_system_assigned_identity_hit_reuses_session_without_client
 
 @requires_pooled_system_identity
 async def test_pooled_system_assigned_identity_partitions_by_principal(
-    connection_string, pooled_identity, credentials
+    connection_string, pooled_identity, credentials, linux_platform
 ):
     async with _identity_pool() as pool:
         for principal_id in (MI_PRINCIPAL_ID, OTHER_MI_PRINCIPAL_ID):

@@ -271,8 +271,12 @@ async def test_entra_tenant_rejects_older_native_before_raw_type_error():
     native_connect.assert_not_awaited()
 
 
+_PLATFORM = "mssql_python.async_query.async_connection.sys.platform"
+
+
 @pytest.mark.asyncio
-async def test_pooled_connect_forwards_system_identity_binding():
+async def test_pooled_connect_forwards_system_identity_binding(monkeypatch):
+    monkeypatch.setattr(_PLATFORM, "linux")
     native_connect = AsyncMock(return_value=Mock())
     backend = SimpleNamespace(
         _ASYNC_POOL_AUTH_VERSION=2,
@@ -349,6 +353,116 @@ async def test_pooled_system_identity_rejects_incomplete_native_binding(
             )
 
     native_connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ("darwin", "win32"))
+async def test_pooled_system_identity_fails_closed_off_linux(monkeypatch, platform):
+    monkeypatch.setattr(_PLATFORM, platform)
+    native_connect = AsyncMock()
+    backend = SimpleNamespace(
+        _ASYNC_POOL_AUTH_VERSION=2,
+        PyAsyncConnection=SimpleNamespace(connect=native_connect),
+    )
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = FakeNativePool()
+    pool._acquire_timeout = 10.0
+
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        with pytest.raises(InterfaceError, match="only qualified on Linux"):
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI",
+                pool=pool,
+                managed_identity_tenant="trusted-tenant",
+                managed_identity_principal_id="31111111-2222-3333-4444-555555555555",
+            )
+
+    native_connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ("linux", "linux2"))
+async def test_pooled_system_identity_reaches_native_on_linux(monkeypatch, platform):
+    monkeypatch.setattr(_PLATFORM, platform)
+    native_connect = AsyncMock(return_value=Mock())
+    backend = SimpleNamespace(
+        _ASYNC_POOL_AUTH_VERSION=2,
+        PyAsyncConnection=SimpleNamespace(connect=native_connect),
+    )
+    pool = object.__new__(_AsyncPool)
+    native_pool = FakeNativePool()
+    pool._native_pool = native_pool
+    pool._acquire_timeout = 10.0
+
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        await _AsyncConnection.connect(
+            "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI",
+            pool=pool,
+            managed_identity_tenant="trusted-tenant",
+            managed_identity_principal_id="31111111-2222-3333-4444-555555555555",
+        )
+
+    native_connect.assert_awaited_once()
+    kwargs = native_connect.await_args.kwargs
+    assert kwargs["pool"] is native_pool
+    assert kwargs["managed_identity_principal_id"] == "31111111-2222-3333-4444-555555555555"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ("darwin", "win32"))
+async def test_direct_system_identity_is_not_platform_gated(monkeypatch, platform):
+    monkeypatch.setattr(_PLATFORM, platform)
+    native_connect = AsyncMock(return_value=Mock())
+    backend = SimpleNamespace(
+        _ASYNC_POOL_AUTH_VERSION=2,
+        PyAsyncConnection=SimpleNamespace(connect=native_connect),
+    )
+
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        await _AsyncConnection.connect(
+            "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI",
+        )
+
+    native_connect.assert_awaited_once()
+    assert "pool" not in native_connect.await_args.kwargs
+    assert "managed_identity_principal_id" not in native_connect.await_args.kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ("darwin", "win32"))
+async def test_pooled_user_assigned_identity_is_not_platform_gated(monkeypatch, platform):
+    monkeypatch.setattr(_PLATFORM, platform)
+    native_connect = AsyncMock(return_value=Mock())
+    backend = SimpleNamespace(
+        _ASYNC_POOL_AUTH_VERSION=2,
+        PyAsyncConnection=SimpleNamespace(connect=native_connect),
+    )
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = FakeNativePool()
+    pool._acquire_timeout = 10.0
+
+    with patch(
+        "mssql_python.async_query.async_connection.load_py_core",
+        return_value=backend,
+    ):
+        await _AsyncConnection.connect(
+            "Server=test-server.example.invalid;Authentication=ActiveDirectoryMSI;"
+            "UID=11111111-2222-3333-4444-555555555555",
+            pool=pool,
+            managed_identity_tenant="trusted-tenant",
+        )
+
+    native_connect.assert_awaited_once()
+    assert native_connect.await_args.kwargs["managed_identity_tenant"] == "trusted-tenant"
 
 
 @pytest.mark.asyncio

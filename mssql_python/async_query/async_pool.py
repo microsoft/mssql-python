@@ -13,8 +13,10 @@ Scope:
     ``Authentication=ActiveDirectoryMSI``. Omit ``UID`` for system-assigned
     identity and pass its trusted current ARM ``principalId`` as
     ``managed_identity_principal_id``; set ``UID`` to the client ID for
-    user-assigned identity. The server's authority must match the tenant before
-    credential construction, and each physical login acquires its own token.
+    user-assigned identity. Pooled system-assigned identity is qualified only
+    on Linux so far and fails closed with ``InterfaceError`` elsewhere. The
+    server's authority must match the tenant before credential construction,
+    and each physical login acquires its own token.
     Certificate credentials, Trusted_Connection=Yes, other Entra modes,
     ``token_provider`` and a nonzero ConnectRetryCount are rejected with
     ``InterfaceError`` before any I/O. Pooled connections have transparent
