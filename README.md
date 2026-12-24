@@ -178,10 +178,10 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
 connections. The pooling exceptions are explicit user-assigned managed identity,
-client-secret service principal authentication and a caller-owned `token_provider`,
-described below. This does not change synchronous authentication, synchronous query
-execution, or synchronous connection pooling. The async API remains under development
-and is not intended for production use.
+client-secret service principal authentication, a caller-owned `token_provider`
+and a raw access token, described below. This does not change synchronous
+authentication, synchronous query execution, or synchronous connection pooling.
+The async API remains under development and is not intended for production use.
 
 Install the optional async Azure Identity dependencies:
 
@@ -245,11 +245,46 @@ is called. With support:
 The pooled provider connection string follows the custom-provider rules below
 and must not be combined with `entra_tenant` or `managed_identity_tenant`.
 
+A raw access token can be supplied with `attrs_before`, mirroring the sync API:
+
+```python
+connection = await _AsyncConnection.connect(
+    connection_string,
+    attrs_before={1256: token_struct},  # SQL_COPT_SS_ACCESS_TOKEN
+    pool=pool,  # optional
+)
+```
+
+- async connections accept only key `1256` (`SQL_COPT_SS_ACCESS_TOKEN`) in
+  `attrs_before`; any other key raises `InterfaceError` instead of being ignored
+- the value follows the sync raw-token contract below (bytes or bytearray with a
+  four-byte little-endian length followed by the UTF-16LE token); a non-binary
+  value raises `InterfaceError`, a malformed structure or a payload that is not
+  valid UTF-16LE raises `OperationalError`, both before any network I/O
+- the structure is decoded once, in the async wrapper, into the plain token
+  string that mssql-py-core sends to SQL Server; the token never appears in
+  errors or logs
+- the raw token must be the only authentication source: it cannot be combined
+  with `Authentication`, `UID`, `PWD`, `Trusted_Connection=Yes`,
+  `token_provider`, `entra_tenant` or `managed_identity_tenant`
+- it works for direct connections; with `pool`, the native runtime must advertise
+  pooled raw-token support (`_ASYNC_POOL_RAW_TOKEN_VERSION`). The committed native
+  pin (`eng/versions/mssql-python-rs.version`) does not advertise it yet; on a
+  runtime without it the pooled combination is rejected with `InterfaceError`
+  before I/O. The exact token is the pool key and a different token never reuses
+  another token's session. Tokens with the same connection options form one
+  rotation family, as with `token_provider`: admitting a different token retires
+  the idle sessions of the earlier tokens, so the same token reuses an idle
+  session only until another token is admitted, and alternating several
+  principals' tokens on one pool opens a new login at each switch. Its expiry is
+  unknown, the driver never refreshes it, and managing its lifetime is the
+  application's responsibility
+
 System-assigned managed identity, certificate credentials, other Entra modes,
-raw access tokens, `Trusted_Connection=Yes` and a nonzero `ConnectRetryCount`
-remain unsupported with the async pool and fail before network I/O. Pooled
-user-assigned managed identity also rejects a password. Direct, unpooled Entra
-connections keep the behavior described above.
+`Trusted_Connection=Yes` and a nonzero `ConnectRetryCount` remain unsupported
+with the async pool and fail before network I/O. Pooled user-assigned managed
+identity also rejects a password. Direct, unpooled Entra connections keep the
+behavior described above.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
