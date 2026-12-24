@@ -28,13 +28,16 @@ jobs:
   # publish and cleanup steps still run in the worst case.
   timeoutInMinutes: 240
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   variables:
     testContainer: 'mssql-python-rust-odbc-$(Build.BuildId)'
     sqlContainer: 'sqlserver-rust-odbc-$(Build.BuildId)'
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
   - checkout: self
     clean: true
     fetchDepth: 1
@@ -193,3 +196,6 @@ jobs:
     timeoutInMinutes: 3
     env:
       DB_PASSWORD: $(DB_PASSWORD)
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true

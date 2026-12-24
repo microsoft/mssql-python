@@ -45,6 +45,21 @@ EMPTY_OVERRIDE_ENTRY_POINTS = (
 )
 
 
+def _pr_jobs(pipeline):
+    """Return PR-validation jobs with local job templates expanded."""
+    jobs = []
+    for entry in pipeline["jobs"]:
+        if "template" not in entry:
+            jobs.append(entry)
+            continue
+        source = (ROOT / "eng/pipelines" / entry["template"]).read_text(encoding="utf-8")
+        for name, value in entry.get("parameters", {}).items():
+            if isinstance(value, str):
+                source = source.replace("${{ parameters.%s }}" % name, value)
+        jobs.extend(yaml.safe_load(source)["jobs"])
+    return jobs
+
+
 @pytest.mark.parametrize("filename", EMPTY_OVERRIDE_ENTRY_POINTS)
 def test_nonofficial_pipeline_override_is_explicit_and_defaults_to_empty(filename):
     source = (ROOT / filename).read_text(encoding="utf-8")
@@ -58,7 +73,7 @@ def test_nonofficial_pipeline_override_is_explicit_and_defaults_to_empty(filenam
 def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
     pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
     assert VERSION_ENV not in pipeline["variables"]
-    jobs = pipeline["jobs"]
+    jobs = _pr_jobs(pipeline)
     selectors = [job for job in jobs if job["job"] == "SelectRsRuntime"]
     assert len(selectors) == 1
     selector = selectors[0]
@@ -86,13 +101,39 @@ def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
         }
     ]
     consumers = [job for job in jobs if job is not selector]
-    assert len(consumers) == 12
+    assert len(consumers) == 14
     for job in consumers:
         assert job["dependsOn"] == "SelectRsRuntime", job["job"]
         assert job["variables"][VERSION_ENV] == (
             "$[ dependencies.SelectRsRuntime.outputs['select.version'] ]"
         ), job["job"]
         assert "condition" not in job, "A failed selection must block all consumers"
+
+
+def test_windows_express_legs_keep_instances_and_endpoints_isolated():
+    pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
+    job = next(job for job in _pr_jobs(pipeline) if job["job"] == "pytestonwindows")
+    steps = {step["displayName"]: step for step in job["steps"] if "displayName" in step}
+    discover = steps["Resolve SQL Server test endpoint"]["powershell"]
+    provision = steps["Setup database and user for SQL Server Express"]["powershell"]
+    instances = set()
+    for version, major in (("2022", "16"), ("2025", "17")):
+        leg = job["strategy"]["matrix"][f"SQLServer{version}"]
+        install = steps[f"Install SQL Server {version} Express"]["powershell"]
+        instance = re.search(r"'INSTANCENAME=(\w+)'", install).group(1)
+        assert instance == leg["sqlVersion"]
+        assert f"'MSSQL${instance}'" in install
+        assert leg["sqlMajor"] == major
+        instances.add(instance)
+        tests = steps[f"Run tests with coverage on SQL Server {version}"]
+        assert "Server=$(sqlEndpoint);" in tests["env"]["DB_CONNECTION_STRING"]
+
+    assert len(instances) == 2 and "MSSQLSERVER" not in instances
+    assert r"lpc:.\$(sqlVersion)" in discover
+    assert "'$(sqlMajor)'" in discover
+    assert "task.setvariable variable=sqlEndpoint]" in discover
+    endpoints = re.findall(r'sqlcmd -S "([^"]+)"', provision)
+    assert endpoints and set(endpoints) == {"$(sqlEndpoint)"}
 
 
 def test_official_entry_points_keep_stable_defaults_without_nightly_resolution():
@@ -138,6 +179,31 @@ def test_modified_pipeline_yaml_parses():
     for folder in (ROOT / "eng/pipelines", PIPELINES):
         for path in folder.rglob("*.yml"):
             assert isinstance(yaml.safe_load(path.read_text(encoding="utf-8")), dict), path
+
+
+def test_linux_container_jobs_restore_checkout_ownership():
+    template = "steps/restore-linux-checkout-owner.yml"
+    for filename in ENTRY_POINTS[:2]:
+        pipeline = yaml.safe_load((ROOT / filename).read_text(encoding="utf-8"))
+        jobs = [
+            job
+            for job in pipeline["jobs"]
+            if any(
+                "$(Build.SourcesDirectory):/workspace" in step.get("script", "")
+                and "docker run " in step.get("script", "")
+                for step in job.get("steps", [])
+            )
+        ]
+        assert jobs, filename
+        for job in jobs:
+            steps = job["steps"]
+            checkout = next(i for i, step in enumerate(steps) if step.get("checkout") == "self")
+            assert steps[checkout - 1] == {"template": template}
+            assert steps[checkout]["clean"] is True
+            cleanup = {"template": template, "parameters": {"cleanup": True}}
+            assert steps.index(cleanup) > max(
+                i for i, step in enumerate(steps) if "docker rm " in step.get("script", "")
+            )
 
 
 @pytest.mark.skipif(
@@ -472,7 +538,7 @@ def test_stress_rejects_inconsistent_binding_odbc_pins(stress_job, workspace, mo
 
 def test_coverage_selects_python_before_dependencies_native_build_and_runtime():
     pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
-    job = next(job for job in pipeline["jobs"] if job["job"] == "CodeCoverageReport")
+    job = next(job for job in _pr_jobs(pipeline) if job["job"] == "CodeCoverageReport")
     steps = job["steps"]
     selectors = [
         index for index, step in enumerate(steps) if step.get("task") == "UsePythonVersion@0"
@@ -534,7 +600,7 @@ def test_validation_retries_pytest_cases_not_suites():
     pr = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
     flags = pr["variables"]["pytestRetryArgs"]
     assert shlex.split(flags) == ["--reruns", "3", "-rfER"]
-    for job in pr["jobs"]:
+    for job in _pr_jobs(pr):
         for step in job["steps"]:
             script = step.get("script", step.get("bash", ""))
             for line in script.splitlines():
