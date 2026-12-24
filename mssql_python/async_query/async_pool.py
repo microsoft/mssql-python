@@ -16,9 +16,12 @@ Scope:
     user-assigned identity. Pooled system-assigned identity is qualified only
     on Linux so far and fails closed with ``InterfaceError`` elsewhere. The
     server's authority must match the tenant before credential construction,
-    and each physical login acquires its own token.
-    Certificate credentials, Trusted_Connection=Yes, other Entra modes,
-    ``token_provider`` and a nonzero ConnectRetryCount are rejected with
+    and each physical login acquires its own token. A caller-owned async
+    ``token_provider`` is pooled when the native runtime advertises
+    ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``: it is awaited once per connect,
+    including on reuse, and its exact token keys the pool; the driver never
+    closes it. Certificate credentials, Trusted_Connection=Yes, other Entra
+    modes, raw access tokens and a nonzero ConnectRetryCount are rejected with
     ``InterfaceError`` before any I/O. Pooled connections have transparent
     session recovery disabled; an omitted ConnectRetryCount is treated as zero.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
@@ -45,10 +48,11 @@ Keys:
     Connections are reused only between requests whose effective settings
     match: endpoint, database, SQL login and password or Entra tenant, auth
     mode, normalized client ID, system-assigned principal ID and credential
-    fingerprint, application name and intent, TLS and certificate settings,
-    packet size, keep-alive, IP preference, login timeout and recovery settings.
-    Rotating a client secret selects a different physical session. Autocommit
-    and ``isolation_level`` are reapplied to each checkout and do not partition.
+    fingerprint, or exact provider token, application name and intent, TLS and
+    certificate settings, packet size, keep-alive, IP preference, login timeout
+    and recovery settings. Rotating a client secret or provider token selects a
+    different physical session. Autocommit and ``isolation_level`` are reapplied
+    to each checkout and do not partition.
 
 Connect:
     ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for

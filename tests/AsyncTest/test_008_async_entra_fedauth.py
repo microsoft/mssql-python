@@ -7,6 +7,7 @@ import logging
 import sys
 import time
 import traceback
+import weakref
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -887,6 +888,37 @@ def _raise_private_failure(name, secret=None):
         raise error from cause
 
 
+def _rendered_chain(error):
+    """Renders every exception reachable from `error`, including suppressed contexts."""
+    rendered, pending, seen = [], [error], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        rendered.extend(traceback.format_exception(current))
+        rendered.append(repr(current))
+        rendered.extend(map(repr, current.args))
+        rendered.extend(getattr(current, "__notes__", ()))
+        pending.extend((current.__cause__, current.__context__))
+    return "".join(rendered)
+
+
+def test_rendered_chain_reaches_a_suppressed_context():
+    try:
+        try:
+            _raise_private_failure("chain")
+        except RuntimeError:
+            raise OperationalError("sanitized", "sanitized") from None
+    except OperationalError as error:
+        assert "private-chain-outer-diagnostic" not in "".join(traceback.format_exception(error))
+        rendered = _rendered_chain(error)
+    for sentinel in ("inner-diagnostic", "outer-diagnostic", "note"):
+        if sentinel == "note" and sys.version_info < (3, 11):
+            continue
+        assert f"private-chain-{sentinel}" in rendered
+
+
 async def test_private_failure_fixture_preserves_explicit_chain():
     with pytest.raises(RuntimeError, match="private-fixture-outer-diagnostic") as caught:
         _raise_private_failure("fixture")
@@ -947,7 +979,7 @@ async def test_pooled_wrapper_redacts_provider_failures(
 
         failed = credentials.instances[0]
         await asyncio.wait_for(failed.closed.wait(), 5)
-        rendered = "".join(traceback.format_exception(caught.value))
+        rendered = _rendered_chain(caught.value)
         sentinels = [
             f"private-{failure}-inner-diagnostic",
             f"private-{failure}-outer-diagnostic",
@@ -982,3 +1014,252 @@ async def test_pooled_wrapper_redacts_provider_failures(
         assert failed.close_calls == 1
         assert credentials.instances[1].close_calls == 1
         assert pooled_identity.get_last_access_token() == credentials.instances[1].token
+
+
+# Pooled caller-owned token providers through the internal async pool. The exact
+# token keys the pool; tokens are synthetic and only the provider is mocked.
+
+
+def _native_pools_token_provider():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_TOKEN_PROVIDER_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
+# token_provider was already a native connect argument, so the runtime advertises
+# pooled support with a module attribute instead of a signature change.
+requires_pooled_token_provider = pytest.mark.skipif(
+    not _native_pools_token_provider(),
+    reason="installed mssql-python-rs predates pooled token providers",
+)
+
+SQL_SCOPE = "https://database.windows.net/.default"
+
+
+@pytest.fixture
+def pooled_provider_server(fedauth_server):
+    if not hasattr(fedauth_server, "set_reset_connection_ack"):
+        pytest.skip("mock server predates pooled session reset")
+    fedauth_server.set_reset_connection_ack(True)
+    return fedauth_server
+
+
+async def _pooled_provider_connect(connection_string, pool, provider, **kwargs):
+    return await asyncio.wait_for(
+        _AsyncConnection.connect(
+            connection_string, autocommit=True, pool=pool, token_provider=provider, **kwargs
+        ),
+        10,
+    )
+
+
+@requires_pooled_token_provider
+@pytest.mark.parametrize("expires", (False, True), ids=("unknown-expiry", "known-expiry"))
+async def test_pooled_token_provider_reuses_session_and_runs_once_per_connect(
+    connection_string, pooled_provider_server, credentials, expires
+):
+    if expires:
+
+        async def token(credential):
+            return SimpleNamespace(token=credential.token, expires_on=int(time.time()) + 3600)
+
+        credentials.get_hook = token
+    provider = credentials.create()
+    try:
+        async with _identity_pool() as pool:
+            for caller in ("first", "hit", "second-hit"):
+                credentials.identity.set(caller)
+                connection = await _pooled_provider_connect(connection_string, pool, provider)
+                await asyncio.wait_for(assert_query(connection), 5)
+                await connection.close()
+
+        assert pooled_provider_server.connection_count() == 1
+        assert pooled_provider_server.get_last_access_token() == provider.token
+        assert provider.scopes == [SQL_SCOPE] * 3
+        assert provider.token_options == [{}] * 3
+        assert provider.identities == ["first", "hit", "second-hit"]
+        assert provider.close_calls == 0
+    finally:
+        await provider.close()
+
+
+@requires_pooled_token_provider
+async def test_pooled_token_provider_rotation_opens_a_new_session(
+    connection_string, pooled_provider_server, credentials
+):
+    async def rotate(credential):
+        return SimpleNamespace(token=f"{credential.token}-{min(len(credential.scopes), 2)}")
+
+    credentials.get_hook = rotate
+    provider = credentials.create()
+    try:
+        async with _identity_pool() as pool:
+            for _ in range(3):
+                connection = await _pooled_provider_connect(connection_string, pool, provider)
+                await asyncio.wait_for(assert_query(connection), 5)
+                await connection.close()
+
+        assert provider.scopes == [SQL_SCOPE] * 3
+        assert pooled_provider_server.connection_count() == 2
+        assert pooled_provider_server.has_received_token(f"{provider.token}-1")
+        assert pooled_provider_server.get_last_access_token() == f"{provider.token}-2"
+        assert provider.close_calls == 0
+    finally:
+        await provider.close()
+
+
+@requires_pooled_token_provider
+async def test_pooled_token_provider_inside_refresh_margin_fails_closed(
+    connection_string, pooled_provider_server, credentials
+):
+    async def near_expiry(credential):
+        return SimpleNamespace(token=credential.token, expires_on=int(time.time()) + 60)
+
+    credentials.get_hook = near_expiry
+    provider = credentials.create()
+    try:
+        async with _identity_pool() as pool:
+            with pytest.raises(OperationalError) as caught:
+                await _pooled_provider_connect(connection_string, pool, provider)
+        assert caught.value.pool_reason == "TokenExpired"
+        assert provider.token not in _rendered_chain(caught.value)
+        assert pooled_provider_server.connection_count() == 0
+    finally:
+        await provider.close()
+
+
+@requires_pooled_token_provider
+async def test_pooled_token_provider_redacts_failures_without_fallback(
+    connection_string, pooled_provider_server, credentials, driver_log
+):
+    async def fail(_credential):
+        _raise_private_failure("pooled-provider")
+
+    credentials.get_hook = fail
+    provider = credentials.create()
+    try:
+        async with _identity_pool() as pool:
+            with pytest.raises(OperationalError) as caught:
+                await _pooled_provider_connect(
+                    connection_string, pool, provider, python_logger=driver_logging.logger
+                )
+            rendered = _rendered_chain(caught.value)
+            for sentinel in (
+                "private-pooled-provider-inner-diagnostic",
+                "private-pooled-provider-outer-diagnostic",
+                "private-pooled-provider-note",
+            ):
+                assert sentinel not in rendered
+                assert sentinel not in driver_log.text
+            assert "Async exception translation" in driver_log.text
+            assert pooled_provider_server.connection_count() == 0
+            assert len(credentials.instances) == 1
+
+            # max_size=1: the failed connect released its capacity.
+            credentials.get_hook = None
+            replacement = await _pooled_provider_connect(connection_string, pool, provider)
+            await assert_query(replacement)
+            await replacement.close()
+        assert provider.scopes == [SQL_SCOPE] * 2
+        assert provider.close_calls == 0
+        assert pooled_provider_server.get_last_access_token() == provider.token
+    finally:
+        await provider.close()
+
+
+@requires_pooled_token_provider
+@pytest.mark.parametrize("interrupt", ("cancel", "native-timeout", "wrapper-timeout"))
+async def test_pooled_token_provider_interrupt_discards_late_token_and_restores_capacity(
+    connection_string, pooled_provider_server, credentials, monkeypatch, interrupt
+):
+    async def late(credential):
+        if len(credential.scopes) > 1:
+            return SimpleNamespace(token=credential.token)
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            # A suppressed cancellation still cannot publish this token.
+            return SimpleNamespace(token=credential.token + "-late")
+
+    credentials.get_hook = late
+    provider = credentials.create()
+    if interrupt != "cancel":
+        native_connect = load_py_core().PyAsyncConnection.connect
+
+        def connect_with_native_budget(*args, **kwargs):
+            # Make exactly one layer's deadline fire first.
+            kwargs["acquire_timeout"] = 30 if interrupt == "wrapper-timeout" else 0.5
+            return native_connect(*args, **kwargs)
+
+        backend = SimpleNamespace(
+            PyAsyncConnection=SimpleNamespace(connect=connect_with_native_budget)
+        )
+        monkeypatch.setattr(
+            "mssql_python.async_query.async_connection.load_py_core", lambda: backend
+        )
+    try:
+        async with _identity_pool() as pool:
+            connect = asyncio.create_task(
+                _AsyncConnection.connect(
+                    connection_string,
+                    autocommit=True,
+                    pool=pool,
+                    token_provider=provider,
+                    acquire_timeout=None if interrupt == "cancel" else 1,
+                )
+            )
+            await asyncio.wait_for(credentials.started.wait(), 5)
+            if interrupt == "cancel":
+                connect.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await connect
+            else:
+                with pytest.raises(OperationalError) as caught:
+                    await asyncio.wait_for(connect, 5)
+                assert caught.value.pool_reason == "AcquireTimeout"
+                native_stage = "ResolveToken" in str(caught.value)
+                assert native_stage == (interrupt == "native-timeout")
+            await asyncio.wait_for(provider.settled.wait(), 5)
+            await asyncio.sleep(0.1)
+
+            replacement = await _pooled_provider_connect(connection_string, pool, provider)
+            await assert_query(replacement)
+            await replacement.close()
+        assert not pooled_provider_server.has_received_token(provider.token + "-late")
+        assert pooled_provider_server.get_last_access_token() == provider.token
+        assert pooled_provider_server.connection_count() == 1
+        assert provider.scopes == [SQL_SCOPE] * 2
+        assert provider.close_calls == 0
+    finally:
+        await provider.close()
+
+
+@requires_pooled_token_provider
+async def test_pooled_token_provider_idle_session_keeps_no_provider_reference(
+    connection_string, pooled_provider_server, credentials
+):
+    async with _identity_pool() as pool:
+        provider = credentials.create()
+        token = provider.token
+        reference = weakref.ref(provider)
+        connection = await _pooled_provider_connect(connection_string, pool, provider)
+        await connection.close()
+        credentials.instances.clear()
+        del provider, connection
+        for _ in range(20):
+            gc.collect()
+            if reference() is None:
+                break
+            await asyncio.sleep(0)
+        assert reference() is None
+
+        async def same_token(_credential):
+            return SimpleNamespace(token=token)
+
+        credentials.get_hook = same_token
+        replacement_provider = credentials.create()
+        replacement = await _pooled_provider_connect(connection_string, pool, replacement_provider)
+        await replacement.close()
+    assert pooled_provider_server.connection_count() == 1
