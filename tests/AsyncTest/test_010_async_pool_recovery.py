@@ -203,12 +203,14 @@ def _close_timing_note():
     try:
         yield
     except BaseException as error:
-        error.add_note(
-            "The server had dropped the killed session; if the client had not yet seen "
-            "the close, this statement went out on the dead socket, counted as possibly "
-            f"sent and was not recovered. CLIENT_CLOSE_SETTLE ({CLIENT_CLOSE_SETTLE}s) "
-            "may be too short for this environment."
-        )
+        # add_note is Python 3.11+; on 3.10 the original failure is re-raised as is.
+        if hasattr(error, "add_note"):
+            error.add_note(
+                "The server had dropped the killed session; if the client had not yet seen "
+                "the close, this statement went out on the dead socket, counted as possibly "
+                f"sent and was not recovered. CLIENT_CLOSE_SETTLE ({CLIENT_CLOSE_SETTLE}s) "
+                "may be too short for this environment."
+            )
         raise
 
 
