@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from uuid import uuid4
 
 import pytest
+from conftest import _MaskedConnectionString
 
 from mssql_python import DatabaseError, Error, InterfaceError, OperationalError, connect
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
@@ -60,7 +61,9 @@ def _with_options(connection_string, **options):
         canonical = _ConnectionStringParser.normalize_key(key)
         assert canonical, f"unknown connection option {key!r}"
         params[canonical] = str(value)
-    return _ConnectionStringBuilder(params).build()
+    # Keep conftest's masking: pytest prints fixture values such as recovery_string
+    # with repr() in failure headers.
+    return _MaskedConnectionString(_ConnectionStringBuilder(params).build())
 
 
 @asynccontextmanager
@@ -286,6 +289,25 @@ async def test_added_options_keep_first_alias_precedence():
     )
     assert (admin["Server"], admin["TrustServerCertificate"]) == ("primary.example.invalid", "yes")
     assert (admin["ConnectRetryCount"], admin["ConnectRetryInterval"]) == ("3", "1")
+
+
+async def test_rebuilt_connection_strings_keep_the_password_masked(request):
+    token = uuid4().hex
+    # A braced value with a semicolon, so a sanitizer splitting at ';' would leak the token.
+    secret = "masked;" + token
+    escaped = "{" + secret + "}"
+    original = _MaskedConnectionString(f"Server=db.example.invalid;UID=user;PWD={escaped}")
+    rebuilt = _with_options(original, ConnectRetryCount="3", ConnectRetryInterval="1")
+    hidden = token not in repr(rebuilt)
+    assert hidden, "_with_options exposed the password through repr()"
+    assert f"PWD={escaped}" in str(rebuilt)
+    assert _ConnectionStringParser()._parse(rebuilt)["pwd"] == secret
+    assert build_async_connection_context(rebuilt, 0)["password"] == secret
+
+    # Fetched here rather than as an argument, so a failure cannot print the real string.
+    fixture = request.getfixturevalue("recovery_string")
+    masked = isinstance(fixture, _MaskedConnectionString)
+    assert masked, "recovery_string lost the conftest masking wrapper"
 
 
 @pytest.mark.parametrize(
