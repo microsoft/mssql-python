@@ -179,7 +179,8 @@ The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
 connections. The pooling exceptions are explicit user-assigned managed identity,
 client-secret service principal authentication and a caller-owned `token_provider`,
-described below. This does not change synchronous authentication, synchronous query
+described below, along with integrated authentication where the native runtime
+supports it. This does not change synchronous authentication, synchronous query
 execution, or synchronous connection pooling. The async API remains under development
 and is not intended for production use.
 
@@ -245,11 +246,29 @@ is called. With support:
 The pooled provider connection string follows the custom-provider rules below
 and must not be combined with `entra_tenant` or `managed_identity_tenant`.
 
+Integrated authentication (`Trusted_Connection=Yes`) can opt into the internal
+`_AsyncPool` when the installed native runtime advertises pooled integrated
+authentication (`_ASYNC_POOL_INTEGRATED_VERSION`), on Windows and Linux only:
+
+- the login uses the calling thread's Windows identity, or the default Kerberos
+  principal and credential cache, as they are at connect time
+- each pooled login is bound to that identity, which keys the pool: switching
+  the Windows identity, the principal or the credential cache selects a
+  different pooled session and never reuses one logged in as someone else
+- a Windows thread that impersonates another identity is rejected
+- it cannot be combined with `Authentication`, `token_provider`, `entra_tenant`
+  or `managed_identity_tenant`; `UID` and `PWD` are ignored, as they are for a
+  direct trusted connection
+
+Without that native capability, and on macOS or any other platform, pooled
+`Trusted_Connection=Yes` raises `InterfaceError` before any native call. Direct,
+unpooled trusted connections are unchanged.
+
 System-assigned managed identity, certificate credentials, other Entra modes,
-raw access tokens, `Trusted_Connection=Yes` and a nonzero `ConnectRetryCount`
-remain unsupported with the async pool and fail before network I/O. Pooled
-user-assigned managed identity also rejects a password. Direct, unpooled Entra
-connections keep the behavior described above.
+raw access tokens and a nonzero `ConnectRetryCount` remain unsupported with the
+async pool and fail before network I/O. Pooled user-assigned managed identity
+also rejects a password. Direct, unpooled Entra connections keep the behavior
+described above.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
