@@ -145,20 +145,24 @@ class AsyncConnection:
         provider.
 
         ``pool`` borrows a reset session from an ``AsyncPool``; ``None`` keeps
-        the direct path. A
+        the direct path. A pool disabled at admission opens a direct connection
+        owned by the caller; after admission there is no direct fallback. A
         native runtime exposing ``entra_tenant`` accepts explicit user-assigned
         managed identity and client-secret service principal authentication.
         ``managed_identity_tenant`` remains a managed-identity-only
         compatibility alias. Tenant inputs require ``pool`` and cannot be
-        combined. The committed ``0.6.0`` native pin predates service principal
-        pooling.
+        combined. A runtime whose native connect does not accept
+        ``entra_tenant`` raises ``NotSupportedError`` for it; the committed
+        native pin is such a runtime. Pooled modes other than SQL password are
+        accepted but not yet supported.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
         adds a total budget on top of the login timeout. ``isolation_level``
         (READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE or
         SNAPSHOT) is applied to the new or borrowed session; pooled checkouts
-        default to READ COMMITTED. See ``async_pool`` for pool semantics.
+        default to READ COMMITTED, and direct connects without it keep their
+        existing initialization. See ``async_pool`` for pool semantics.
         """
         started = _monotonic()
         if pool is not None:

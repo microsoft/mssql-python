@@ -175,7 +175,7 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 ### Asynchronous Entra ID authentication (preview)
 
-The internal `_AsyncConnection` API supports Entra authentication through
+The preview `AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
 connections. The pooling exceptions are explicit user-assigned managed identity,
 client-secret service principal authentication and a caller-owned `token_provider`,
@@ -201,14 +201,19 @@ The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
 
 Explicit user-assigned managed identity and client-secret service principal
-authentication can opt into the internal `_AsyncPool` only when the installed
-native `mssql-python-rs` runtime exposes that support. The committed `0.6.0`
-native pin supports managed identity pooling but predates service principal
-pooling, so pinned release validation skips the service principal path.
+authentication can opt into `AsyncPool` only when the installed native
+`mssql-python-rs` runtime exposes that support. Managed identity pooling needs the
+native `managed_identity_tenant` keyword or `entra_tenant`; service principal pooling
+needs a native `connect` that accepts `entra_tenant`. The committed native pin
+(`eng/versions/mssql-python-rs.version`) exposes `managed_identity_tenant` but not
+`entra_tenant`, so pinned release validation skips the service principal path.
+These pooled Entra paths, and the pooled `token_provider` path below, are accepted
+but not yet supported: the first preview release supports pooled SQL password
+authentication only (see [Async connection pooling (preview)](#async-connection-pooling-preview)).
 
 For managed identity, supply `Authentication=ActiveDirectoryMSI`, the non-nil
 client UUID in `UID`, the trusted concrete tenant in
-`managed_identity_tenant` or `entra_tenant`, and an explicit `_AsyncPool`.
+`managed_identity_tenant` or `entra_tenant`, and an explicit `AsyncPool`.
 For service principal authentication, supply
 `Authentication=ActiveDirectoryServicePrincipal`, the client UUID in `UID`,
 the client secret in `PWD`, the trusted tenant in `entra_tenant`, and the pool.
@@ -217,7 +222,7 @@ The native key separates the Entra mode, tenant, normalized client ID, and a
 process-keyed client-secret fingerprint. Rotating a secret cannot reuse the
 previous physical session, and healthy hits acquire no token.
 
-A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
+A caller-owned async `token_provider` can also opt into `AsyncPool`
 when the installed native runtime advertises pooled token-provider support
 (`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed native pin
 (`eng/versions/mssql-python-rs.version`) does not advertise it yet; on a runtime
@@ -257,7 +262,7 @@ Service Principal authentication are not supported as built-in async modes.
 These restrictions do not change the synchronous authentication modes above.
 
 For a built-in mode, supply the corresponding `Authentication` option in the
-connection string passed to `await _AsyncConnection.connect(...)`. Obtain remote
+connection string passed to `await AsyncConnection.connect(...)`. Obtain remote
 connection strings and credentials from environment variables or a secret
 store; do not disable certificate validation.
 
@@ -268,12 +273,12 @@ import asyncio
 import os
 
 from azure.identity.aio import DefaultAzureCredential
-from mssql_python.async_query import _AsyncConnection
+from mssql_python.async_query import AsyncConnection
 
 
 async def main():
     async with DefaultAzureCredential() as credential:
-        async with await _AsyncConnection.connect(
+        async with await AsyncConnection.connect(
             os.environ["DB_ASYNC_ENTRA_TOKEN_CONNECTION_STRING"],
             token_provider=credential,
             timeout=30,
@@ -374,14 +379,14 @@ Raw tokens in `attrs_before[1256]` must be `bytes` or `bytearray` containing a f
 
 ### Async connection pooling (preview)
 
-> **Draft, pending API-owner approval (ADO work item 50635).**
-> The async API is under active development and is not intended for production
-> use. Names, defaults, behavior, and error handling may change without notice.
-> This section describes the current preview; it is not a support statement.
+> **Preview.** The async API is under active development and is not intended for
+> production use. Names, defaults, behavior, and error handling may change without
+> notice. The decisions behind this surface are recorded in
+> [docs/async-pool-public-api-decisions.md](docs/async-pool-public-api-decisions.md).
 
-`mssql_python.async_query` exports the draft public names `AsyncConnection`,
-`AsyncCursor`, and `AsyncPool`. They are the same classes as the internal names
-`_AsyncConnection`, `_AsyncCursor`, and `_AsyncPool`, which remain importable.
+`mssql_python.async_query` exports the preview public classes `AsyncConnection`,
+`AsyncCursor`, and `AsyncPool`. The earlier internal names `_AsyncConnection`,
+`_AsyncCursor`, and `_AsyncPool` remain importable as aliases of the same classes.
 `AsyncPool` wraps the native pool manager in the `mssql-python-rs` runtime; the
 Python layer adds no second pool and no pool key of its own.
 
@@ -393,8 +398,8 @@ from mssql_python.async_query import AsyncConnection, AsyncPool
 
 
 async def main():
-    # The three timeouts are required; the values here are illustrative only.
-    async with AsyncPool(acquire_timeout=30, cleanup_timeout=10, shutdown_timeout=30) as pool:
+    # Uses the default timeouts: acquire 30 s, cleanup 5 s, shutdown 30 s.
+    async with AsyncPool() as pool:
         async with await AsyncConnection.connect(
             os.environ["DB_CONNECTION_STRING"], pool=pool
         ) as connection:
@@ -409,6 +414,10 @@ async def main():
 asyncio.run(main())
 ```
 
+Any setting can be overridden by keyword, for example
+`AsyncPool(acquire_timeout=10, max_size=20)`, and a single connect can pass its own
+`acquire_timeout`, which takes precedence over the pool's value.
+
 `AsyncConnection.connect(...)` without `pool` (or with `pool=None`) keeps the existing
 direct, unpooled path. The positional parameters `connection_str`, `autocommit`,
 `timeout`, and `python_logger` keep their order and meaning; `pool`, `acquire_timeout`,
@@ -417,20 +426,20 @@ keyword-only.
 
 | Setting | Where | Default | Notes |
 |---|---|---|---|
-| `acquire_timeout` | `AsyncPool` (required); optional per-call override on `connect` | Not yet chosen; required | Finite positive seconds. One deadline for the whole connect: Python preparation, queueing, login, and reset. Expiry raises `OperationalError` with `pool_reason="AcquireTimeout"`. |
-| `cleanup_timeout` | `AsyncPool` (required) | Not yet chosen; required | Finite positive seconds for returning a connection on `close()` or context exit. |
-| `shutdown_timeout` | `AsyncPool` (required) | Not yet chosen; required | Finite positive seconds for `aclose()` or pool context exit. Expiry raises `OperationalError` with `pool_reason="ShutdownTimeout"`; a later `aclose()` can finish shutdown. |
+| `acquire_timeout` | `AsyncPool`; optional per-call override on `connect` | `30` seconds | Finite positive seconds. One deadline for the whole connect: Python preparation, queueing, login, and reset. Expiry raises `OperationalError` with `pool_reason="AcquireTimeout"`. |
+| `cleanup_timeout` | `AsyncPool` | `5` seconds | Finite positive seconds for returning a connection on `close()` or context exit. Matches the five-second budget of a direct close. |
+| `shutdown_timeout` | `AsyncPool` | `30` seconds | Finite positive seconds for `aclose()` or pool context exit. Expiry raises `OperationalError` with `pool_reason="ShutdownTimeout"`; a later `aclose()` can finish shutdown. |
 | `max_size` | `AsyncPool` | `100` | Positive integer, per pool key. |
 | `max_waiting` | `AsyncPool` | `None` (no limit) | Positive integer, per pool key. |
 | `idle_timeout` | `AsyncPool` | `600` | Seconds; zero allowed. Pruned on the next acquisition, not by a background task. |
 | `isolation_level` | `connect` | `READ COMMITTED` for pooled checkouts | `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, or `SNAPSHOT`. Direct connects without it keep their existing initialization. |
 
-All `AsyncPool` arguments are keyword-only. Zero, negative, boolean, non-finite and, for
-`max_size` and `max_waiting`, non-integer values are rejected with `InterfaceError`
-naming the setting (zero is allowed only for `idle_timeout`). The timeout defaults are
-deliberately not chosen yet: they need team agreement and workload validation, so
-omitting them raises `TypeError`. Settings cannot be changed on a live pool; close it
-and create a new one.
+All `AsyncPool` arguments are keyword-only and optional. Zero, negative, boolean,
+non-finite and, for `max_size` and `max_waiting`, non-integer values are rejected with
+`InterfaceError` naming the setting (zero is allowed only for `idle_timeout`). The
+default values are always passed to the native pool explicitly. The timeout defaults
+are preview values that will be re-validated with workload benchmarks before general
+availability. Settings cannot be changed on a live pool; close it and create a new one.
 
 - **Event loop binding:** create the pool inside a running event loop. It is bound to
   that loop and to the creating process. Use from another loop, or after `os.fork()`,
@@ -445,41 +454,42 @@ and create a new one.
   already has `max_waiting` queued callers, connect raises `OperationalError` with
   `pool_reason="WaitQueueFull"` immediately. It does not open a direct connection or use
   capacity; a retry joins the back of the queue.
-- **Lifecycle:** `disable()` stops admission and discards idle connections; checked-out
-  connections stay usable. `enable()` resumes with the same settings. A request admitted
-  while the pool is disabled opens a direct connection owned by the caller; once
-  admitted, timeouts, closure, and errors never fall back to a direct connection.
-  `aclose()` and pool context exit are permanent; later connects raise `InterfaceError`
-  with `pool_reason="Closed"`.
+- **Lifecycle:** `disable()` is synchronous; it stops admission and discards idle
+  connections, and checked-out connections stay usable. `enable()` resumes with the
+  same settings. A request admitted while the pool is disabled opens a direct
+  connection owned by the caller; once admitted, timeouts, closure, and errors never
+  fall back to a direct connection. `aclose()` and pool context exit are permanent;
+  later connects raise `InterfaceError` with `pool_reason="Closed"`.
 - **Return:** `close()` rolls back an active transaction and returns a clean session.
   A clean `async with` exit commits when autocommit is off; an exceptional exit rolls
   back. Interrupted, cancelled, or failed sessions are discarded, not reused.
 - **Sync pooling is separate:** `mssql_python.pooling(...)` continues to control only
   the synchronous ODBC pool. `AsyncPool` does not read or change it.
 
-**Support boundary.** The table reflects what the current code accepts with the pinned
-`mssql-python-rs` runtime (`0.6.0`). Pooled checks run before any network I/O.
+**Support boundary.** The first preview release supports pooled SQL password
+authentication only. The table also lists what the code accepts, which depends on the
+capabilities of the installed `mssql-python-rs` runtime (the committed pin is in
+`eng/versions/mssql-python-rs.version`). "Accepted" means the code admits the request;
+it is not a support claim. Pooled checks run before any network I/O.
 
-| Authentication | Direct (`pool=None`) | Pooled (`pool=AsyncPool(...)`) |
-|---|---|---|
-| SQL password (`UID`/`PWD`, `Authentication=SqlPassword`) | Accepted | Accepted |
-| `Trusted_Connection=Yes` | Accepted | Rejected (`InterfaceError`) |
-| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, user-assigned (client ID in `UID`) | Accepted | Accepted with `managed_identity_tenant`, which 0.6.0 exposes; `entra_tenant` instead needs a newer native runtime (0.6.0 raises `NotSupportedError`) |
-| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, system-assigned (no `UID`) | Accepted | Rejected (`InterfaceError`) |
-| `ActiveDirectoryServicePrincipal` with client secret | Accepted | Requires `entra_tenant`, which needs a newer native runtime than 0.6.0 (0.6.0 raises `NotSupportedError`) |
-| `ActiveDirectoryDefault` | Accepted | Rejected (`InterfaceError`) |
-| `token_provider` (caller-owned async credential) | Accepted | Rejected (`InterfaceError`) |
-| Other `Authentication` values (for example `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, `ActiveDirectoryInteractive`) | Rejected (`NotSupportedError`) | Rejected (`NotSupportedError`) |
+| Authentication | Direct (`pool=None`) | Pooled (`pool=AsyncPool()`) | Pooled support |
+|---|---|---|---|
+| SQL password (`UID`/`PWD`, `Authentication=SqlPassword`) | Accepted | Accepted | Supported (preview) |
+| `Trusted_Connection=Yes` | Accepted | Rejected (`InterfaceError`) | Not supported |
+| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, user-assigned (client ID in `UID`) | Accepted | Accepted with `managed_identity_tenant` on runtimes exposing pooled managed identity (the committed pin does), or with `entra_tenant` on runtimes whose native `connect` accepts it; otherwise `entra_tenant` raises `NotSupportedError` | Accepted, not yet supported |
+| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, system-assigned (no `UID`) | Accepted | Rejected (`InterfaceError`) | Not supported |
+| `ActiveDirectoryServicePrincipal` with client secret | Accepted | Accepted with `entra_tenant` on runtimes whose native `connect` accepts it; the committed pin does not and raises `NotSupportedError` | Accepted, not yet supported |
+| `ActiveDirectoryDefault` | Accepted | Rejected (`InterfaceError`) | Not supported |
+| `token_provider` (caller-owned async credential) | Accepted | Accepted on runtimes advertising `_ASYNC_POOL_TOKEN_PROVIDER_VERSION`; the committed pin does not and raises `InterfaceError` before calling the provider | Accepted, not yet supported |
+| Other `Authentication` values (for example `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, `ActiveDirectoryInteractive`) | Rejected (`NotSupportedError`) | Rejected (`NotSupportedError`) | Not supported |
 
 The tenant keywords (`managed_identity_tenant`, `entra_tenant`) apply only to pooled
 connects; a direct connect that passes one is rejected rather than ignored. Pooled
-connections also reject a nonzero `ConnectRetryCount` (omitted is treated as
-zero). "Accepted" means the code admits the request; it is not a support claim. In this
-repository, pooled SQL password authentication has live tests against SQL Server, and
-pooled managed identity and service principal paths have only mocked or loopback tests.
-No platform or authentication combination is claimed as supported until it has real
-evidence and the release gates pass; combinations without live evidence stay
-unclaimed.
+connections also reject a nonzero `ConnectRetryCount` (omitted is treated as zero). In
+this repository, pooled SQL password authentication has live tests against SQL Server;
+the pooled managed identity, service principal, and token provider paths have only
+mocked or loopback tests. Each of those modes stays "not yet supported" until it has
+live evidence and the release gates pass.
 
 ### DBAPI v2.0 Compliance
  

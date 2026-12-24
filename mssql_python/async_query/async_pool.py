@@ -20,6 +20,10 @@ Scope:
     identity), raw access tokens and a nonzero ConnectRetryCount are rejected
     with ``InterfaceError`` before any I/O. Pooled connections have transparent
     session recovery disabled; an omitted ConnectRetryCount is treated as zero.
+    Accepted is not the same as supported: the first preview release supports
+    pooled SQL-password authentication only. Pooled managed identity, service
+    principal and token-provider modes are accepted but not yet supported until
+    each has live evidence.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
     not change sync behavior.
 
