@@ -4,18 +4,44 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
 import importlib.metadata
+import json
 import os
 import platform
 import random
 import statistics
+import subprocess  # nosec B404 - fixed git argv for the environment banner
+import sys
 import time
 import warnings
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from typing import Any
 
 from mssql_python import OperationalError, connect
 from mssql_python.async_query import _AsyncConnection, _AsyncPool
+
+# Generated rowset; sys.all_objects squared yields several million rows.
+ROWSET_SQL = (
+    "SELECT TOP ({rows}) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, "
+    "REPLICATE('x', 100) AS payload "
+    "FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b"
+)
+# Physical session identity plus state that checkout reset must clear.
+SESSION_SQL = (
+    "SELECT @@SPID, CONVERT(VARCHAR(30), (SELECT TOP (1) connect_time "
+    "FROM sys.dm_exec_connections WHERE session_id = @@SPID), 126), "
+    "@@LOCK_TIMEOUT, OBJECT_ID('tempdb..#bench_state'), OBJECT_ID('tempdb..#bench_pending')"
+)
+
+
+@dataclass(frozen=True)
+class Budgets:
+    acquire: float
+    cleanup: float
+    shutdown: float
 
 
 def percentile(samples: list[float], value: float) -> float:
@@ -24,13 +50,55 @@ def percentile(samples: list[float], value: float) -> float:
     return ordered[index]
 
 
-def report(name: str, samples: list[float]) -> None:
+def summarize(samples: list[float]) -> dict[str, float | int]:
+    if not samples:
+        return {"count": 0}
+    return {
+        "count": len(samples),
+        "median_ms": statistics.median(samples),
+        "p95_ms": percentile(samples, 0.95),
+        "p99_ms": percentile(samples, 0.99),
+        "max_ms": max(samples),
+        "mean_ms": statistics.fmean(samples),
+    }
+
+
+def report(name: str, samples: list[float]) -> dict[str, float | int]:
     print(
         f"{name:32} count={len(samples):5d} "
         f"median={statistics.median(samples):8.3f} ms "
         f"p95={percentile(samples, 0.95):8.3f} ms "
         f"p99={percentile(samples, 0.99):8.3f} ms"
     )
+    return summarize(samples)
+
+
+def budget_share(milliseconds: float, seconds: float) -> float:
+    return milliseconds / (seconds * 1000)
+
+
+def stats_text(samples: list[float]) -> str:
+    if not samples:
+        return f"{'-':>8} {'-':>8} {'-':>8} {'-':>8}"
+    return (
+        f"{statistics.median(samples):8.3f} {percentile(samples, 0.95):8.3f} "
+        f"{percentile(samples, 0.99):8.3f} {max(samples):8.3f}"
+    )
+
+
+def make_pool(budgets: Budgets, max_size: int, max_waiting: int | None = None) -> _AsyncPool:
+    return _AsyncPool(
+        acquire_timeout=budgets.acquire,
+        cleanup_timeout=budgets.cleanup,
+        shutdown_timeout=budgets.shutdown,
+        max_size=max_size,
+        max_waiting=max_waiting,
+    )
+
+
+def pool_reason(error: OperationalError) -> str:
+    reason = getattr(error, "pool_reason", None)
+    return {"AcquireTimeout": "timeout", "WaitQueueFull": "full"}.get(reason or "", "other")
 
 
 async def measure(iterations: int, operation: Callable[[], Awaitable[None]]) -> list[float]:
@@ -43,19 +111,13 @@ async def measure(iterations: int, operation: Callable[[], Awaitable[None]]) -> 
 
 
 async def run_async(
-    connection_string: str, iterations: int, concurrency: int, max_size: int
-) -> None:
+    connection_string: str, iterations: int, concurrency: int, max_size: int, budgets: Budgets
+) -> dict[str, Any]:
     async def direct() -> None:
         connection = await _AsyncConnection.connect(connection_string, autocommit=True)
         await connection.close()
 
-    pool = _AsyncPool(
-        acquire_timeout=30,
-        cleanup_timeout=30,
-        shutdown_timeout=30,
-        max_size=max_size,
-        max_waiting=concurrency,
-    )
+    pool = make_pool(budgets, max_size, max_waiting=concurrency)
 
     async def acquire() -> _AsyncConnection:
         return await _AsyncConnection.connect(
@@ -64,14 +126,22 @@ async def run_async(
             pool=pool,
         )
 
-    async def pooled() -> None:
-        await (await acquire()).close()
-
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FutureWarning)
         direct_samples = await measure(iterations, direct)
-        await pooled()  # warm one physical connection before measuring hits
-        pooled_samples = await measure(iterations, pooled)
+        await (await acquire()).close()  # warm one physical connection before measuring hits
+        checkout_samples: list[float] = []
+        return_samples: list[float] = []
+        pooled_samples: list[float] = []
+        for _ in range(iterations):
+            started = time.perf_counter()
+            connection = await acquire()
+            acquired = time.perf_counter()
+            await connection.close()
+            finished = time.perf_counter()
+            checkout_samples.append((acquired - started) * 1000)
+            return_samples.append((finished - acquired) * 1000)
+            pooled_samples.append((finished - started) * 1000)
 
         ready = asyncio.Event()
 
@@ -88,9 +158,13 @@ async def run_async(
         contention_samples = await asyncio.gather(*tasks)
         await pool.aclose()
 
-    report("async direct connect/close", direct_samples)
-    report("async pooled hit/reset/return", pooled_samples)
-    report(f"async contended acquire max={max_size}", contention_samples)
+    return {
+        "direct_connect_close": report("async direct connect/close", direct_samples),
+        "pooled_hit_reset_return": report("async pooled hit/reset/return", pooled_samples),
+        "pooled_checkout_reset": report("  checkout (connect, reset)", checkout_samples),
+        "pooled_return_cleanup": report("  return (close, cleanup)", return_samples),
+        "contended_acquire": report(f"async contended acquire max={max_size}", contention_samples),
+    }
 
 
 async def run_queue_matrix(
@@ -99,9 +173,9 @@ async def run_queue_matrix(
     depths: list[int],
     cancel_rates: list[float],
     hold_ms: float,
-    acquire_timeout: float,
+    budgets: Budgets,
     seed: int,
-) -> None:
+) -> list[dict[str, Any]]:
     """Measure contended acquisition across queue depth and cancellation rate.
 
     Each cell starts ``depth * max_size`` callers against a warmed pool. A random
@@ -110,6 +184,7 @@ async def run_queue_matrix(
     assignment, and while holding a connection.
     """
     rng = random.Random(seed)  # DevSkim: ignore DS148264 - reproducible benchmark timing
+    rows: list[dict[str, Any]] = []
     print(
         f"{'max_waiting':>11} {'callers':>7} {'cancel':>6} {'done':>5} {'cxl_wait':>8} "
         f"{'cxl_hold':>8} {'timeout':>7} {'full':>5} {'other':>5} {'conn/s':>8} "
@@ -118,13 +193,7 @@ async def run_queue_matrix(
     for max_waiting in (None, 2 * max_size):
         for depth in depths:
             for rate in cancel_rates:
-                pool = _AsyncPool(
-                    acquire_timeout=acquire_timeout,
-                    cleanup_timeout=30,
-                    shutdown_timeout=30,
-                    max_size=max_size,
-                    max_waiting=max_waiting,
-                )
+                pool = make_pool(budgets, max_size, max_waiting)
                 warm = [
                     await _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
                     for _ in range(max_size)
@@ -146,12 +215,7 @@ async def run_queue_matrix(
                             connection_string, autocommit=True, pool=pool
                         )
                     except OperationalError as error:
-                        reason = getattr(error, "pool_reason", None)
-                        outcomes[
-                            {"AcquireTimeout": "timeout", "WaitQueueFull": "full"}.get(
-                                reason or "", "other"
-                            )
-                        ] += 1
+                        outcomes[pool_reason(error)] += 1
                         return
                     waited = (time.perf_counter() - started) * 1000
                     acquired.add(index)
@@ -192,35 +256,409 @@ async def run_queue_matrix(
                     f"{outcomes['timeout']:7d} {outcomes['full']:5d} {outcomes['other']:5d} "
                     f"{outcomes['done'] / wall:8.1f} {percentile_text}"
                 )
+                rows.append(
+                    {
+                        "max_waiting": max_waiting,
+                        "callers": callers,
+                        "cancel_rate": rate,
+                        "outcomes": dict(outcomes),
+                        "throughput_per_s": outcomes["done"] / wall,
+                        "acquire_wait": summarize(waits),
+                    }
+                )
+    return rows
 
 
-def print_environment(connection_string: str) -> None:
+def cleanup_states(unread_rows: list[int], txn_rows: int) -> list[tuple[str, bool, list[str]]]:
+    """Return (name, autocommit, statements) for each borrowed-session state."""
+    states = [
+        ("clean", True, []),
+        (
+            f"open txn ({txn_rows} rows)",
+            False,
+            [
+                "CREATE TABLE #bench_pending (n INT, payload VARCHAR(100)); "
+                f"INSERT INTO #bench_pending {ROWSET_SQL.format(rows=txn_rows)}"
+            ],
+        ),
+    ]
+    states += [
+        (f"unread {rows} rows", True, [ROWSET_SQL.format(rows=rows)]) for rows in unread_rows
+    ]
+    states.append(
+        (
+            "session state",
+            True,
+            [
+                "SET LOCK_TIMEOUT 1000; SET TEXTSIZE 2048; SET ANSI_WARNINGS OFF; "
+                "CREATE TABLE #bench_state (n INT PRIMARY KEY); "
+                f"INSERT INTO #bench_state SELECT n FROM ({ROWSET_SQL.format(rows=1000)}) AS r"
+            ],
+        )
+    )
+    return states
+
+
+async def run_cleanup_matrix(
+    connection_string: str,
+    iterations: int,
+    unread_rows: list[int],
+    txn_rows: int,
+    budgets: Budgets,
+) -> list[dict[str, Any]]:
+    """Measure return cleanup (``close()``) by the borrowed session's state.
+
+    A single-slot pool keeps one physical session. Each sample borrows it,
+    records its identity, leaves it in the given state and times ``close()``.
+    The following checkout is timed too, so it includes reset after that state,
+    and reports whether the same physical session came back and whether any
+    SET option or temp table survived reset.
+    """
+    rows: list[dict[str, Any]] = []
+    print(
+        f"{'state':>22} {'count':>5} {'close p50':>9} {'p95':>8} {'p99':>8} {'max':>8} "
+        f"{'p99/bdg':>7} {'max/bdg':>7} {'reused':>6} {'leaks':>5} {'errors':>6} "
+        f"{'chk p50':>8} {'chk p99':>8}"
+    )
+    for name, autocommit, statements in cleanup_states(unread_rows, txn_rows):
+        pool = make_pool(budgets, max_size=1)
+        close_samples: list[float] = []
+        checkout_samples: list[float] = []
+        reused = leaks = 0
+        errors: Counter[str] = Counter()
+        previous: tuple[Any, Any] | None = None
+        try:
+            # One untimed cycle so every timed checkout follows the same state.
+            for iteration in range(iterations + 1):
+                started = time.perf_counter()
+                connection = await _AsyncConnection.connect(
+                    connection_string, autocommit=autocommit, pool=pool
+                )
+                checkout_ms = (time.perf_counter() - started) * 1000
+                cursor = connection.cursor()
+                await cursor.execute(SESSION_SQL)
+                spid, connect_time, lock_timeout, state_table, pending_table = (
+                    await cursor.fetchall()
+                )[0]
+                identity = (spid, connect_time)
+                if iteration:
+                    checkout_samples.append(checkout_ms)
+                    if identity == previous:
+                        reused += 1
+                        if lock_timeout != -1 or state_table or pending_table:
+                            leaks += 1
+                previous = identity
+                for statement in statements:
+                    await cursor.execute(statement)
+                started = time.perf_counter()
+                try:
+                    await connection.close()
+                except Exception as error:  # pylint: disable=broad-exception-caught
+                    if iteration:
+                        errors[
+                            f"{type(error).__name__}: {str(error).split('DDBC Error: ')[-1]}"
+                        ] += 1
+                if iteration:
+                    close_samples.append((time.perf_counter() - started) * 1000)
+        finally:
+            await pool.aclose()
+        summary = summarize(close_samples)
+        row = {
+            "state": name,
+            "autocommit": autocommit,
+            "close": summary,
+            "checkout_after": summarize(checkout_samples),
+            "p99_budget_share": budget_share(summary["p99_ms"], budgets.cleanup),
+            "max_budget_share": budget_share(summary["max_ms"], budgets.cleanup),
+            "reused": reused,
+            "reset_leaks": leaks,
+            "close_errors": dict(errors),
+        }
+        rows.append(row)
+        print(
+            f"{name:>22} {len(close_samples):5d} {stats_text(close_samples)} "
+            f"{row['p99_budget_share']:7.4f} {row['max_budget_share']:7.4f} "
+            f"{reused:6d} {leaks:5d} {sum(errors.values()):6d} "
+            f"{statistics.median(checkout_samples):8.3f} {percentile(checkout_samples, 0.99):8.3f}"
+        )
+        for message, count in errors.items():
+            print(f"{'':>22} close error x{count}: {message}")
+    return rows
+
+
+async def timed_aclose(pool: _AsyncPool) -> tuple[float, str | None]:
+    """Return when ``aclose()`` finished and its pool_reason if it failed."""
+    try:
+        await pool.aclose()
+    except OperationalError as error:
+        return time.perf_counter(), getattr(error, "pool_reason", None) or "other"
+    return time.perf_counter(), None
+
+
+async def run_shutdown_matrix(
+    connection_string: str,
+    connection_counts: list[int],
+    borrowed_share: float,
+    hold_ms: float,
+    repeats: int,
+    budgets: Budgets,
+) -> list[dict[str, Any]]:
+    """Time ``aclose()`` with K pooled connections, idle or partly borrowed.
+
+    ``max_size`` equals K. In the borrowed mode a share of the K connections is
+    still checked out when ``aclose()`` starts and is returned after
+    ``hold_ms``, so the elapsed time includes that wait and the return cleanup.
+    ``after_ret`` is the time from the borrowers starting to return to
+    ``aclose()`` finishing, so it covers their return cleanup; it is negative
+    when ``aclose()`` gave up first (ShutdownTimeout).
+    """
+    rows: list[dict[str, Any]] = []
+    print(
+        f"{'conns':>5} {'mode':>8} {'borrowed':>8} {'runs':>4} {'p50 ms':>9} {'max ms':>9} "
+        f"{'max/bdg':>7} {'after_ret':>9} {'errors':>6}"
+    )
+    for count in connection_counts:
+        for mode in ("idle", "borrowed"):
+            borrowed = max(1, round(count * borrowed_share)) if mode == "borrowed" else 0
+            samples: list[float] = []
+            tails: list[float] = []
+            errors: Counter[str] = Counter()
+            for _ in range(repeats):
+                pool = make_pool(budgets, max_size=count)
+                connections = await asyncio.gather(
+                    *(
+                        _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
+                        for _ in range(count)
+                    )
+                )
+                await asyncio.gather(*(c.close() for c in connections[borrowed:]))
+                started = time.perf_counter()
+                closing = asyncio.create_task(timed_aclose(pool))
+                if borrowed:
+                    await asyncio.sleep(hold_ms / 1000)
+                returned = time.perf_counter()
+                if borrowed:
+                    results = await asyncio.gather(
+                        *(c.close() for c in connections[:borrowed]), return_exceptions=True
+                    )
+                    failed = sum(isinstance(r, BaseException) for r in results)
+                    if failed:
+                        errors["return"] += failed
+                finished, reason = await closing
+                if reason:
+                    errors[reason] += 1
+                    await pool.aclose()  # a later aclose() finishes a timed-out shutdown
+                samples.append((finished - started) * 1000)
+                tails.append((finished - returned) * 1000)
+            row = {
+                "connections": count,
+                "mode": mode,
+                "borrowed": borrowed,
+                "hold_ms": hold_ms if borrowed else 0,
+                "aclose": summarize(samples),
+                "after_last_return": summarize(tails),
+                "max_budget_share": budget_share(max(samples), budgets.shutdown),
+                "errors": dict(errors),
+            }
+            rows.append(row)
+            print(
+                f"{count:5d} {mode:>8} {borrowed:8d} {repeats:4d} "
+                f"{statistics.median(samples):9.3f} {max(samples):9.3f} "
+                f"{row['max_budget_share']:7.4f} {statistics.median(tails):9.3f} "
+                f"{sum(errors.values()):6d}"
+            )
+            for reason, failures in errors.items():
+                print(f"{'':>5} {mode:>8} error x{failures}: {reason}")
+    return rows
+
+
+async def run_saturation(
+    connection_string: str,
+    max_size: int,
+    levels: list[int],
+    hold_ms: float,
+    bounded_waiting: int,
+    budgets: Budgets,
+) -> list[dict[str, Any]]:
+    """Measure waiting acquirers while every pool slot is borrowed.
+
+    All ``max_size`` slots are borrowed first. Then ``level * max_size``
+    waiters start together; holders and waiters each keep a connection for
+    ``hold_ms``, so waiters are served in about ``level`` waves and the last
+    wave waits roughly ``level * hold_ms``. Each level runs with unlimited
+    ``max_waiting`` and with ``max_waiting=bounded_waiting``.
+    """
+    rows: list[dict[str, Any]] = []
+    budget_ms = budgets.acquire * 1000
+    print(
+        f"{'max_waiting':>11} {'level':>5} {'waiters':>7} {'done':>5} {'timeout':>7} "
+        f"{'full':>5} {'other':>5} {'>=50%':>5} {'>=80%':>5} "
+        f"{'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'max ms':>8} {'max/bdg':>7}"
+    )
+    for max_waiting in (None, bounded_waiting):
+        for level in levels:
+            pool = make_pool(budgets, max_size, max_waiting)
+            holders = await asyncio.gather(
+                *(
+                    _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
+                    for _ in range(max_size)
+                )
+            )
+            outcomes: Counter[str] = Counter()
+            waits: list[float] = []
+            rejections: list[float] = []
+            timeouts: list[float] = []
+            ready = asyncio.Event()
+
+            async def waiter() -> None:
+                await ready.wait()
+                started = time.perf_counter()
+                try:
+                    connection = await _AsyncConnection.connect(
+                        connection_string, autocommit=True, pool=pool
+                    )
+                except OperationalError as error:
+                    reason = pool_reason(error)
+                    outcomes[reason] += 1
+                    elapsed = (time.perf_counter() - started) * 1000
+                    if reason == "full":
+                        rejections.append(elapsed)
+                    elif reason == "timeout":
+                        timeouts.append(elapsed)
+                    return
+                waits.append((time.perf_counter() - started) * 1000)
+                outcomes["done"] += 1
+                try:
+                    await asyncio.sleep(hold_ms / 1000)
+                finally:
+                    await connection.close()
+
+            waiters = level * max_size
+            tasks = [asyncio.create_task(waiter()) for _ in range(waiters)]
+            await asyncio.sleep(0)
+            ready.set()
+            await asyncio.sleep(hold_ms / 1000)
+            await asyncio.gather(*(c.close() for c in holders))
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            outcomes["other"] += sum(isinstance(r, BaseException) for r in results)
+            await pool.aclose()
+
+            near_half = sum(w >= 0.5 * budget_ms for w in waits)
+            near_80 = sum(w >= 0.8 * budget_ms for w in waits)
+            row = {
+                "max_waiting": max_waiting,
+                "level": level,
+                "waiters": waiters,
+                "outcomes": dict(outcomes),
+                "waits_at_least_50pct_budget": near_half,
+                "waits_at_least_80pct_budget": near_80,
+                "acquire_wait": summarize(waits),
+                "max_budget_share": budget_share(max(waits), budgets.acquire) if waits else None,
+                "queue_full_rejection": summarize(rejections),
+                "acquire_timeout_raised": summarize(timeouts),
+                "expected_last_wave_ms": level * hold_ms,
+            }
+            rows.append(row)
+            share = f"{row['max_budget_share']:7.4f}" if waits else f"{'-':>7}"
+            print(
+                f"{str(max_waiting):>11} {level:5d} {waiters:7d} {outcomes['done']:5d} "
+                f"{outcomes['timeout']:7d} {outcomes['full']:5d} {outcomes['other']:5d} "
+                f"{near_half:5d} {near_80:5d} {stats_text(waits)} {share}"
+            )
+            if timeouts:
+                print(
+                    f"{'':>11} AcquireTimeout raised after p50={statistics.median(timeouts):.3f} "
+                    f"max={max(timeouts):.3f} ms"
+                )
+    return rows
+
+
+def source_commit() -> str:
+    try:
+        completed = subprocess.run(  # nosec B603 B607 - fixed argv, no shell
+            ["git", "describe", "--always", "--dirty", "--abbrev=12"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return completed.stdout.strip() or "unknown"
+
+
+def collect_environment(connection_string: str) -> dict[str, Any]:
     def version(name: str) -> str:
         try:
             return importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             return "not installed"
 
+    environment: dict[str, Any] = {
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "cpu_count": os.cpu_count(),
+        "python": platform.python_version(),
+        "mssql_python": version("mssql-python"),
+        "mssql_python_rs": version("mssql-python-rs"),
+        "source_commit": source_commit(),
+    }
     connection = connect(connection_string, autocommit=True)
     try:
         cursor = connection.cursor()
         cursor.execute("SELECT @@VERSION")
-        server = cursor.fetchone()[0].splitlines()[0]
+        environment["server"] = cursor.fetchone()[0].splitlines()[0]
+        try:
+            cursor.execute(
+                "SELECT h.host_platform, h.host_distribution, h.host_release, "
+                "h.host_architecture, s.cpu_count, s.physical_memory_kb / 1024 "
+                "FROM sys.dm_os_host_info AS h CROSS JOIN sys.dm_os_sys_info AS s"
+            )
+            row = cursor.fetchone()
+            environment["server_host"] = f"{row[0]} {row[1]} {row[2]} {row[3]}"
+            environment["server_cpus"] = row[4]
+            environment["server_memory_mb"] = row[5]
+        except Exception:  # pylint: disable=broad-exception-caught
+            environment["server_host"] = "unavailable"
     finally:
         connection.close()
-    print(f"platform={platform.platform()} python={platform.python_version()}")
-    print(f"mssql-python={version('mssql-python')} mssql-python-rs={version('mssql-python-rs')}")
-    print(f"server={server}")
+    return environment
 
 
-def run_sync(connection_string: str, iterations: int) -> None:
+def print_environment(environment: dict[str, Any]) -> None:
+    print(f"platform={environment['platform']} python={environment['python']}")
+    print(f"machine={environment['machine']} cpus={environment['cpu_count']}")
+    print(
+        f"mssql-python={environment['mssql_python']} "
+        f"mssql-python-rs={environment['mssql_python_rs']} source={environment['source_commit']}"
+    )
+    print(f"server={environment['server']}")
+    print(
+        f"server_host={environment['server_host']} "
+        f"server_cpus={environment.get('server_cpus')} "
+        f"server_memory_mb={environment.get('server_memory_mb')}"
+    )
+
+
+def run_sync(connection_string: str, iterations: int) -> dict[str, Any]:
     samples = []
     for _ in range(iterations):
         started = time.perf_counter()
         connection = connect(connection_string, autocommit=True)
         connection.close()
         samples.append((time.perf_counter() - started) * 1000)
-    report("sync pooled connect/close", samples)
+    return report("sync pooled connect/close", samples)
+
+
+def int_list(value: str) -> list[int]:
+    return [int(item) for item in value.split(",")]
+
+
+def run_scenario(scenario: Awaitable[Any]) -> Any:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        return asyncio.run(scenario)
 
 
 def main() -> None:
@@ -228,6 +666,9 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--concurrency", type=int, default=100)
     parser.add_argument("--max-size", type=int, default=10)
+    parser.add_argument("--acquire-timeout", type=float, default=30.0)
+    parser.add_argument("--cleanup-timeout", type=float, default=5.0)
+    parser.add_argument("--shutdown-timeout", type=float, default=30.0)
     parser.add_argument(
         "--queue-matrix",
         action="store_true",
@@ -236,51 +677,148 @@ def main() -> None:
     parser.add_argument("--depths", default="1,2,5,10", help="callers per max_size slot")
     parser.add_argument("--cancel-rates", default="0,0.1,0.25")
     parser.add_argument("--hold-ms", type=float, default=5.0)
-    parser.add_argument("--acquire-timeout", type=float, default=30.0)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument(
+        "--cleanup-matrix",
+        action="store_true",
+        help="also time return cleanup by borrowed session state",
+    )
+    parser.add_argument("--cleanup-iterations", type=int, default=20)
+    parser.add_argument("--unread-rows", default="10000,100000")
+    parser.add_argument("--txn-rows", type=int, default=1000)
+    parser.add_argument(
+        "--shutdown-matrix",
+        action="store_true",
+        help="also time pool aclose() with idle and borrowed connections",
+    )
+    parser.add_argument("--shutdown-connections", default="1,10,50,100")
+    parser.add_argument("--shutdown-borrowed", type=float, default=0.5)
+    parser.add_argument("--shutdown-hold-ms", type=float, default=100.0)
+    parser.add_argument("--shutdown-repeats", type=int, default=3)
+    parser.add_argument(
+        "--saturation",
+        action="store_true",
+        help="also measure waiters while all max_size slots are borrowed",
+    )
+    parser.add_argument("--saturation-levels", default="1,2,4", help="waiters per pool slot")
+    parser.add_argument("--saturation-hold-ms", type=float, default=500.0)
+    parser.add_argument(
+        "--saturation-max-waiting",
+        type=int,
+        default=None,
+        help="bounded max_waiting for the second pass (default max-size)",
+    )
+    parser.add_argument("--json", metavar="PATH", help="write all results and environment here")
     args = parser.parse_args()
     if min(args.iterations, args.concurrency, args.max_size) <= 0:
         parser.error("iterations, concurrency and max-size must be positive")
-    depths = [int(value) for value in args.depths.split(",")]
+    depths = int_list(args.depths)
     cancel_rates = [float(value) for value in args.cancel_rates.split(",")]
     if min(depths) <= 0 or not all(0 <= rate <= 1 for rate in cancel_rates):
         parser.error("depths must be positive and cancel rates between 0 and 1")
+    unread_rows = int_list(args.unread_rows)
+    shutdown_connections = int_list(args.shutdown_connections)
+    saturation_levels = int_list(args.saturation_levels)
+    if min(*unread_rows, *shutdown_connections, *saturation_levels) <= 0:
+        parser.error("unread rows, shutdown connections and saturation levels must be positive")
+    if min(args.cleanup_iterations, args.txn_rows, args.shutdown_repeats) <= 0:
+        parser.error("cleanup iterations, txn rows and shutdown repeats must be positive")
+    if not 0 < args.shutdown_borrowed <= 1:
+        parser.error("shutdown-borrowed must be in (0, 1]")
+    if min(args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout) <= 0:
+        parser.error("timeouts must be positive")
+    bounded_waiting = args.saturation_max_waiting or args.max_size
+    budgets = Budgets(args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout)
 
     connection_string = os.environ.get("DB_CONNECTION_STRING")
     if not connection_string:
         parser.error("DB_CONNECTION_STRING is required")
 
-    print_environment(connection_string)
+    environment = collect_environment(connection_string)
+    print_environment(environment)
     print(
-        f"iterations={args.iterations} concurrency={args.concurrency} " f"max_size={args.max_size}"
+        f"iterations={args.iterations} concurrency={args.concurrency} "
+        f"max_size={args.max_size} acquire_timeout={budgets.acquire} "
+        f"cleanup_timeout={budgets.cleanup} shutdown_timeout={budgets.shutdown}"
     )
-    run_sync(connection_string, args.iterations)
-    asyncio.run(
-        run_async(
-            connection_string,
-            args.iterations,
-            args.concurrency,
-            args.max_size,
+    results: dict[str, Any] = {
+        "sync_pooled_connect_close": run_sync(connection_string, args.iterations)
+    }
+    results.update(
+        run_scenario(
+            run_async(connection_string, args.iterations, args.concurrency, args.max_size, budgets)
         )
     )
     if args.queue_matrix:
         print(
             f"queue matrix: max_size={args.max_size} hold_ms={args.hold_ms} "
-            f"acquire_timeout={args.acquire_timeout} seed={args.seed}"
+            f"acquire_timeout={budgets.acquire} seed={args.seed}"
         )
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", FutureWarning)
-            asyncio.run(
-                run_queue_matrix(
-                    connection_string,
-                    args.max_size,
-                    depths,
-                    cancel_rates,
-                    args.hold_ms,
-                    args.acquire_timeout,
-                    args.seed,
-                )
+        results["queue_matrix"] = run_scenario(
+            run_queue_matrix(
+                connection_string,
+                args.max_size,
+                depths,
+                cancel_rates,
+                args.hold_ms,
+                budgets,
+                args.seed,
             )
+        )
+    if args.cleanup_matrix:
+        print(
+            f"cleanup matrix: iterations={args.cleanup_iterations} "
+            f"cleanup_timeout={budgets.cleanup} (bdg = share of cleanup_timeout)"
+        )
+        results["cleanup_matrix"] = run_scenario(
+            run_cleanup_matrix(
+                connection_string, args.cleanup_iterations, unread_rows, args.txn_rows, budgets
+            )
+        )
+    if args.shutdown_matrix:
+        print(
+            f"shutdown matrix: repeats={args.shutdown_repeats} "
+            f"borrowed_share={args.shutdown_borrowed} hold_ms={args.shutdown_hold_ms} "
+            f"shutdown_timeout={budgets.shutdown}"
+        )
+        results["shutdown_matrix"] = run_scenario(
+            run_shutdown_matrix(
+                connection_string,
+                shutdown_connections,
+                args.shutdown_borrowed,
+                args.shutdown_hold_ms,
+                args.shutdown_repeats,
+                budgets,
+            )
+        )
+    if args.saturation:
+        print(
+            f"saturation: max_size={args.max_size} hold_ms={args.saturation_hold_ms} "
+            f"bounded_max_waiting={bounded_waiting} acquire_timeout={budgets.acquire}"
+        )
+        results["saturation"] = run_scenario(
+            run_saturation(
+                connection_string,
+                args.max_size,
+                saturation_levels,
+                args.saturation_hold_ms,
+                bounded_waiting,
+                budgets,
+            )
+        )
+    if args.json:
+        document = {
+            "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "command": [os.path.basename(sys.executable), *sys.argv],
+            "arguments": vars(args),
+            "budgets_s": asdict(budgets),
+            "environment": environment,
+            "results": results,
+        }
+        with open(args.json, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, indent=2)
+            handle.write("\n")
+        print(f"wrote {args.json}")
 
 
 if __name__ == "__main__":
