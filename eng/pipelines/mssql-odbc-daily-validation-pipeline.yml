@@ -37,6 +37,7 @@ jobs:
     sqlContainer: 'sqlserver-rust-odbc-$(Build.BuildId)'
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
   - checkout: self
     clean: true
     fetchDepth: 1
@@ -195,3 +196,6 @@ jobs:
     timeoutInMinutes: 3
     env:
       DB_PASSWORD: $(DB_PASSWORD)
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true

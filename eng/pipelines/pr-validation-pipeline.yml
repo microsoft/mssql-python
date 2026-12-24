@@ -920,7 +920,9 @@ jobs:
         useAzureSQL: 'false'
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
   - checkout: self
+    clean: true
     fetchDepth: 0
 
   - script: |
@@ -1213,6 +1215,9 @@ jobs:
       docker rm test-container-$(distroName) || true
     displayName: 'Clean up $(distroName) containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -1253,6 +1258,9 @@ jobs:
         archName: 'arm64'
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -1466,6 +1474,9 @@ jobs:
       docker rm test-container-$(distroName)-$(archName) || true
     displayName: 'Clean up $(distroName) ARM64 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -1485,6 +1496,9 @@ jobs:
     - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       # Create a Docker container for testing
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9 \
@@ -1674,6 +1688,9 @@ jobs:
       docker rm test-container-rhel9 || true
     displayName: 'Clean up RHEL 9 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -1693,6 +1710,9 @@ jobs:
     - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -1899,6 +1919,9 @@ jobs:
       docker rm test-container-rhel9-arm64 || true
     displayName: 'Clean up RHEL 9 ARM64 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -1918,6 +1941,9 @@ jobs:
     - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       # Set up Docker buildx for multi-architecture support
       docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
@@ -2145,6 +2171,9 @@ jobs:
       docker rm test-container-alpine || true
     displayName: 'Clean up Alpine x86_64 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -2164,6 +2193,9 @@ jobs:
     - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -2397,6 +2429,9 @@ jobs:
       docker rm test-container-alpine-arm64 || true
     displayName: 'Clean up Alpine ARM64 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()

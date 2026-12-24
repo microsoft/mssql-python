@@ -164,6 +164,31 @@ def test_modified_pipeline_yaml_parses():
             assert isinstance(yaml.safe_load(path.read_text(encoding="utf-8")), dict), path
 
 
+def test_linux_container_jobs_restore_checkout_ownership():
+    template = "steps/restore-linux-checkout-owner.yml"
+    for filename in ENTRY_POINTS[:2]:
+        pipeline = yaml.safe_load((ROOT / filename).read_text(encoding="utf-8"))
+        jobs = [
+            job
+            for job in pipeline["jobs"]
+            if any(
+                "$(Build.SourcesDirectory):/workspace" in step.get("script", "")
+                and "docker run " in step.get("script", "")
+                for step in job.get("steps", [])
+            )
+        ]
+        assert jobs, filename
+        for job in jobs:
+            steps = job["steps"]
+            checkout = next(i for i, step in enumerate(steps) if step.get("checkout") == "self")
+            assert steps[checkout - 1] == {"template": template}
+            assert steps[checkout]["clean"] is True
+            cleanup = {"template": template, "parameters": {"cleanup": True}}
+            assert steps.index(cleanup) > max(
+                i for i, step in enumerate(steps) if "docker rm " in step.get("script", "")
+            )
+
+
 @pytest.mark.skipif(
     not shutil.which("bash") or not shutil.which("genhtml"),
     reason="Requires Bash and LCOV, as on the unified coverage runner",
