@@ -679,7 +679,15 @@ jobs:
   #   displayName: 'Publish code coverage results'
 
 - job: PytestOnMacOS
-  dependsOn: SelectRsRuntime
+  # Start slow emulated-ARM64/macOS legs only after the fast legs pass.
+  dependsOn:
+  - SelectRsRuntime
+  - NativePoolSanitation
+  - CodeQLAnalysis
+  - pytestonwindows
+  - PytestOnLinux
+  - PytestOnLinux_RHEL9
+  - PytestOnLinux_Alpine
   displayName: 'macOS x86_64'
   # Colima setup plus the full covered suite can exceed 90 minutes on hosted runners.
   timeoutInMinutes: 120
@@ -1229,7 +1237,15 @@ jobs:
 
 - job: PytestOnLinux_ARM64
   timeoutInMinutes: 120
-  dependsOn: SelectRsRuntime
+  # Start slow emulated-ARM64/macOS legs only after the fast legs pass.
+  dependsOn:
+  - SelectRsRuntime
+  - NativePoolSanitation
+  - CodeQLAnalysis
+  - pytestonwindows
+  - PytestOnLinux
+  - PytestOnLinux_RHEL9
+  - PytestOnLinux_Alpine
   variables:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux ARM64'
@@ -1700,7 +1716,15 @@ jobs:
 
 - job: PytestOnLinux_RHEL9_ARM64
   timeoutInMinutes: 90
-  dependsOn: SelectRsRuntime
+  # Start slow emulated-ARM64/macOS legs only after the fast legs pass.
+  dependsOn:
+  - SelectRsRuntime
+  - NativePoolSanitation
+  - CodeQLAnalysis
+  - pytestonwindows
+  - PytestOnLinux
+  - PytestOnLinux_RHEL9
+  - PytestOnLinux_Alpine
   variables:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux RedHat ARM64'
@@ -2181,7 +2205,15 @@ jobs:
 
 - job: PytestOnLinux_Alpine_ARM64
   timeoutInMinutes: 90
-  dependsOn: SelectRsRuntime
+  # Start slow emulated-ARM64/macOS legs only after the fast legs pass.
+  dependsOn:
+  - SelectRsRuntime
+  - NativePoolSanitation
+  - CodeQLAnalysis
+  - pytestonwindows
+  - PytestOnLinux
+  - PytestOnLinux_RHEL9
+  - PytestOnLinux_Alpine
   variables:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux Alpine ARM64'
