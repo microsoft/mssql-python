@@ -487,7 +487,7 @@ jobs:
 
   # Run tests for LocalDB
   - script: |
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-localdb.xml --capture=tee-sys --cache-clear
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-localdb.xml --cov=. --cov-report=xml:coverage-localdb.xml --capture=tee-sys --cache-clear
     displayName: 'Run tests with coverage on LocalDB'
     condition: and(succeeded(), eq(variables['sqlVersion'], 'LocalDB'))
     env:
@@ -495,7 +495,7 @@ jobs:
 
   # Run tests for SQL Server 2022
   - script: |
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-sql2022.xml --capture=tee-sys --cache-clear
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-sql2022.xml --cov=. --cov-report=xml:coverage-sql2022.xml --capture=tee-sys --cache-clear
     displayName: 'Run tests with coverage on SQL Server 2022'
     condition: and(succeeded(), eq(variables['sqlVersion'], 'SQL2022'))
     env:
@@ -504,7 +504,7 @@ jobs:
 
   # Run tests for SQL Server 2025
   - script: |
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-sql2025.xml --capture=tee-sys --cache-clear
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-sql2025.xml --cov=. --cov-report=xml:coverage-sql2025.xml --capture=tee-sys --cache-clear
     displayName: 'Run tests with coverage on SQL Server 2025'
     condition: and(succeeded(), eq(variables['sqlVersion'], 'SQL2025'))
     env:
@@ -866,7 +866,7 @@ jobs:
 
   - script: |
       echo "Build successful, running tests now"
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results.xml --capture=tee-sys --cache-clear
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results.xml --cov=. --cov-report=xml --capture=tee-sys --cache-clear
     displayName: 'Run pytest with coverage'
     env:
       DB_CONNECTION_STRING: 'Server=tcp:127.0.0.1,1433;Database=master;Uid=SA;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes'
@@ -1109,7 +1109,7 @@ jobs:
           source /opt/venv/bin/activate
           echo 'Build successful, running tests now on $(distroName) with Azure SQL'
           echo 'Using Azure SQL connection string'
-          python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName).xml --capture=tee-sys --cache-clear
+          python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName).xml --cov=. --cov-report=xml:coverage-$(distroName).xml --capture=tee-sys --cache-clear
         "
       else
         # Local SQL Server testing
@@ -1124,7 +1124,7 @@ jobs:
           source /opt/venv/bin/activate
           echo 'Build successful, running tests now on $(distroName)'
           echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
-          python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName).xml --capture=tee-sys --cache-clear
+          python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName).xml --cov=. --cov-report=xml:coverage-$(distroName).xml --capture=tee-sys --cache-clear
         "
       fi
     displayName: 'Run pytest with coverage in $(distroName) container'
@@ -1217,6 +1217,7 @@ jobs:
   - script: |
       # Copy test results from container to host
       docker cp test-container-$(distroName):/workspace/test-results-$(distroName).xml $(Build.SourcesDirectory)/
+      docker cp test-container-$(distroName):/workspace/coverage-$(distroName).xml $(Build.SourcesDirectory)/
     displayName: 'Copy test results from $(distroName) container'
     condition: always()
 
@@ -1467,7 +1468,7 @@ jobs:
         echo 'Architecture:' \$(uname -m)
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
         python main.py
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName)-$(archName).xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName)-$(archName).xml --cov=. --cov-report=xml:coverage-$(distroName)-$(archName).xml --capture=tee-sys --cache-clear
       "
     displayName: 'Run pytest with coverage in $(distroName) ARM64 container'
     env:
@@ -1476,6 +1477,7 @@ jobs:
   - script: |
       # Copy test results from container to host
       docker cp test-container-$(distroName)-$(archName):/workspace/test-results-$(distroName)-$(archName).xml $(Build.SourcesDirectory)/
+      docker cp test-container-$(distroName)-$(archName):/workspace/coverage-$(distroName)-$(archName).xml $(Build.SourcesDirectory)/
     displayName: 'Copy test results from $(distroName) ARM64 container'
     condition: always()
 
@@ -1680,7 +1682,7 @@ jobs:
         echo 'Build successful, running tests now on RHEL 9'
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
         python main.py
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9.xml --cov=. --cov-report=xml:coverage-rhel9.xml --capture=tee-sys --cache-clear
       "
     displayName: 'Run pytest with coverage in RHEL 9 container'
     env:
@@ -1689,6 +1691,7 @@ jobs:
   - script: |
       # Copy test results from container to host
       docker cp test-container-rhel9:/workspace/test-results-rhel9.xml $(Build.SourcesDirectory)/
+      docker cp test-container-rhel9:/workspace/coverage-rhel9.xml $(Build.SourcesDirectory)/
     displayName: 'Copy test results from RHEL 9 container'
     condition: always()
 
@@ -1916,7 +1919,7 @@ jobs:
         echo 'Build successful, running tests now on RHEL 9 ARM64'
         echo 'Architecture:' \$(uname -m)
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9-arm64.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9-arm64.xml --cov=. --cov-report=xml:coverage-rhel9-arm64.xml --capture=tee-sys --cache-clear
       "
     displayName: 'Run pytest with coverage in RHEL 9 ARM64 container'
     env:
@@ -1925,6 +1928,7 @@ jobs:
   - script: |
       # Copy test results from container to host
       docker cp test-container-rhel9-arm64:/workspace/test-results-rhel9-arm64.xml $(Build.SourcesDirectory)/
+      docker cp test-container-rhel9-arm64:/workspace/coverage-rhel9-arm64.xml $(Build.SourcesDirectory)/
     displayName: 'Copy test results from RHEL 9 ARM64 container'
     condition: always()
 
@@ -2167,7 +2171,7 @@ jobs:
         fi
         
         # Run pytest
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine.xml --cov=. --cov-report=xml:coverage-alpine.xml --capture=tee-sys --cache-clear
       "
     displayName: 'Run pytest with coverage in Alpine x86_64 container'
     env:
@@ -2176,6 +2180,7 @@ jobs:
   - script: |
       # Copy test results from container to host
       docker cp test-container-alpine:/workspace/test-results-alpine.xml $(Build.SourcesDirectory)/ || echo 'Failed to copy test results'
+      docker cp test-container-alpine:/workspace/coverage-alpine.xml $(Build.SourcesDirectory)/ || echo 'Failed to copy coverage results'
     displayName: 'Copy test results from Alpine x86_64 container'
     condition: always()
 
@@ -2424,7 +2429,7 @@ jobs:
         fi
         
         # Run pytest
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine-arm64.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine-arm64.xml --cov=. --cov-report=xml:coverage-alpine-arm64.xml --capture=tee-sys --cache-clear
       "
     displayName: 'Run pytest with coverage in Alpine ARM64 container'
     env:
@@ -2433,6 +2438,7 @@ jobs:
   - script: |
       # Copy test results from container to host
       docker cp test-container-alpine-arm64:/workspace/test-results-alpine-arm64.xml $(Build.SourcesDirectory)/ || echo 'Failed to copy test results'
+      docker cp test-container-alpine-arm64:/workspace/coverage-alpine-arm64.xml $(Build.SourcesDirectory)/ || echo 'Failed to copy coverage results'
     displayName: 'Copy test results from Alpine ARM64 container'
     condition: always()
 
