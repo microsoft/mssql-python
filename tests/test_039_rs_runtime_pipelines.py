@@ -160,7 +160,7 @@ def test_official_entry_points_keep_stable_defaults_without_nightly_resolution()
 
 def test_arm64_pr_runtime_matches_the_selected_abi_floor():
     pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
-    job = next(job for job in pipeline["jobs"] if job["job"] == "PytestOnLinux_ARM64")
+    job = next(job for job in _pr_jobs(pipeline) if job["job"] == "PytestOnLinux_ARM64")
     image = job["strategy"]["matrix"]["Ubuntu_ARM64"]["dockerImage"]
     distribution, version = image.split(":")
     assert distribution == "ubuntu" and tuple(map(int, version.split("."))) >= (24, 4)
