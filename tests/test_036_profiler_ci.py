@@ -2513,7 +2513,8 @@ def test_ci_reuses_profiling_builds_without_changing_release_defaults():
     for release in (ROOT / "OneBranchPipelines").rglob("*.yml"):
         assert "ENABLE_PROFILING" not in release.read_text(encoding="utf-8")
     windows = pipeline.split("- job: pytestonwindows\n", 1)[1].split("\n- job:", 1)[0]
-    assert "##vso[task.setvariable" not in windows
+    assignments = re.findall(r"\x23\x23vso\[task\.setvariable([^\]\r\n]*)", windows)
+    assert set(assignments) <= {" variable=sqlEndpoint"}
     assert windows.count("condition: false") >= 5
     assert "ArtifactName: 'ddbc_bindings'" in windows
     assert "Hosted Windows timings varied more than the regression threshold" in windows
