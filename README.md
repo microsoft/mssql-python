@@ -177,11 +177,11 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
-connections. The pooling exceptions are explicit user-assigned managed identity and
-client-secret service principal authentication, described below. This does not change
-synchronous authentication, synchronous query execution, or synchronous connection
-pooling. The async API remains under development and is not intended for production
-use.
+connections. The pooling exceptions are explicit user-assigned managed identity,
+client-secret service principal authentication and a caller-owned `token_provider`,
+described below. This does not change synchronous authentication, synchronous query
+execution, or synchronous connection pooling. The async API remains under development
+and is not intended for production use.
 
 Install the optional async Azure Identity dependencies:
 
@@ -217,8 +217,36 @@ The native key separates the Entra mode, tenant, normalized client ID, and a
 process-keyed client-secret fingerprint. Rotating a secret cannot reuse the
 previous physical session, and healthy hits acquire no token.
 
+A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
+when the installed native runtime advertises pooled token-provider support
+(`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed native pin
+(`eng/versions/mssql-python-rs.version`) does not advertise it yet; on a runtime
+without it the combination is rejected with `InterfaceError` before the provider
+is called. With support:
+
+- the provider is awaited exactly once per pooled connect, on the caller's event
+  loop and contextvars, for `https://database.windows.net/.default`, before pool
+  lookup and including when an idle session is reused
+- the returned token is the pool key: the same token reuses an idle session,
+  while a rotated token opens a new session and never reuses one logged in with
+  another token
+- an integer POSIX `expires_on` is honored with the pool's refresh margin, and a
+  token already inside that margin fails; a missing or `None` `expires_on` means
+  the expiry is unknown and the driver makes no refresh promise, while any other
+  type fails the connect
+- the driver never closes the provider and idle pooled sessions keep no reference
+  to it, its event loop or its contextvars
+- provider failures raise `OperationalError` with a sanitized cause, cancellation
+  raises `asyncio.CancelledError`, and an acquisition timeout raises
+  `OperationalError` with `pool_reason="AcquireTimeout"`; a token returned after
+  cancellation or timeout is discarded, and no other identity or unpooled
+  connection is tried
+
+The pooled provider connection string follows the custom-provider rules below
+and must not be combined with `entra_tenant` or `managed_identity_tenant`.
+
 System-assigned managed identity, certificate credentials, other Entra modes,
-`token_provider` and `Trusted_Connection=Yes` remain unsupported with the async
+raw access tokens and `Trusted_Connection=Yes` remain unsupported with the async
 pool and fail before network I/O. Pooled user-assigned managed identity also
 rejects a password. Direct, unpooled Entra connections keep the behavior
 described above.
@@ -236,8 +264,11 @@ replayed. Failed, refused or cancelled recovery makes the connection unusable,
 and `close()` discards it. Entra recovery acquires a new token on the caller's
 event loop, so by default a pooled service principal's client secret is retained
 for the whole borrow, not just the connect call. Set `ConnectRetryCount=0` to
-opt out of recovery and keep the secret only for the connect call. Pooling
-runtimes without that attribute reject a nonzero `ConnectRetryCount`.
+opt out of recovery and keep the secret only for the connect call. A pooled
+`token_provider` connection is not recovered: an omitted `ConnectRetryCount`
+means 0 and a nonzero value is rejected with `InterfaceError` before the
+provider is called. Pooling runtimes without `_ASYNC_POOL_RECOVERY_VERSION`
+reject a nonzero `ConnectRetryCount`.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based

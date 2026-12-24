@@ -16,8 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   retained for the whole borrow so recovery can acquire a new token; set
   `ConnectRetryCount=0` to disable recovery and keep the secret only for the
   connect call. A request that may have reached the server is never replayed,
-  and open transactions are not recovered. Pooling runtimes without that
-  attribute still treat an omitted value as 0 and reject a nonzero one.
+  and open transactions are not recovered. A pooled `token_provider`
+  connection is not recovered and still requires `ConnectRetryCount=0`
+  (omitted means 0). Pooling runtimes without `_ASYNC_POOL_RECOVERY_VERSION`
+  still treat an omitted value as 0 and reject a nonzero one.
 - `fetchall()` starts bounded-column fetching with at most 100 rows, growing
   once after a full batch to at most 1,000 rows. Batch sizing targets 8 MiB
   of native column data and length/null indicators, accounting for character

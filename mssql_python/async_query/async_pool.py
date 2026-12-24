@@ -11,9 +11,13 @@ Scope:
     a trusted concrete tenant passed as ``entra_tenant``; the server's authority
     must match it before credential construction. ``managed_identity_tenant``
     remains a managed-identity-only compatibility alias. Each physical login
-    acquires its own token. Certificate credentials, Trusted_Connection=Yes,
-    other Entra modes (including system-assigned managed identity) and
-    ``token_provider`` are rejected with ``InterfaceError`` before any I/O.
+    acquires its own token. A caller-owned async ``token_provider`` is pooled
+    when the native runtime advertises ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``:
+    it is awaited once per connect, including on reuse, and its exact token keys
+    the pool; the driver never closes it. Certificate credentials,
+    Trusted_Connection=Yes, other Entra modes (including system-assigned managed
+    identity) and raw access tokens are rejected with ``InterfaceError`` before
+    any I/O. ConnectRetryCount follows the Recovery rules below.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
     not change sync behavior.
 
@@ -35,9 +39,12 @@ Recovery:
     ``CancelledError``. Managed identity and service principal recovery acquire
     their token through a new credential on the caller's event loop, so a
     service principal's client secret is retained for the borrow while recovery
-    is enabled; ConnectRetryCount=0 keeps it only for the connect call. Pooling
-    runtimes without that attribute reject a nonzero ConnectRetryCount and treat
-    an omitted one as zero.
+    is enabled; ConnectRetryCount=0 keeps it only for the connect call. A pooled
+    ``token_provider`` connection is not recovered: an omitted ConnectRetryCount
+    is treated as zero and a nonzero one is rejected with ``InterfaceError``
+    before the provider is awaited or any I/O. Pooling runtimes without
+    ``_ASYNC_POOL_RECOVERY_VERSION`` reject a nonzero ConnectRetryCount and
+    treat an omitted one as zero.
 
 Ownership:
     Create the pool inside a running event loop. It is bound to that loop and to
@@ -58,12 +65,13 @@ Configuration:
 
 Keys:
     Connections are reused only between requests whose effective settings
-    match: endpoint, database, SQL login and password or Entra tenant, auth
-    mode, normalized client ID and credential fingerprint, application name and
-    intent, TLS and certificate settings, packet size, keep-alive, IP
-    preference, login timeout and recovery settings. Rotating a client secret
-    selects a different physical session. Autocommit and ``isolation_level`` are
-    reapplied to each checkout and do not partition.
+    match: endpoint, database, SQL login and password, Entra tenant, auth mode,
+    normalized client ID and credential fingerprint, or exact provider token,
+    application name and intent, TLS and certificate settings, packet size,
+    keep-alive, IP preference, login timeout and recovery settings. Rotating a
+    client secret or provider token selects a different physical session.
+    Autocommit and ``isolation_level`` are reapplied to each checkout and do not
+    partition.
 
 Connect:
     ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for

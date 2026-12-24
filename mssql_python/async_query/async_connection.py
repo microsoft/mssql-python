@@ -134,7 +134,15 @@ class _AsyncConnection:
         ``token_provider`` supplies a caller-owned async credential. It cannot
         be combined with Authentication, UID, PWD, or Trusted_Connection=Yes.
         Py-core acquires tokens and manages built-in azure.identity.aio
-        credentials; it never closes a caller-supplied provider.
+        credentials; it never closes a caller-supplied provider. With ``pool``
+        and a native runtime advertising ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``,
+        the provider is awaited exactly once per connect on the caller's loop
+        and contextvars, including when an idle session is reused. The exact
+        token keys the pool: an equal token may reuse a session, a rotated token
+        opens a new one, and no other identity is tried. It cannot be combined
+        with ``entra_tenant`` or ``managed_identity_tenant``. Older runtimes
+        reject the combination with ``InterfaceError`` before calling the
+        provider.
 
         ``pool`` borrows a reset session from an internal ``_AsyncPool``. A
         native runtime exposing ``entra_tenant`` accepts explicit user-assigned
@@ -144,8 +152,9 @@ class _AsyncConnection:
         combined. The committed ``0.6.0`` native pin predates service principal
         pooling. A native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION``
         recovers a borrowed session like a direct one, under ConnectRetryCount
-        and ConnectRetryInterval; older pooling runtimes reject a nonzero
-        ConnectRetryCount.
+        and ConnectRetryInterval, except with a pooled ``token_provider``, which
+        still rejects a nonzero ConnectRetryCount; older pooling runtimes reject
+        a nonzero ConnectRetryCount.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
