@@ -430,7 +430,7 @@ def _native_pools_service_principal():
     return "entra_tenant" in (getattr(connect, "__text_signature__", None) or "")
 
 
-# The release build tests the committed native pin, which can predate pooled identity.
+# Release validation also exercises the committed native pin, which can predate branch modes.
 requires_pooled_identity = pytest.mark.skipif(
     not _native_pools_managed_identity(),
     reason="installed mssql-python-rs predates pooled managed identity",
@@ -801,14 +801,46 @@ async def test_pooled_managed_identity_wrapper_interrupt_releases_capacity(
         assert pooled_identity.get_last_access_token() == credentials.instances[1].token
 
 
-def _raise_private_failure(name):
+def _raise_private_failure(name, secret=None):
+    suffix = f": {secret}" if secret is not None else ""
     try:
-        raise RuntimeError(f"private-{name}-inner-diagnostic")
+        raise RuntimeError(f"private-{name}-inner-diagnostic{suffix}")
     except RuntimeError as cause:
-        error = RuntimeError(f"private-{name}-outer-diagnostic")
+        error = RuntimeError(f"private-{name}-outer-diagnostic{suffix}")
         if hasattr(error, "add_note"):
-            error.add_note(f"private-{name}-note")
+            error.add_note(f"private-{name}-note{suffix}")
         raise error from cause
+
+
+def _rendered_chain(error):
+    """Renders every exception reachable from `error`, including suppressed contexts."""
+    rendered, pending, seen = [], [error], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        rendered.extend(traceback.format_exception(current))
+        rendered.append(repr(current))
+        rendered.extend(map(repr, current.args))
+        rendered.extend(getattr(current, "__notes__", ()))
+        pending.extend((current.__cause__, current.__context__))
+    return "".join(rendered)
+
+
+def test_rendered_chain_reaches_a_suppressed_context():
+    try:
+        try:
+            _raise_private_failure("chain")
+        except RuntimeError:
+            raise OperationalError("sanitized", "sanitized") from None
+    except OperationalError as error:
+        assert "private-chain-outer-diagnostic" not in "".join(traceback.format_exception(error))
+        rendered = _rendered_chain(error)
+    for sentinel in ("inner-diagnostic", "outer-diagnostic", "note"):
+        if sentinel == "note" and sys.version_info < (3, 11):
+            continue
+        assert f"private-chain-{sentinel}" in rendered
 
 
 async def test_private_failure_fixture_preserves_explicit_chain():
@@ -821,14 +853,33 @@ async def test_private_failure_fixture_preserves_explicit_chain():
         assert caught.value.__notes__ == ["private-fixture-note"]
 
 
-@requires_pooled_identity
+@pytest.mark.parametrize(
+    "provider",
+    (
+        pytest.param("managed-identity", marks=requires_pooled_identity),
+        pytest.param("service-principal", marks=requires_pooled_service_principal),
+    ),
+)
 @pytest.mark.parametrize("failure", ("token", "close"))
-async def test_pooled_managed_identity_wrapper_redacts_provider_failures(
-    connection_string, pooled_identity, credentials, driver_log, failure
+async def test_pooled_wrapper_redacts_provider_failures(
+    connection_string, pooled_identity, credentials, driver_log, provider, failure
 ):
+    service_principal = provider == "service-principal"
+    client_secret = "connection-client-secret-sentinel" if service_principal else None
+    connection_value = (
+        _service_principal(connection_string, credential=client_secret)
+        if client_secret is not None
+        else _identity(connection_string)
+    )
+    tenant_options = (
+        {"entra_tenant": ENTRA_TENANT}
+        if service_principal
+        else {"managed_identity_tenant": MI_TENANT}
+    )
+
     async def token(credential):
         if failure == "token":
-            _raise_private_failure("token")
+            _raise_private_failure("token", client_secret)
         return SimpleNamespace(
             token=credential.token,
             expires_on=int(time.time()) + 3600,
@@ -836,28 +887,31 @@ async def test_pooled_managed_identity_wrapper_redacts_provider_failures(
 
     async def close(_credential):
         if failure == "close":
-            _raise_private_failure("close")
+            _raise_private_failure("close", client_secret)
 
     credentials.get_hook = token
     credentials.close_hook = close
     async with _identity_pool() as pool:
         with pytest.raises(OperationalError) as caught:
             await _AsyncConnection.connect(
-                _identity(connection_string),
+                connection_value,
                 autocommit=True,
                 pool=pool,
-                managed_identity_tenant=MI_TENANT,
                 python_logger=driver_logging.logger,
+                **tenant_options,
             )
 
         failed = credentials.instances[0]
         await asyncio.wait_for(failed.closed.wait(), 5)
-        rendered = "".join(traceback.format_exception(caught.value))
-        for sentinel in (
+        rendered = _rendered_chain(caught.value)
+        sentinels = [
             f"private-{failure}-inner-diagnostic",
             f"private-{failure}-outer-diagnostic",
             f"private-{failure}-note",
-        ):
+        ]
+        if client_secret is not None:
+            sentinels.append(client_secret)
+        for sentinel in sentinels:
             assert sentinel not in rendered
             assert sentinel not in driver_log.text
         assert "Async exception translation" in driver_log.text
@@ -873,14 +927,15 @@ async def test_pooled_managed_identity_wrapper_redacts_provider_failures(
         credentials.get_hook = successful_token
         credentials.close_hook = None
         replacement = await _AsyncConnection.connect(
-            _identity(connection_string),
+            connection_value,
             autocommit=True,
             pool=pool,
-            managed_identity_tenant=MI_TENANT,
+            **tenant_options,
         )
         await assert_query(replacement)
         await replacement.close()
         assert len(credentials.instances) == 2
+        assert failed.close_calls == 1
         assert credentials.instances[1].close_calls == 1
         assert pooled_identity.get_last_access_token() == credentials.instances[1].token
 
@@ -993,7 +1048,7 @@ async def test_pooled_token_provider_inside_refresh_margin_fails_closed(
             with pytest.raises(OperationalError) as caught:
                 await _pooled_provider_connect(connection_string, pool, provider)
         assert caught.value.pool_reason == "TokenExpired"
-        assert provider.token not in "".join(traceback.format_exception(caught.value))
+        assert provider.token not in _rendered_chain(caught.value)
         assert pooled_provider_server.connection_count() == 0
     finally:
         await provider.close()
@@ -1014,7 +1069,7 @@ async def test_pooled_token_provider_redacts_failures_without_fallback(
                 await _pooled_provider_connect(
                     connection_string, pool, provider, python_logger=driver_logging.logger
                 )
-            rendered = "".join(traceback.format_exception(caught.value))
+            rendered = _rendered_chain(caught.value)
             for sentinel in (
                 "private-pooled-provider-inner-diagnostic",
                 "private-pooled-provider-outer-diagnostic",

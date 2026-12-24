@@ -47,6 +47,14 @@ def _native_pools_managed_identity():
     return "managed_identity_tenant" in (getattr(connect, "__text_signature__", None) or "")
 
 
+def _native_pools_entra_tenant():
+    try:
+        connect = load_py_core().PyAsyncConnection.connect
+    except ImportError:
+        return False
+    return "entra_tenant" in (getattr(connect, "__text_signature__", None) or "")
+
+
 def _native_pools_token_provider():
     try:
         version = getattr(load_py_core(), "_ASYNC_POOL_TOKEN_PROVIDER_VERSION", None)
@@ -1503,6 +1511,14 @@ async def test_pool_rejects_token_provider_before_io():
         (";Trusted_Connection=Yes", {}),
         (";ConnectRetryCount=1", {}),
         ("", {"managed_identity_tenant": "test-tenant"}),
+        pytest.param(
+            "",
+            {"entra_tenant": "test-tenant"},
+            marks=pytest.mark.skipif(
+                not _native_pools_entra_tenant(),
+                reason="installed mssql-python-rs predates entra_tenant",
+            ),
+        ),
     ),
     ids=(
         "managed-identity",
@@ -1515,6 +1531,7 @@ async def test_pool_rejects_token_provider_before_io():
         "trusted",
         "retry-count",
         "managed-identity-tenant",
+        "entra-tenant",
     ),
 )
 async def test_pooled_token_provider_rejects_invalid_combinations_before_io(

@@ -177,8 +177,9 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
-connections. The pooling exceptions are explicit user-assigned managed identity
-and a caller-owned `token_provider`, described below. This does not change synchronous authentication, synchronous query
+connections. The pooling exceptions are explicit user-assigned managed identity,
+client-secret service principal authentication and a caller-owned `token_provider`,
+described below. This does not change synchronous authentication, synchronous query
 execution, or synchronous connection pooling. The async API remains under development
 and is not intended for production use.
 
@@ -201,8 +202,9 @@ The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 
 Explicit user-assigned managed identity and client-secret service principal
 authentication can opt into the internal `_AsyncPool` only when the installed
-native `mssql-python-rs` runtime exposes that support. The committed `0.5.0`
-native pin predates both paths, so pinned release validation skips them.
+native `mssql-python-rs` runtime exposes that support. The committed `0.6.0`
+native pin supports managed identity pooling but predates service principal
+pooling, so pinned release validation skips the service principal path.
 
 For managed identity, supply `Authentication=ActiveDirectoryMSI`, the non-nil
 client UUID in `UID`, the trusted concrete tenant in
@@ -217,9 +219,10 @@ previous physical session, and healthy hits acquire no token.
 
 A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
 when the installed native runtime advertises pooled token-provider support
-(`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed `0.5.0` native pin does not
-include it; on that runtime the combination is rejected with `InterfaceError`
-before the provider is called. With support:
+(`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed native pin
+(`eng/versions/mssql-python-rs.version`) does not advertise it yet; on a runtime
+without it the combination is rejected with `InterfaceError` before the provider
+is called. With support:
 
 - the provider is awaited exactly once per pooled connect, on the caller's event
   loop and contextvars, for `https://database.windows.net/.default`, before pool
@@ -244,12 +247,13 @@ and must not be combined with `entra_tenant` or `managed_identity_tenant`.
 
 `Authentication=ActiveDirectoryDefault` can opt into the internal `_AsyncPool`
 when the installed native runtime advertises pooled Default support
-(`_ASYNC_POOL_DEFAULT_VERSION`). The committed `0.5.0` native pin does not
-include it. Supply the trusted concrete Azure Public tenant in `entra_tenant`
-and no `UID`, `PWD`, `token_provider` or `managed_identity_tenant`; a missing,
-empty or multi-tenant (`common`, `organizations`, `consumers`) tenant is
-rejected with `InterfaceError` before any credential is created or socket is
-opened. With support:
+(`_ASYNC_POOL_DEFAULT_VERSION`). The committed native pin
+(`eng/versions/mssql-python-rs.version`) does not advertise it yet; on a runtime
+without it pooled Default fails before any I/O. Supply the trusted concrete
+Azure Public tenant in `entra_tenant` and no `UID`, `PWD`, `token_provider` or
+`managed_identity_tenant`; a missing, empty or multi-tenant (`common`,
+`organizations`, `consumers`) tenant is rejected with `InterfaceError` before
+any credential is created or socket is opened. With support:
 
 - each pooled connect creates one driver-owned `DefaultAzureCredential` on the
   caller's event loop and requests one token for
@@ -334,7 +338,7 @@ until credential tasks settle. Async cancellation propagates as
 
 Regular pytest jobs run mocked authentication contract tests and local SQL Server
 query integration tests using `DB_CONNECTION_STRING`, like synchronous testing.
-A dedicated Python 3.12 `AsyncEntraNative` matrix runs authentication regressions
+A dedicated Python 3.12 set of `AsyncEntraNative_*` jobs runs authentication regressions
 on Linux, Windows, and macOS. Linux/macOS exercise the real mssql-python → py-core
 FedAuth connection path against a mock TDS server, mocking
 only the Azure credentials. It verifies built-in modes, custom providers, scope

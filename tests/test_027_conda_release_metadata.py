@@ -88,7 +88,7 @@ def test_linux_qemu_setup_requires_supported_packages_and_enabled_handler(tmp_pa
         1,
     )[0].rsplit("              - bash: |\n", 1)[1]
     handler = tmp_path / "handler"
-    emulator = tmp_path / "qemu-aarch64"
+    emulator = tmp_path / "qemu-aarch64-static"
     emulator.touch()
     interpreter = emulator
     if state in {"symlinked-interpreter", "broken-symlink"}:
@@ -111,16 +111,16 @@ def test_linux_qemu_setup_requires_supported_packages_and_enabled_handler(tmp_pa
             newline="\n",
         )
     setup = setup.replace("/proc/sys/fs/binfmt_misc/qemu-aarch64", handler.as_posix())
-    setup = setup.replace("/usr/bin/qemu-aarch64", emulator.as_posix())
+    setup = setup.replace("/usr/bin/qemu-aarch64-static", emulator.as_posix())
     mocks = r"""
 sudo() {
   case "$*" in
-    "apt-get update"|"apt-get install -y qemu-user qemu-user-binfmt libc6-arm64-cross"|\
+    "apt-get update"|"apt-get install -y qemu-user-static libc6-arm64-cross"|\
     "systemctl restart systemd-binfmt.service") printf '%s\n' "$*" ;;
     *) echo "Unexpected privileged command: $*" >&2; return 1 ;;
   esac
 }
-qemu-aarch64() { echo "QEMU_VERSION_CHECK"; }
+qemu-aarch64-static() { echo "QEMU_VERSION_CHECK"; }
 test() {
   if [[ "$*" == "-x /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1" ]]; then
     [[ "$TEST_STATE" != missing-loader ]]
@@ -140,10 +140,7 @@ test() {
     if state in {"ready", "symlinked-interpreter"}:
         assert result.returncode == 0, output
         assert (
-            output.splitlines().count(
-                "apt-get install -y qemu-user qemu-user-binfmt libc6-arm64-cross"
-            )
-            == 1
+            output.splitlines().count("apt-get install -y qemu-user-static libc6-arm64-cross") == 1
         ), output
         assert "systemctl restart systemd-binfmt.service" in output
         assert "QEMU_VERSION_CHECK" in output
@@ -2017,7 +2014,7 @@ def test_dry_release_shares_the_official_publisher_without_credentials():
     assert "path: s" in guarded_job
     assert (
         "WindowsContainerImage: 'onebranch.azurecr.io/windows/ltsc2022/vse2022"
-        "@sha256:d627cfbe15f21c34cfde8db6131c39adcc6577fc3b9d504cb4b43bfcef5de87a'"
+        "@sha256:989020a7f347552ad8679ce400e00f54eaa160741e4cb02ecc81af94e44a911f'"
         in guarded_job.split("            steps:\n", 1)[0]
     )
     assert pipeline.count("task: UsePythonVersion@0") == 1

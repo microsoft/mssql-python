@@ -279,6 +279,7 @@ class FailedBindingBuffers {
     explicit FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers);
     ~FailedBindingBuffers();
     void release() { _buffers.reset(); }
+    void adopt(std::vector<std::shared_ptr<void>>& buffers) noexcept { _buffers->swap(buffers); }
 #ifdef MSSQL_ARROW_TEST_INTERPOSITION
     std::weak_ptr<void> firstBufferForTest() const {
         if (_buffers && !_buffers->empty()) return _buffers->front();
@@ -333,6 +334,7 @@ class SqlHandle {
               std::shared_ptr<SqlHandle> parent = nullptr);
     ~SqlHandle();
     SQLHANDLE get() const;
+    void checkArrayBindingIdle() const;
     SQLSMALLINT type() const;
     void free();
     void freeChecked();
@@ -346,6 +348,18 @@ class SqlHandle {
     // unavailable.
     void cancel();
     bool isImplicitlyFreed() const { return _implicitly_freed; }
+    // Runs call under the parent cleanup gate unless parent cleanup already freed
+    // this statement, so disconnect cannot free it during the call. Release the
+    // GIL first.
+    template <typename Call>
+    bool runIfNotImplicitlyFreed(Call&& call) {
+        auto cleanupLock = lockForCleanup();
+        if (_implicitly_freed || (_cleanupState && _cleanupState->disconnected)) {
+            return false;
+        }
+        call();
+        return true;
+    }
     void retainFailedParameters(std::vector<std::shared_ptr<void>> buffers);
     void retainFailedBindings(std::shared_ptr<FailedBindingBuffers> buffers);
     bool cleanupFailed() const { return _cleanupState && _cleanupState->childFreeFailed; }
@@ -425,10 +439,25 @@ class SqlHandle {
     // boundParamBuffers: buffers the bound APD records point at. Kept alive
     //   until they are rebound, reset or the statement is freed (the member
     //   outlives SQLFreeHandle in ~SqlHandle), so the APD never references
-    //   freed memory between executions.
+    //   freed memory between executions. When an array binding's exception-
+    //   cleanup reset fails, a statement free fails with array binding storage,
+    //   or SQLExecute_wrap's exception cleanup fails both reset and free, they
+    //   move into _failedBindingBuffers (registered with the connection
+    //   immediately) until native cleanup succeeds. Other failed resets, such
+    //   as the pre-bind reset, leave them here.
+    // bindingParameterArray: set while BindParameterArray runs Python
+    //   conversion callbacks; same-statement execute/free are rejected and
+    //   parent cleanup defers releasing these buffers to BindParameterArray's
+    //   exception cleanup.
+    // arrayBindingRetention: preallocated before the first array bind so a
+    //   failed reset or free can transfer ownership without allocating.
     bool paramsBound = false;
+    std::atomic<bool> bindingParameterArray{false};  // Read by GIL-less parent cleanup.
+    // Set by connection close during array binding; the next guarded-bind check fails.
+    std::atomic<bool> arrayBindingAborted{false};
     std::vector<ParamBindSignature> boundParamSignature;
     std::vector<std::shared_ptr<void>> boundParamBuffers;
+    std::shared_ptr<FailedBindingBuffers> arrayBindingRetention;
     // Address reuse additionally requires a matching nonempty signature.
     std::vector<ParamBindAddress> boundParamAddresses;
     std::string boundParamEncoding;
@@ -444,9 +473,13 @@ class SqlHandle {
     std::shared_ptr<PendingArrowRows> _pendingArrowRows;
     // The caller must release the GIL before waiting for native cleanup.
     std::unique_lock<std::mutex> lockForCleanup() const;
+    void registerFailedBindings();
+    // Skips the array-binding check so the noexcept destructor cannot throw;
+    // no binding can be in progress once the last owner is gone.
+    SQLRETURN freeHandleUnchecked(ErrorInfo* error);
     SQLSMALLINT _type;
     SQLHANDLE _handle;
-    bool _implicitly_freed = false;  // Tracks if handle was freed by parent
+    std::atomic<bool> _implicitly_freed{false};  // Tracks if handle was freed by parent
     std::shared_ptr<ConnectionCleanupState> _cleanupState;
     // Native parameter or fetch storage left installed after failed cleanup.
     // The connection also retains this native storage if the wrapper is dropped.

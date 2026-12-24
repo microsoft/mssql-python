@@ -46,12 +46,13 @@ Configuration:
 
 Keys:
     Connections are reused only between requests whose effective settings
-    match: endpoint, database, SQL login and password or Entra tenant, auth
-    mode, normalized client ID and credential fingerprint, or exact provider or
-    Default token, application name and intent, TLS and certificate settings, packet
-    size, keep-alive, IP preference, login timeout and recovery settings.
-    Rotating a client secret selects a different physical session. Autocommit
-    and ``isolation_level`` are reapplied to each checkout and do not partition.
+    match: endpoint, database, SQL login and password, Entra tenant, auth mode,
+    normalized client ID and credential fingerprint, or exact provider or
+    Default token, application name and intent, TLS and certificate settings,
+    packet size, keep-alive, IP preference, login timeout and recovery settings.
+    Rotating a client secret, provider token or Default token selects a
+    different physical session. Autocommit and ``isolation_level`` are
+    reapplied to each checkout and do not partition.
 
 Connect:
     ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
