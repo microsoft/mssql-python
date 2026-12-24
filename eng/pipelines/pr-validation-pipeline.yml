@@ -1373,6 +1373,7 @@ jobs:
       docker exec test-container-$(distroName)-$(archName) bash -c "
         set -euo pipefail
         # Create a virtual environment
+        python3 -c 'import sys; assert sys.version_info >= (3, 11), \"PR nightly runtime requires Python 3.11+\"'
         python3 -m venv /opt/venv
         source /opt/venv/bin/activate
 
