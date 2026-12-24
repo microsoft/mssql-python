@@ -2303,6 +2303,7 @@ async def test_unsupported_attrs_before_is_interface_error_before_io(attrs_befor
         (";PWD=pass", {}),
         (";Trusted_Connection=Yes", {}),
         ("", {"managed_identity_tenant": "test-tenant"}),
+        ("", {"entra_tenant": "test-tenant"}),
         ("", {"token_provider": object()}),
     ),
     ids=(
@@ -2314,6 +2315,7 @@ async def test_unsupported_attrs_before_is_interface_error_before_io(attrs_befor
         "pwd",
         "trusted",
         "tenant",
+        "entra-tenant",
         "provider",
     ),
 )

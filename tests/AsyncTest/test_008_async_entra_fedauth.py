@@ -1306,9 +1306,10 @@ def _native_pool_available():
         (";UID=user;PWD=pass", {}),
         (";Trusted_Connection=Yes", {}),
         ("", {"managed_identity_tenant": MI_TENANT}),
+        ("", {"entra_tenant": ENTRA_TENANT}),
         ("", {"token_provider": "provider"}),
     ),
-    ids=("managed-identity", "sql-login", "trusted", "tenant", "provider"),
+    ids=("managed-identity", "sql-login", "trusted", "tenant", "entra-tenant", "provider"),
 )
 async def test_raw_token_conflicts_fail_before_io_without_the_token(
     connection_string, fedauth_server, credentials, driver_log, suffix, arguments, pooled

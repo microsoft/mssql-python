@@ -142,6 +142,7 @@ def reject_access_token_conflicts(
     context: Mapping[str, Any],
     *,
     token_provider: object,
+    entra_tenant: Optional[str],
     managed_identity_tenant: Optional[str],
 ) -> None:
     """Reject the sync raw-token conflicts before any native call or socket."""
@@ -164,6 +165,8 @@ def reject_access_token_conflicts(
     ]
     if str(context.get("trusted_connection", "")).lower() == "yes":
         conflicts.append("Trusted_Connection")
+    if entra_tenant is not None:
+        conflicts.append("entra_tenant")
     if managed_identity_tenant is not None:
         conflicts.append("managed_identity_tenant")
     if conflicts:
