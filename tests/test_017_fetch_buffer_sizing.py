@@ -454,7 +454,8 @@ def _run_case(case):
                     assert "unbind" in events
                     if case == "fetchall-oversized-active-rowset":
                         row_bytes = sum(length + ct.sizeof(sql_len) for _, _, length in bindings)
-                        assert budget // row_bytes > 100
+                        # Above 200 rows FetchAll binds only 100, losing the oversized-but-bound case.
+                        assert 100 < budget // row_bytes <= 200
                 elif case in _FETCH_STATUS_CASES:
                     fetch_rows = (
                         (lambda: cursor.fetchmany(100))
