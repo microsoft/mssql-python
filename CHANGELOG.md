@@ -7,6 +7,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Changed
+- Internal async pooled connections (`_AsyncPool`) recover a broken borrowed
+  session when the installed `mssql-python-rs` runtime exposes
+  `_ASYNC_POOL_RECOVERY_VERSION`. Recovery is on by default for pools: an
+  omitted `ConnectRetryCount` now means 1 rather than 0, matching direct async
+  connections, so existing pools pick this up when the runtime is upgraded.
+  While recovery is enabled, a pooled service principal's client secret is
+  retained for the whole borrow so recovery can acquire a new token; set
+  `ConnectRetryCount=0` to disable recovery and keep the secret only for the
+  connect call. A request that may have reached the server is never replayed,
+  and open transactions are not recovered. Pooling runtimes without that
+  attribute still treat an omitted value as 0 and reject a nonzero one.
 - `fetchall()` starts bounded-column fetching with at most 100 rows, growing
   once after a full batch to at most 1,000 rows. Batch sizing targets 8 MiB
   of native column data and length/null indicators, accounting for character
