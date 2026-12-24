@@ -1,9 +1,10 @@
 """Internal asyncio connection pool backed by mssql-py-core.
 
-``_AsyncPool`` is an internal, opt-in preview. It is not public API, and its
-names, defaults and behavior may change. The native pool owns capacity, reset,
-cleanup and the canonical pool key; this module only binds that pool to the
-Python connection-string API.
+``_AsyncPool`` is an opt-in preview, also exported as the draft public name
+``mssql_python.async_query.AsyncPool`` pending API-owner approval. It is not
+stable public API, and its names, defaults and behavior may change. The native
+pool owns capacity, reset, cleanup and the canonical pool key; this module only
+binds that pool to the Python connection-string API.
 
 Scope:
     SQL-password authentication, explicit user-assigned managed identity and

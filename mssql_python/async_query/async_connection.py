@@ -136,7 +136,8 @@ class _AsyncConnection:
         Py-core acquires tokens and manages built-in azure.identity.aio
         credentials; it never closes a caller-supplied provider.
 
-        ``pool`` borrows a reset session from an internal ``_AsyncPool``. A
+        ``pool`` borrows a reset session from an ``AsyncPool`` (the draft
+        public name for ``_AsyncPool``); ``None`` keeps the direct path. A
         native runtime exposing ``entra_tenant`` accepts explicit user-assigned
         managed identity and client-secret service principal authentication.
         ``managed_identity_tenant`` remains a managed-identity-only

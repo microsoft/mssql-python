@@ -43,17 +43,19 @@ assert "mssql_python.vector" not in sys.modules
     )
 
 
-def test_async_entry_points_are_internal():
+def test_async_entry_points_keep_internal_names():
     from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
     from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
     from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
 
+    # The draft public names alias these classes (see test_010_async_public_api),
+    # so the existing class names, reprs and private imports stay unchanged.
     assert _AsyncConnection.__name__ == "_AsyncConnection"
     assert _AsyncCursor.__name__ == "_AsyncCursor"
     assert _AsyncPool.__name__ == "_AsyncPool"
     for name in ("AsyncConnection", "AsyncCursor", "AsyncPool"):
-        assert not hasattr(async_query, name)
-        assert name not in async_query.__all__
+        assert getattr(async_query, name) is getattr(async_query, f"_{name}")
+        assert name in async_query.__all__
         assert f"_{name}" not in async_query.__all__
 
 
