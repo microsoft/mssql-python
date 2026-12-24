@@ -344,6 +344,113 @@ This favors bounded validation latency over trying every idle connection during 
 
 Raw tokens in `attrs_before[1256]` must be `bytes` or `bytearray` containing a four-byte little-endian payload length followed by the expanded token bytes (normally UTF-16LE, without a terminator). The length must exactly match a non-empty, even-length payload, and the entire buffer must fit ODBC's signed 32-bit length argument. Malformed structures, including empty buffers, raise `OperationalError` before pool checkout or passing the token to ODBC. The shared native validation also covers both deferred token factory return formats when invoked, including near-expiry refreshes before same-token pooled reuse; dictionaries without a token remain valid. It does not parse JWTs or validate credential expiry, signatures, or audiences.
 
+### Async connection pooling (preview)
+
+> **Draft, pending API-owner approval (ADO work item 50635).**
+> The async API is under active development and is not intended for production
+> use. Names, defaults, behavior, and error handling may change without notice.
+> This section describes the current preview; it is not a support statement.
+
+`mssql_python.async_query` exports the draft public names `AsyncConnection`,
+`AsyncCursor`, and `AsyncPool`. They are the same classes as the internal names
+`_AsyncConnection`, `_AsyncCursor`, and `_AsyncPool`, which remain importable.
+`AsyncPool` wraps the native pool manager in the `mssql-python-rs` runtime; the
+Python layer adds no second pool and no pool key of its own.
+
+```python
+import asyncio
+import os
+
+from mssql_python.async_query import AsyncConnection, AsyncPool
+
+
+async def main():
+    # The three timeouts are required; the values here are illustrative only.
+    async with AsyncPool(acquire_timeout=30, cleanup_timeout=10, shutdown_timeout=30) as pool:
+        async with await AsyncConnection.connect(
+            os.environ["DB_CONNECTION_STRING"], pool=pool
+        ) as connection:
+            cursor = connection.cursor()
+            try:
+                await cursor.execute("SELECT 1")
+                print(await cursor.fetchone())
+            finally:
+                await cursor.close()
+
+
+asyncio.run(main())
+```
+
+`AsyncConnection.connect(...)` without `pool` (or with `pool=None`) keeps the existing
+direct, unpooled path. The positional parameters `connection_str`, `autocommit`,
+`timeout`, and `python_logger` keep their order and meaning; `pool`, `acquire_timeout`,
+`isolation_level`, `token_provider`, `entra_tenant`, and `managed_identity_tenant` are
+keyword-only.
+
+| Setting | Where | Default | Notes |
+|---|---|---|---|
+| `acquire_timeout` | `AsyncPool` (required); optional per-call override on `connect` | Not yet chosen; required | Finite positive seconds. One deadline for the whole connect: Python preparation, queueing, login, and reset. Expiry raises `OperationalError` with `pool_reason="AcquireTimeout"`. |
+| `cleanup_timeout` | `AsyncPool` (required) | Not yet chosen; required | Finite positive seconds for returning a connection on `close()` or context exit. |
+| `shutdown_timeout` | `AsyncPool` (required) | Not yet chosen; required | Finite positive seconds for `aclose()` or pool context exit. Expiry raises `OperationalError` with `pool_reason="ShutdownTimeout"`; a later `aclose()` can finish shutdown. |
+| `max_size` | `AsyncPool` | `100` | Positive integer, per pool key. |
+| `max_waiting` | `AsyncPool` | `None` (no limit) | Positive integer, per pool key. |
+| `idle_timeout` | `AsyncPool` | `600` | Seconds; zero allowed. Pruned on the next acquisition, not by a background task. |
+| `isolation_level` | `connect` | `READ COMMITTED` for pooled checkouts | `READ UNCOMMITTED`, `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, or `SNAPSHOT`. Direct connects without it keep their existing initialization. |
+
+All `AsyncPool` arguments are keyword-only. Zero, negative, boolean, non-finite and, for
+`max_size` and `max_waiting`, non-integer values are rejected with `InterfaceError`
+naming the setting (zero is allowed only for `idle_timeout`). The timeout defaults are
+deliberately not chosen yet: they need team agreement and workload validation, so
+omitting them raises `TypeError`. Settings cannot be changed on a live pool; close it
+and create a new one.
+
+- **Event loop binding:** create the pool inside a running event loop. It is bound to
+  that loop and to the creating process. Use from another loop, or after `os.fork()`,
+  raises `InterfaceError`. Create pools and connections per loop and per process.
+- **Per-key `max_size`:** connections are reused only between requests with the same
+  effective settings and identity (server, database, login and password or Entra
+  identity, authentication mode, application name and intent, TLS settings, packet
+  size, and similar options). Each key has its own limit, so two keys can hold up to
+  `2 * max_size` connections. Separate `AsyncPool` objects have separate limits; this is
+  not a server-wide connection cap.
+- **`max_waiting` and `WaitQueueFull`:** callers wait in FIFO order per key. When a key
+  already has `max_waiting` queued callers, connect raises `OperationalError` with
+  `pool_reason="WaitQueueFull"` immediately. It does not open a direct connection or use
+  capacity; a retry joins the back of the queue.
+- **Lifecycle:** `disable()` stops admission and discards idle connections; checked-out
+  connections stay usable. `enable()` resumes with the same settings. A request admitted
+  while the pool is disabled opens a direct connection owned by the caller; once
+  admitted, timeouts, closure, and errors never fall back to a direct connection.
+  `aclose()` and pool context exit are permanent; later connects raise `InterfaceError`
+  with `pool_reason="Closed"`.
+- **Return:** `close()` rolls back an active transaction and returns a clean session.
+  A clean `async with` exit commits when autocommit is off; an exceptional exit rolls
+  back. Interrupted, cancelled, or failed sessions are discarded, not reused.
+- **Sync pooling is separate:** `mssql_python.pooling(...)` continues to control only
+  the synchronous ODBC pool. `AsyncPool` does not read or change it.
+
+**Support boundary.** The table reflects what the current code accepts with the pinned
+`mssql-python-rs` runtime (`0.6.0`). Pooled checks run before any network I/O.
+
+| Authentication | Direct (`pool=None`) | Pooled (`pool=AsyncPool(...)`) |
+|---|---|---|
+| SQL password (`UID`/`PWD`, `Authentication=SqlPassword`) | Accepted | Accepted |
+| `Trusted_Connection=Yes` | Accepted | Rejected (`InterfaceError`) |
+| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, user-assigned (client ID in `UID`, plus `managed_identity_tenant` or `entra_tenant`) | Accepted | Accepted when the native runtime exposes `managed_identity_tenant` (0.6.0 does) |
+| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, system-assigned (no `UID`) | Accepted | Rejected (`InterfaceError`) |
+| `ActiveDirectoryServicePrincipal` with client secret (plus `entra_tenant`) | Accepted | Accepted only with a native runtime that exposes `entra_tenant`; 0.6.0 does not, so it raises `NotSupportedError` |
+| `ActiveDirectoryDefault` | Accepted | Rejected (`InterfaceError`) |
+| `token_provider` (caller-owned async credential) | Accepted | Rejected (`InterfaceError`) |
+| Other `Authentication` values (for example `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, `ActiveDirectoryInteractive`) | Rejected (`NotSupportedError`) | Rejected (`NotSupportedError`) |
+
+Pooled connections also reject a nonzero `ConnectRetryCount` (omitted is treated as
+zero). "Accepted" means the code admits the request; it is not a support claim. In this
+repository, pooled SQL password authentication has live tests against SQL Server, and
+pooled managed identity and service principal paths have only mocked or loopback tests.
+No platform or authentication combination is claimed as supported until it has real
+evidence and the release gates pass; combinations without live evidence stay
+unclaimed.
+
 ### DBAPI v2.0 Compliance
  
 The Microsoft **mssql-python** module is designed to be fully compliant with the DB API 2.0 specification. This ensures that the driver adheres to a standardized interface for database access in Python, providing consistency and reliability across different database systems. Key aspects of DBAPI v2.0 compliance include:
