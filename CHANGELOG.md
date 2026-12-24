@@ -268,6 +268,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   before; users should call `cursor.setinputsizes()` to work around this.
 
 ### Fixed
+- Buffered `fetchmany()` and `fetchall()` reject successful fetches reporting zero
+  rows or more rows than the active rowset or allocated buffers before converting
+  results. Native UUID array binding also validates subclass-provided `bytes_le`
+  lengths before copying. Partially bound parameter arrays remain owned until
+  parameter reset succeeds; a failed exception-cleanup reset retires the statement
+  and retains its buffers until successful statement release or disconnect.
+  Retention storage is allocated before binding, so allocation failure while
+  registering failed-reset cleanup preserves native storage and the original error.
+  Array bindings also survive a failed native statement free after an error
+  return, including wrapper destruction, until disconnect succeeds.
+  Reentrant execution or statement cleanup during array conversion raises
+  `ProgrammingError` without releasing in-progress parameter buffers.
 - JSON decoding errors identify the failing column without its payload.
 - Async busy-connection errors retain the public `OperationalError` classification
   with both stable and nightly Rust-core exception representations.
