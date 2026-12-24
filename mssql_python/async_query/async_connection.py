@@ -150,7 +150,11 @@ class _AsyncConnection:
         ``managed_identity_tenant`` remains a managed-identity-only
         compatibility alias. Tenant inputs require ``pool`` and cannot be
         combined. The committed ``0.6.0`` native pin predates service principal
-        pooling.
+        pooling. A native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION``
+        recovers a borrowed session like a direct one, under ConnectRetryCount
+        and ConnectRetryInterval, except with a pooled ``token_provider``, which
+        still rejects a nonzero ConnectRetryCount; older pooling runtimes reject
+        a nonzero ConnectRetryCount.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
