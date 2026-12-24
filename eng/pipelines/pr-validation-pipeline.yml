@@ -22,7 +22,9 @@ jobs:
   displayName: 'Select one published Rust nightly for the validation run'
   timeoutInMinutes: 90
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
   steps:
   - checkout: self
   - task: UsePythonVersion@0
@@ -48,7 +50,9 @@ jobs:
   displayName: 'Native pool sanitation tests'
   timeoutInMinutes: 20
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - checkout: self
@@ -79,105 +83,31 @@ jobs:
         --timeout 120 -R '^pool_sanitation$'
     displayName: 'Build and run native pool sanitation tests'
 
-- job: AsyncEntraNative
-  dependsOn: SelectRsRuntime
-  variables:
-    MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
-    RUSTUP_TOOLCHAIN: '1.95'
-    CARGO_BUILD_JOBS: '2'
-  displayName: 'Async Entra authentication regressions'
-  timeoutInMinutes: 45
-  pool:
-    vmImage: '$(imageName)'
+- template: jobs/async-entra-native.yml
+  parameters:
+    legName: Linux
+    buildRequirements: 'eng/requirements-build-linux.txt'
+    pool:
+      name: Python-1ES-pool
+      demands:
+      - imageOverride -equals PYTHON-1ES-UB2404
 
-  strategy:
-    matrix:
-      Linux:
-        imageName: 'ubuntu-latest'
-        buildRequirements: 'eng/requirements-build-linux.txt'
-      Windows:
-        imageName: 'windows-latest'
-        buildRequirements: 'eng/requirements-build-windows.txt'
-      macOS:
-        imageName: 'macos-latest'
-        buildRequirements: 'eng/requirements-build-macos.txt'
+- template: jobs/async-entra-native.yml
+  parameters:
+    legName: Windows
+    buildRequirements: 'eng/requirements-build-windows.txt'
+    pool:
+      name: Python-1ES-pool
+      demands:
+      - imageOverride -equals PYTHON-1ES-MMS2022
 
-  steps:
-  - checkout: self
-    persistCredentials: false
-
-  - task: UsePythonVersion@0
-    inputs:
-      versionSpec: '3.12'
-      addToPath: true
-
-  - bash: |
-      set -euo pipefail
-      sudo apt-get update
-      sudo apt-get install -y build-essential cmake unixodbc-dev pkg-config libssl-dev
-    condition: and(succeeded(), eq(variables['Agent.OS'], 'Linux'))
-    displayName: 'Install Linux native build dependencies'
-
-  - bash: |
-      set -euo pipefail
-      brew install openssl@3 pkgconf
-      echo "##vso[task.setvariable variable=OPENSSL_DIR]$(brew --prefix openssl@3)"
-    condition: and(succeeded(), eq(variables['Agent.OS'], 'Darwin'))
-    displayName: 'Install macOS mock-server OpenSSL dependencies'
-
-  - bash: |
-      set -euo pipefail
-      rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Install Rust for the native FedAuth mock server'
-
-  - bash: |
-      set -euo pipefail
-      python -m pip install --no-deps --require-hashes -r "$(buildRequirements)"
-      python -m pip install -r eng/requirements-async-entra.txt
-    displayName: 'Install async authentication test dependencies'
-
-  - bash: |
-      set -euo pipefail
-      cd mssql_python/pybind
-      ./build.sh
-    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Build Unix native Python bindings for async FedAuth tests'
-
-  - script: |
-      cd mssql_python\pybind
-      call build.bat x64
-      if errorlevel 1 exit /b 1
-    condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Build Windows native Python bindings for async FedAuth tests'
-
-  - bash: |
-      set -euo pipefail
-      python eng/scripts/install_mssql_python_rs.py
-    displayName: 'Install the selected mssql-python-rs runtime'
-
-  - bash: |
-      set -euo pipefail
-      python -c "import aiohttp, azure.identity.aio, mssql_mock_tds"
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest tests/AsyncTest/test_008_async_entra_fedauth.py -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
-    condition: and(succeeded(), ne(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Gate native FedAuth login, ownership, failure, cancellation, and timeout'
-
-  - bash: |
-      set -euo pipefail
-      python -c "import aiohttp, azure.identity.aio"
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest tests/AsyncTest/test_002_async_connection.py -k "(entra or provider or authentication or managed_identity_alias) and not async_entra_live_connection" -v $(pytestRetryArgs) --junitxml=async-entra-test-results.xml
-    condition: and(succeeded(), eq(variables['Agent.OS'], 'Windows_NT'))
-    displayName: 'Gate Windows async authentication contracts (native FedAuth deferred)'
-
-  - task: PublishTestResults@2
-    condition: succeededOrFailed()
-    inputs:
-      testResultsFiles: 'async-entra-test-results.xml'
-      testRunTitle: 'Async Entra authentication ($(Agent.OS), Python 3.12)'
-      failTaskOnFailedTests: true
-      failTaskOnMissingResultsFile: true
-    displayName: 'Publish async authentication regression results'
+# 1ES hosted pools have no macOS images; macOS stays on Microsoft-hosted agents.
+- template: jobs/async-entra-native.yml
+  parameters:
+    legName: macOS
+    buildRequirements: 'eng/requirements-build-macos.txt'
+    pool:
+      vmImage: 'macos-latest'
 
 - job: CodeQLAnalysis
   timeoutInMinutes: 90
@@ -186,7 +116,9 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'CodeQL Security Analysis'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - script: |
@@ -241,15 +173,19 @@ jobs:
   displayName: 'Windows x64'
   timeoutInMinutes: 160
   pool:
-    vmImage: 'windows-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-MMS2022
   
   strategy:
     matrix:
       SQLServer2022:
         sqlVersion: 'SQL2022'
+        sqlMajor: '16'
         pythonVersion: '3.13'
       SQLServer2025:
         sqlVersion: 'SQL2025'
+        sqlMajor: '17'
         pythonVersion: '3.14'
       LocalDB_Python314:
         sqlVersion: 'LocalDB'
@@ -286,7 +222,11 @@ jobs:
 
   # Create database and user for LocalDB
   - powershell: |
-      sqlcmd -S "(localdb)\MSSQLLocalDB" -Q "CREATE DATABASE TestDB"
+      # 1ES agents can be reused between jobs; drop state left by an earlier job before provisioning.
+      sqlcmd -S "(localdb)\MSSQLLocalDB" -b -Q "IF DB_ID('TestDB') IS NOT NULL BEGIN ALTER DATABASE [TestDB] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [TestDB]; END; IF SUSER_ID('testuser') IS NOT NULL DROP LOGIN [testuser];"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to reset TestDB state left by a previous job" }
+      sqlcmd -S "(localdb)\MSSQLLocalDB" -b -Q "CREATE DATABASE TestDB"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to create TestDB" }
       $sqlPassword = $env:DB_PASSWORD.Replace("'", "''")
       $sqlPath = Join-Path $env:TEMP ("create-testuser-{0}.sql" -f [guid]::NewGuid())
       $sqlBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("CREATE LOGIN testuser WITH PASSWORD = '$sqlPassword'`n")
@@ -313,6 +253,14 @@ jobs:
 
   # Install SQL Server 2022 (for SQL2022 matrix)
   - powershell: |
+      # Use a version-specific instance so the two legs can share a reused agent.
+      if (Get-Service -Name 'MSSQL$SQL2022' -ErrorAction SilentlyContinue) {
+        Start-Service -Name 'MSSQL$SQL2022' -ErrorAction Stop
+        exit 0
+      }
+      $mediaPath = Join-Path $env:AGENT_TEMPDIRECTORY ("SQL2022-{0}" -f [guid]::NewGuid())
+      New-Item -ItemType Directory -Path $mediaPath -ErrorAction Stop | Out-Null
+      $extractPath = Join-Path $mediaPath 'setup'
       Write-Host "Downloading SQL Server 2022 Express..."
       # Download SQL Server 2022 Express installer
       $ProgressPreference = 'SilentlyContinue'
@@ -320,14 +268,14 @@ jobs:
       
       Write-Host "Installing SQL Server 2022 Express..."
       # Install SQL Server 2022 Express with basic features
-      Start-Process -FilePath "SQL2022-SSEI-Expr.exe" -ArgumentList "/Action=Download","/MediaPath=$env:TEMP","/MediaType=Core","/Quiet" -Wait
+      Start-Process -FilePath "SQL2022-SSEI-Expr.exe" -ArgumentList "/Action=Download","/MediaPath=`"$mediaPath`"","/MediaType=Core","/Quiet" -Wait
       
       # Find the downloaded setup file
-      $setupFile = Get-ChildItem -Path $env:TEMP -Filter "SQLEXPR_x64_ENU.exe" -Recurse | Select-Object -First 1
+      $setupFile = Get-ChildItem -Path $mediaPath -Filter "SQLEXPR_x64_ENU.exe" -Recurse | Select-Object -First 1
       
       if ($setupFile) {
         Write-Host "Extracting SQL Server setup files..."
-        Start-Process -FilePath $setupFile.FullName -ArgumentList "/x:$env:TEMP\SQLSetup","/u" -Wait
+        Start-Process -FilePath $setupFile.FullName -ArgumentList "/x:`"$extractPath`"","/u" -Wait
         
         Write-Host "Running SQL Server setup..."
         $configPath = Join-Path $env:TEMP ("sql2022-setup-{0}.ini" -f [guid]::NewGuid())
@@ -336,7 +284,7 @@ jobs:
           'QUIET="True"'
           'ACTION="Install"'
           'FEATURES=SQLEngine'
-          'INSTANCENAME=MSSQLSERVER'
+          'INSTANCENAME=SQL2022'
           'SQLSVCACCOUNT="NT AUTHORITY\SYSTEM"'
           'SQLSYSADMINACCOUNTS="BUILTIN\Administrators"'
           'TCPENABLED="1"'
@@ -350,7 +298,8 @@ jobs:
           icacls $configPath /inheritance:r /grant:r "${identity}:(F)" "SYSTEM:(R)" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Failed to secure SQL Server setup configuration" }
           Set-Content -Path $configPath -Value $configLines -Encoding ASCII
-          Start-Process -FilePath "$env:TEMP\SQLSetup\setup.exe" -ArgumentList "/ConfigurationFile=`"$configPath`"" -Wait
+          $setup = Start-Process -FilePath (Join-Path $extractPath 'setup.exe') -ArgumentList "/ConfigurationFile=`"$configPath`"" -Wait -PassThru
+          if ($setup.ExitCode -notin 0, 3010) { throw "SQL Server 2022 setup failed (exit $($setup.ExitCode))" }
         } finally {
           Remove-Item $configPath -Force -ErrorAction Stop
         }
@@ -365,60 +314,15 @@ jobs:
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
-  # Create database for SQL Server 2022
-  - powershell: |
-      $env:SQLCMDPASSWORD = $env:DB_PASSWORD
-      # Wait for SQL Server to start
-      $maxAttempts = 30
-      $attempt = 0
-      $connected = $false
-      
-      Write-Host "Waiting for SQL Server 2022 to start..."
-      while (-not $connected -and $attempt -lt $maxAttempts) {
-        sqlcmd -S "localhost" -U "sa" -Q "SELECT 1" -C -b
-        if ($LASTEXITCODE -eq 0) {
-          $connected = $true
-          Write-Host "SQL Server is ready!"
-        } else {
-          $attempt++
-          Write-Host "Waiting... ($attempt/$maxAttempts)"
-          Start-Sleep -Seconds 2
-        }
-      }
-      
-      if (-not $connected) {
-        Write-Error "Failed to connect to SQL Server after $maxAttempts attempts"
-        exit 1
-      }
-      
-      # Create database and user
-      sqlcmd -S "localhost" -U "sa" -Q "CREATE DATABASE TestDB" -C
-      $sqlPassword = $env:DB_PASSWORD.Replace("'", "''")
-      $sqlPath = Join-Path $env:TEMP ("create-testuser-{0}.sql" -f [guid]::NewGuid())
-      $sqlBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("CREATE LOGIN testuser WITH PASSWORD = '$sqlPassword'`n")
-      [System.IO.File]::Create($sqlPath).Dispose()
-      try {
-        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        icacls $sqlPath /inheritance:r /grant:r "${identity}:(F)" "SYSTEM:(R)" | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Failed to secure temporary SQL file" }
-        [System.IO.File]::WriteAllBytes($sqlPath, $sqlBytes)
-        sqlcmd -S "localhost" -U "sa" -C -i $sqlPath -b -x -f 65001
-        if ($LASTEXITCODE -ne 0) { throw "Failed to create the testuser login" }
-      } finally {
-        Remove-Item $sqlPath -Force -ErrorAction Stop
-      }
-      sqlcmd -S "localhost" -U "sa" -d TestDB -Q "CREATE USER testuser FOR LOGIN testuser" -C
-      sqlcmd -S "localhost" -U "sa" -d TestDB -Q "ALTER ROLE db_owner ADD MEMBER testuser" -C
-      # Pool eviction tests observe physical connections from a second session.
-      sqlcmd -S "localhost" -U "sa" -b -Q "GRANT VIEW SERVER PERFORMANCE STATE TO [testuser]; EXECUTE AS LOGIN = 'testuser'; SELECT connection_id FROM sys.dm_exec_connections WHERE session_id = @@SPID; REVERT;" -C
-      if ($LASTEXITCODE -ne 0) { throw "Failed to provision the CI test login's DMV-read permission." }
-    displayName: 'Setup database and user for SQL Server 2022'
-    condition: eq(variables['sqlVersion'], 'SQL2022')
-    env:
-      DB_PASSWORD: $(DB_PASSWORD)
-
   # Install SQL Server 2025 (for SQL2025 matrix)
   - powershell: |
+      if (Get-Service -Name 'MSSQL$SQL2025' -ErrorAction SilentlyContinue) {
+        Start-Service -Name 'MSSQL$SQL2025' -ErrorAction Stop
+        exit 0
+      }
+      $mediaPath = Join-Path $env:AGENT_TEMPDIRECTORY ("SQL2025-{0}" -f [guid]::NewGuid())
+      New-Item -ItemType Directory -Path $mediaPath -ErrorAction Stop | Out-Null
+      $extractPath = Join-Path $mediaPath 'setup'
       Write-Host "Downloading SQL Server 2025 Express..."
       # Download SQL Server 2025 Express installer
       $ProgressPreference = 'SilentlyContinue'
@@ -426,14 +330,14 @@ jobs:
       
       Write-Host "Installing SQL Server 2025 Express..."
       # Install SQL Server 2025 Express with basic features
-      Start-Process -FilePath "SQL2025-SSEI-Expr.exe" -ArgumentList "/Action=Download","/MediaPath=$env:TEMP","/MediaType=Core","/Quiet" -Wait
+      Start-Process -FilePath "SQL2025-SSEI-Expr.exe" -ArgumentList "/Action=Download","/MediaPath=`"$mediaPath`"","/MediaType=Core","/Quiet" -Wait
       
       # Find the downloaded setup file
-      $setupFile = Get-ChildItem -Path $env:TEMP -Filter "SQLEXPR_x64_ENU.exe" -Recurse | Select-Object -First 1
+      $setupFile = Get-ChildItem -Path $mediaPath -Filter "SQLEXPR_x64_ENU.exe" -Recurse | Select-Object -First 1
       
       if ($setupFile) {
         Write-Host "Extracting SQL Server setup files..."
-        Start-Process -FilePath $setupFile.FullName -ArgumentList "/x:$env:TEMP\SQL2025Setup","/u" -Wait
+        Start-Process -FilePath $setupFile.FullName -ArgumentList "/x:`"$extractPath`"","/u" -Wait
         
         Write-Host "Running SQL Server setup..."
         $configPath = Join-Path $env:TEMP ("sql2025-setup-{0}.ini" -f [guid]::NewGuid())
@@ -442,7 +346,7 @@ jobs:
           'QUIET="True"'
           'ACTION="Install"'
           'FEATURES=SQLEngine'
-          'INSTANCENAME=MSSQLSERVER'
+          'INSTANCENAME=SQL2025'
           'SQLSVCACCOUNT="NT AUTHORITY\SYSTEM"'
           'SQLSYSADMINACCOUNTS="BUILTIN\Administrators"'
           'TCPENABLED="1"'
@@ -456,7 +360,8 @@ jobs:
           icacls $configPath /inheritance:r /grant:r "${identity}:(F)" "SYSTEM:(R)" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Failed to secure SQL Server setup configuration" }
           Set-Content -Path $configPath -Value $configLines -Encoding ASCII
-          Start-Process -FilePath "$env:TEMP\SQL2025Setup\setup.exe" -ArgumentList "/ConfigurationFile=`"$configPath`"" -Wait
+          $setup = Start-Process -FilePath (Join-Path $extractPath 'setup.exe') -ArgumentList "/ConfigurationFile=`"$configPath`"" -Wait -PassThru
+          if ($setup.ExitCode -notin 0, 3010) { throw "SQL Server 2025 setup failed (exit $($setup.ExitCode))" }
         } finally {
           Remove-Item $configPath -Force -ErrorAction Stop
         }
@@ -471,34 +376,49 @@ jobs:
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
-  # Create database for SQL Server 2025
+  # Resolve the named instance's TCP endpoint without relying on SQL Server Browser.
   - powershell: |
       $env:SQLCMDPASSWORD = $env:DB_PASSWORD
-      # Wait for SQL Server to start
-      $maxAttempts = 30
-      $attempt = 0
-      $connected = $false
-      
-      Write-Host "Waiting for SQL Server 2025 to start..."
-      while (-not $connected -and $attempt -lt $maxAttempts) {
-        sqlcmd -S "localhost" -U "sa" -Q "SELECT 1" -C -b
+      $instance = "lpc:.\$(sqlVersion)"
+      # Setup enables TCP on all IPs; exclude the dedicated admin listener on loopback.
+      $query = "SET NOCOUNT ON; SELECT DISTINCT CONCAT(CAST(SERVERPROPERTY('ProductMajorVersion') AS int), ':', port) FROM sys.dm_tcp_listener_states WHERE type_desc = 'TSQL' AND state = 0 AND ip_address IN ('0.0.0.0', '::') AND port > 0;"
+      # Windows PowerShell can turn native stderr into a terminating error before the retry.
+      $ErrorActionPreference = 'Continue'
+      for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        $output = sqlcmd -S $instance -U "sa" -C -b -l 2 -h -1 -W -Q $query
         if ($LASTEXITCODE -eq 0) {
-          $connected = $true
-          Write-Host "SQL Server is ready!"
-        } else {
-          $attempt++
-          Write-Host "Waiting... ($attempt/$maxAttempts)"
-          Start-Sleep -Seconds 2
+          $listeners = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+          if ($listeners.Count -gt 0) {
+            if ($listeners.Count -ne 1 -or $listeners[0] -notmatch '^(\d+):(\d+)$') {
+              throw "Expected one TCP listener port for $(sqlVersion); got: $($listeners -join ', ')"
+            }
+            if ($Matches[1] -ne '$(sqlMajor)') {
+              throw "Expected SQL Server major version $(sqlMajor) for $(sqlVersion); got $($Matches[1])"
+            }
+            $endpoint = "localhost,$($Matches[2])" # DevSkim: ignore DS162092
+            sqlcmd -S "tcp:$endpoint" -U "sa" -C -b -l 2 -Q "SELECT 1"
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "##vso[task.setvariable variable=sqlEndpoint]$endpoint"
+              exit 0
+            }
+          }
         }
+        Start-Sleep -Seconds 2
       }
-      
-      if (-not $connected) {
-        Write-Error "Failed to connect to SQL Server after $maxAttempts attempts"
-        exit 1
-      }
-      
+      throw "Failed to connect to the TCP listener for $(sqlVersion)"
+    displayName: 'Resolve SQL Server test endpoint'
+    condition: and(succeeded(), in(variables['sqlVersion'], 'SQL2022', 'SQL2025'))
+    env:
+      DB_PASSWORD: $(DB_PASSWORD)
+
+  - powershell: |
+      $env:SQLCMDPASSWORD = $env:DB_PASSWORD
       # Create database and user
-      sqlcmd -S "localhost" -U "sa" -Q "CREATE DATABASE TestDB" -C
+      # 1ES agents can be reused between jobs; drop state left by an earlier job before provisioning.
+      sqlcmd -S "$(sqlEndpoint)" -U "sa" -C -b -Q "IF DB_ID('TestDB') IS NOT NULL BEGIN ALTER DATABASE [TestDB] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [TestDB]; END; IF SUSER_ID('testuser') IS NOT NULL DROP LOGIN [testuser];"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to reset TestDB state left by a previous job" }
+      sqlcmd -S "$(sqlEndpoint)" -U "sa" -C -b -Q "CREATE DATABASE TestDB"
+      if ($LASTEXITCODE -ne 0) { throw "Failed to create TestDB" }
       $sqlPassword = $env:DB_PASSWORD.Replace("'", "''")
       $sqlPath = Join-Path $env:TEMP ("create-testuser-{0}.sql" -f [guid]::NewGuid())
       $sqlBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes("CREATE LOGIN testuser WITH PASSWORD = '$sqlPassword'`n")
@@ -508,18 +428,18 @@ jobs:
         icacls $sqlPath /inheritance:r /grant:r "${identity}:(F)" "SYSTEM:(R)" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Failed to secure temporary SQL file" }
         [System.IO.File]::WriteAllBytes($sqlPath, $sqlBytes)
-        sqlcmd -S "localhost" -U "sa" -C -i $sqlPath -b -x -f 65001
+        sqlcmd -S "$(sqlEndpoint)" -U "sa" -C -i $sqlPath -b -x -f 65001
         if ($LASTEXITCODE -ne 0) { throw "Failed to create the testuser login" }
       } finally {
         Remove-Item $sqlPath -Force -ErrorAction Stop
       }
-      sqlcmd -S "localhost" -U "sa" -d TestDB -Q "CREATE USER testuser FOR LOGIN testuser" -C
-      sqlcmd -S "localhost" -U "sa" -d TestDB -Q "ALTER ROLE db_owner ADD MEMBER testuser" -C
+      sqlcmd -S "$(sqlEndpoint)" -U "sa" -d TestDB -Q "CREATE USER testuser FOR LOGIN testuser" -C
+      sqlcmd -S "$(sqlEndpoint)" -U "sa" -d TestDB -Q "ALTER ROLE db_owner ADD MEMBER testuser" -C
       # Pool eviction tests observe physical connections from a second session.
-      sqlcmd -S "localhost" -U "sa" -b -Q "GRANT VIEW SERVER PERFORMANCE STATE TO [testuser]; EXECUTE AS LOGIN = 'testuser'; SELECT connection_id FROM sys.dm_exec_connections WHERE session_id = @@SPID; REVERT;" -C
+      sqlcmd -S "$(sqlEndpoint)" -U "sa" -b -Q "GRANT VIEW SERVER PERFORMANCE STATE TO [testuser]; EXECUTE AS LOGIN = 'testuser'; SELECT connection_id FROM sys.dm_exec_connections WHERE session_id = @@SPID; REVERT;" -C
       if ($LASTEXITCODE -ne 0) { throw "Failed to provision the CI test login's DMV-read permission." }
-    displayName: 'Setup database and user for SQL Server 2025'
-    condition: eq(variables['sqlVersion'], 'SQL2025')
+    displayName: 'Setup database and user for SQL Server Express'
+    condition: and(succeeded(), in(variables['sqlVersion'], 'SQL2022', 'SQL2025'))
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
@@ -561,7 +481,8 @@ jobs:
     displayName: 'Run tests with coverage on SQL Server 2022'
     condition: and(succeeded(), eq(variables['sqlVersion'], 'SQL2022'))
     env:
-      DB_CONNECTION_STRING: 'Server=localhost;Database=TestDB;Uid=testuser;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes'
+      # The endpoint is loopback-only and SQL Express uses a self-signed certificate.
+      DB_CONNECTION_STRING: 'Server=$(sqlEndpoint);Database=TestDB;Uid=testuser;Pwd=$(DB_PASSWORD);Encrypt=yes;TrustServerCertificate=yes' # DevSkim: ignore DS114352
 
   # Run tests for SQL Server 2025
   - script: |
@@ -569,7 +490,8 @@ jobs:
     displayName: 'Run tests with coverage on SQL Server 2025'
     condition: and(succeeded(), eq(variables['sqlVersion'], 'SQL2025'))
     env:
-      DB_CONNECTION_STRING: 'Server=localhost;Database=TestDB;Uid=testuser;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes'
+      # The endpoint is loopback-only and SQL Express uses a self-signed certificate.
+      DB_CONNECTION_STRING: 'Server=$(sqlEndpoint);Database=TestDB;Uid=testuser;Pwd=$(DB_PASSWORD);Encrypt=yes;TrustServerCertificate=yes' # DevSkim: ignore DS114352
 
   # Download and restore AdventureWorks2022 database for benchmarking
   - powershell: |
@@ -580,8 +502,8 @@ jobs:
       
       Write-Host "Restoring AdventureWorks2022 database..."
       # Get the default data and log paths
-      $dataPath = sqlcmd -S "localhost" -U "sa" -Q "SET NOCOUNT ON; SELECT SERVERPROPERTY('InstanceDefaultDataPath') AS DataPath" -h -1 -C | Out-String
-      $logPath = sqlcmd -S "localhost" -U "sa" -Q "SET NOCOUNT ON; SELECT SERVERPROPERTY('InstanceDefaultLogPath') AS LogPath" -h -1 -C | Out-String
+      $dataPath = sqlcmd -S "$(sqlEndpoint)" -U "sa" -Q "SET NOCOUNT ON; SELECT SERVERPROPERTY('InstanceDefaultDataPath') AS DataPath" -h -1 -C | Out-String
+      $logPath = sqlcmd -S "$(sqlEndpoint)" -U "sa" -Q "SET NOCOUNT ON; SELECT SERVERPROPERTY('InstanceDefaultLogPath') AS LogPath" -h -1 -C | Out-String
       
       $dataPath = $dataPath.Trim()
       $logPath = $logPath.Trim()
@@ -590,7 +512,7 @@ jobs:
       Write-Host "Log path: $logPath"
       
       # Restore the database
-      sqlcmd -S "localhost" -U "sa" -C -Q @"
+      sqlcmd -S "$(sqlEndpoint)" -U "sa" -C -Q @"
         RESTORE DATABASE AdventureWorks2022
         FROM DISK = '$env:TEMP\AdventureWorks2022.bak'
         WITH 
@@ -701,7 +623,8 @@ jobs:
     timeoutInMinutes: 100
     env:
       SYSTEM_PULLREQUEST_SOURCECOMMITID: $(System.PullRequest.SourceCommitId)
-      DB_CONNECTION_STRING: 'Server=localhost;Database=AdventureWorks2022;Uid=sa;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes'
+      # The endpoint is loopback-only and SQL Express uses a self-signed certificate.
+      DB_CONNECTION_STRING: 'Server=$(sqlEndpoint);Database=AdventureWorks2022;Uid=sa;Pwd=$(DB_PASSWORD);Encrypt=yes;TrustServerCertificate=yes' # DevSkim: ignore DS114352
 
   # Publish partial reports and failure logs for PR assessment.
   - task: PublishPipelineArtifact@1
@@ -956,7 +879,9 @@ jobs:
   displayName: 'Linux x86_64'
   timeoutInMinutes: 160
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   strategy:
     matrix:
@@ -995,7 +920,9 @@ jobs:
         useAzureSQL: 'false'
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
   - checkout: self
+    clean: true
     fetchDepth: 0
 
   - script: |
@@ -1288,6 +1215,9 @@ jobs:
       docker rm test-container-$(distroName) || true
     displayName: 'Clean up $(distroName) containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -1302,7 +1232,9 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux ARM64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   strategy:
     matrix:
@@ -1326,6 +1258,9 @@ jobs:
         archName: 'arm64'
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -1333,6 +1268,8 @@ jobs:
         docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
       fi
       docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
+      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
+      docker buildx rm multiarch >/dev/null 2>&1 || true
       docker buildx create --name multiarch --driver docker-container --use
       docker buildx inspect --bootstrap
     displayName: 'Setup Docker buildx for ARM64 emulation'
@@ -1537,6 +1474,9 @@ jobs:
       docker rm test-container-$(distroName)-$(archName) || true
     displayName: 'Clean up $(distroName) ARM64 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -1551,9 +1491,14 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux RedHat x86_64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       # Create a Docker container for testing
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9 \
@@ -1743,6 +1688,9 @@ jobs:
       docker rm test-container-rhel9 || true
     displayName: 'Clean up RHEL 9 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -1757,9 +1705,14 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux RedHat ARM64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -1767,6 +1720,8 @@ jobs:
         docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
       fi
       docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
+      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
+      docker buildx rm multiarch >/dev/null 2>&1 || true
       docker buildx create --name multiarch --driver docker-container --use
       docker buildx inspect --bootstrap
     displayName: 'Setup Docker buildx for ARM64 emulation'
@@ -1964,6 +1919,9 @@ jobs:
       docker rm test-container-rhel9-arm64 || true
     displayName: 'Clean up RHEL 9 ARM64 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -1978,12 +1936,19 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux Alpine x86_64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       # Set up Docker buildx for multi-architecture support
       docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
+      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
+      docker buildx rm multiarch >/dev/null 2>&1 || true
       docker buildx create --name multiarch --driver docker-container --use
       docker buildx inspect --bootstrap
     displayName: 'Setup Docker buildx for multi-architecture support'
@@ -2206,6 +2171,9 @@ jobs:
       docker rm test-container-alpine || true
     displayName: 'Clean up Alpine x86_64 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -2220,9 +2188,14 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux Alpine ARM64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
   - script: |
       set -euo pipefail
       # Set up Docker buildx for multi-architecture support
@@ -2230,6 +2203,8 @@ jobs:
         docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
       fi
       docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
+      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
+      docker buildx rm multiarch >/dev/null 2>&1 || true
       docker buildx create --name multiarch --driver docker-container --use
       docker buildx inspect --bootstrap
     displayName: 'Setup Docker buildx for ARM64 emulation'
@@ -2454,6 +2429,9 @@ jobs:
       docker rm test-container-alpine-arm64 || true
     displayName: 'Clean up Alpine ARM64 containers'
     condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
 
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -2695,7 +2673,9 @@ jobs:
     MSSQL_ARROW_TEST_INTERPOSITION: '1'
   displayName: 'Full Code Coverage Report in Ubuntu x86_64'
   pool:
-    vmImage: 'ubuntu-latest'
+    name: Python-1ES-pool
+    demands:
+    - imageOverride -equals PYTHON-1ES-UB2404
 
   steps:
   - task: UsePythonVersion@0
