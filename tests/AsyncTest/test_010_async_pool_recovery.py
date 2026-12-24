@@ -270,8 +270,9 @@ async def test_refused_login_setup_skips_without_leaving_the_login(recovery_stri
 
 async def test_added_options_keep_first_alias_precedence():
     original = (
-        "Server=localhost;Address=other.invalid;UID=user;PWD=secret;"
-        "TrustServerCertificate=yes;Trust_Server_Certificate=no"
+        "Server=primary.example.invalid;Address=other.invalid;UID=user;PWD=secret;"
+        "TrustServerCertificate=yes;"  # DevSkim: ignore DS114352 - parse-only fixture
+        "Trust_Server_Certificate=no"
     )
     combined = _with_options(original, ConnectRetryCount="3", ConnectRetryInterval="1")
     # The borrower resolves the string for py-core; the admin session through connect().
@@ -279,8 +280,11 @@ async def test_added_options_keep_first_alias_precedence():
     admin = _ConnectionStringParser._normalize_params(
         _ConnectionStringParser()._parse(combined), warn_rejected=False
     )
-    assert (borrower["server"], borrower["trust_server_certificate"]) == ("localhost", "yes")
-    assert (admin["Server"], admin["TrustServerCertificate"]) == ("localhost", "yes")
+    assert (borrower["server"], borrower["trust_server_certificate"]) == (
+        "primary.example.invalid",
+        "yes",
+    )
+    assert (admin["Server"], admin["TrustServerCertificate"]) == ("primary.example.invalid", "yes")
     assert (admin["ConnectRetryCount"], admin["ConnectRetryInterval"]) == ("3", "1")
 
 
