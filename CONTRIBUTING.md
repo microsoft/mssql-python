@@ -62,7 +62,12 @@ Nightlies use `X.Y.Z.devYYYYMMDD`; per-merge development builds append a build I
 and are not selected automatically. Selection requires all nine platform wheels
 for the newest nightly, with valid SHA-256 links and no yanked files. Missing or
 incomplete publication fails validation rather than falling back to an older
-nightly or a stable release. Feed contents establish wheel publication, not
+nightly or a stable release. The PR selector accepts `cp310-abi3` and `cp311-abi3`
+wheels, compatible with the matrix's oldest interpreter, Python 3.11; release
+packaging and its Python compatibility requirements are unchanged.
+The Ubuntu ARM64 PR lane uses Ubuntu 24.04's Python 3.12, while Debian ARM64
+retains Python 3.11.
+Feed contents establish wheel publication, not
 the overall status or source commit of the producer's Azure build.
 
 Azure build/test pipelines expose the explicit selection as `rsVersionOverride`.
