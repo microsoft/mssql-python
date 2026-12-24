@@ -14,12 +14,15 @@ jobs:
   - job: ConsolidateArtifacts
     displayName: 'Consolidate All ODBC Platform Artifacts'
     condition: succeeded()
+    workspace:
+      clean: all
 
     pool:
       type: linux
       isCustom: true
-      name: Azure Pipelines
-      vmImage: 'ubuntu-latest'
+      name: Python-1ES-pool
+      demands:
+        - imageOverride -equals PYTHON-1ES-UB2404
 
     variables:
       # Consolidation only moves files; no binaries to scan.
