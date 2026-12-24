@@ -11,12 +11,15 @@ jobs:
   - job: ConsolidateArtifacts
     displayName: 'Consolidate All Platform Artifacts'
     condition: succeeded()
+    workspace:
+      clean: all
     
     pool:
       type: linux
       isCustom: true
-      name: Azure Pipelines
-      vmImage: 'ubuntu-latest'
+      name: Python-1ES-pool
+      demands:
+        - imageOverride -equals PYTHON-1ES-UB2404
     
     variables:
       # Disable BinSkim - consolidation job only downloads artifacts, no binary builds

@@ -177,7 +177,8 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
-connections. The only pooling exception is explicit user-assigned managed identity,
+connections. The pooling exceptions are explicit user-assigned managed identity,
+client-secret service principal authentication and a caller-owned `token_provider`,
 described below. This does not change synchronous authentication, synchronous query
 execution, or synchronous connection pooling. The async API remains under development
 and is not intended for production use.
@@ -199,20 +200,56 @@ Built-in async modes use `azure.identity.aio`:
 The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
 
-Explicit user-assigned managed identity can opt into the internal `_AsyncPool`
-only when the installed native `mssql-python-rs` runtime exposes pooled managed
-identity support. The committed `0.5.0` native pin does not include that support,
-so pinned release validation continues to skip this path. Supply all three inputs:
+Explicit user-assigned managed identity and client-secret service principal
+authentication can opt into the internal `_AsyncPool` only when the installed
+native `mssql-python-rs` runtime exposes that support. The committed `0.6.0`
+native pin supports managed identity pooling but predates service principal
+pooling, so pinned release validation skips the service principal path.
 
-- `Authentication=ActiveDirectoryMSI` with the non-nil managed identity client UUID in `UID`
-- the trusted concrete tenant in `managed_identity_tenant`
-- an explicit `_AsyncPool` in `pool`
+For managed identity, supply `Authentication=ActiveDirectoryMSI`, the non-nil
+client UUID in `UID`, the trusted concrete tenant in
+`managed_identity_tenant` or `entra_tenant`, and an explicit `_AsyncPool`.
+For service principal authentication, supply
+`Authentication=ActiveDirectoryServicePrincipal`, the client UUID in `UID`,
+the client secret in `PWD`, the trusted tenant in `entra_tenant`, and the pool.
 
-System-assigned managed identity, other Entra modes, `token_provider`,
-`Trusted_Connection=Yes` and a nonzero `ConnectRetryCount` remain unsupported
-with the async pool and fail before network I/O. Pooled user-assigned managed
-identity also rejects a supplied password. Direct, unpooled Entra connections
-keep the behavior described above.
+The native key separates the Entra mode, tenant, normalized client ID, and a
+process-keyed client-secret fingerprint. Rotating a secret cannot reuse the
+previous physical session, and healthy hits acquire no token.
+
+A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
+when the installed native runtime advertises pooled token-provider support
+(`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed native pin
+(`eng/versions/mssql-python-rs.version`) does not advertise it yet; on a runtime
+without it the combination is rejected with `InterfaceError` before the provider
+is called. With support:
+
+- the provider is awaited exactly once per pooled connect, on the caller's event
+  loop and contextvars, for `https://database.windows.net/.default`, before pool
+  lookup and including when an idle session is reused
+- the returned token is the pool key: the same token reuses an idle session,
+  while a rotated token opens a new session and never reuses one logged in with
+  another token
+- an integer POSIX `expires_on` is honored with the pool's refresh margin, and a
+  token already inside that margin fails; a missing or `None` `expires_on` means
+  the expiry is unknown and the driver makes no refresh promise, while any other
+  type fails the connect
+- the driver never closes the provider and idle pooled sessions keep no reference
+  to it, its event loop or its contextvars
+- provider failures raise `OperationalError` with a sanitized cause, cancellation
+  raises `asyncio.CancelledError`, and an acquisition timeout raises
+  `OperationalError` with `pool_reason="AcquireTimeout"`; a token returned after
+  cancellation or timeout is discarded, and no other identity or unpooled
+  connection is tried
+
+The pooled provider connection string follows the custom-provider rules below
+and must not be combined with `entra_tenant` or `managed_identity_tenant`.
+
+System-assigned managed identity, certificate credentials, other Entra modes,
+raw access tokens, `Trusted_Connection=Yes` and a nonzero `ConnectRetryCount`
+remain unsupported with the async pool and fail before network I/O. Pooled
+user-assigned managed identity also rejects a password. Direct, unpooled Entra
+connections keep the behavior described above.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
@@ -268,7 +305,7 @@ until credential tasks settle. Async cancellation propagates as
 
 Regular pytest jobs run mocked authentication contract tests and local SQL Server
 query integration tests using `DB_CONNECTION_STRING`, like synchronous testing.
-A dedicated Python 3.12 `AsyncEntraNative` matrix runs authentication regressions
+A dedicated Python 3.12 set of `AsyncEntraNative_*` jobs runs authentication regressions
 on Linux, Windows, and macOS. Linux/macOS exercise the real mssql-python → py-core
 FedAuth connection path against a mock TDS server, mocking
 only the Azure credentials. It verifies built-in modes, custom providers, scope

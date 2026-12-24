@@ -126,6 +126,7 @@ class _AsyncConnection:
         pool: Optional["_AsyncPool"] = None,
         acquire_timeout: int | float | None = None,
         isolation_level: str | None = None,
+        entra_tenant: str | None = None,
         managed_identity_tenant: str | None = None,
     ) -> "_AsyncConnection":
         """Establish a direct or pooled async connection.
@@ -133,16 +134,23 @@ class _AsyncConnection:
         ``token_provider`` supplies a caller-owned async credential. It cannot
         be combined with Authentication, UID, PWD, or Trusted_Connection=Yes.
         Py-core acquires tokens and manages built-in azure.identity.aio
-        credentials; it never closes a caller-supplied provider.
+        credentials; it never closes a caller-supplied provider. With ``pool``
+        and a native runtime advertising ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``,
+        the provider is awaited exactly once per connect on the caller's loop
+        and contextvars, including when an idle session is reused. The exact
+        token keys the pool: an equal token may reuse a session, a rotated token
+        opens a new one, and no other identity is tried. It cannot be combined
+        with ``entra_tenant`` or ``managed_identity_tenant``. Older runtimes
+        reject the combination with ``InterfaceError`` before calling the
+        provider.
 
-        ``pool`` borrows a reset SQL-password session from an internal
-        ``_AsyncPool``. A native runtime exposing the
-        ``managed_identity_tenant`` connect argument also accepts explicit
-        user-assigned managed identity when ``Authentication=ActiveDirectoryMSI``,
-        ``UID`` is its client ID and ``managed_identity_tenant`` is the trusted
-        tenant. The committed ``0.5.0`` native pin predates this support. That
-        mode requires a ``pool``; other Entra modes remain unpooled
-        and are rejected when a pool is supplied.
+        ``pool`` borrows a reset session from an internal ``_AsyncPool``. A
+        native runtime exposing ``entra_tenant`` accepts explicit user-assigned
+        managed identity and client-secret service principal authentication.
+        ``managed_identity_tenant`` remains a managed-identity-only
+        compatibility alias. Tenant inputs require ``pool`` and cannot be
+        combined. The committed ``0.6.0`` native pin predates service principal
+        pooling.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
@@ -202,6 +210,17 @@ class _AsyncConnection:
                 native_options["pool"] = pool._native_pool
             if isolation_level is not None:
                 native_options["isolation_level"] = isolation_level
+            if entra_tenant is not None:
+                signature = (
+                    getattr(py_core.PyAsyncConnection.connect, "__text_signature__", None) or ""
+                )
+                if "entra_tenant" not in signature:
+                    raise NotSupportedError(
+                        "Pooled Entra authentication requires an mssql-python-rs runtime "
+                        "supporting entra_tenant",
+                        "",
+                    )
+                native_options["entra_tenant"] = entra_tenant
             if managed_identity_tenant is not None:
                 native_options["managed_identity_tenant"] = managed_identity_tenant
 
