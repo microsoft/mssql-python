@@ -163,6 +163,28 @@ async def connect(native: type[AsyncCoreConnection], pool: AsyncCorePool) -> Non
     _check_typing(tmp_path, str(usage))
 
 
+def test_async_public_name_call_shapes(tmp_path: Path) -> None:
+    usage = tmp_path / "async_public_name_usage.py"
+    usage.write_text(
+        """\
+from mssql_python.async_query import AsyncConnection, AsyncCursor, AsyncPool
+
+async def run(connection_string: str) -> None:
+    async with AsyncPool(acquire_timeout=30, cleanup_timeout=5, shutdown_timeout=10) as pool:
+        connection: AsyncConnection = await AsyncConnection.connect(
+            connection_string, pool=pool, isolation_level="READ COMMITTED"
+        )
+        cursor: AsyncCursor = connection.cursor()
+        await cursor.close()
+        await connection.close()
+    direct = await AsyncConnection.connect(connection_string, False, 30, None, pool=None)
+    await direct.close()
+""",
+        encoding="utf-8",
+    )
+    _check_typing(tmp_path, str(usage))
+
+
 def test_native_api_call_shapes(tmp_path: Path) -> None:
     usage = tmp_path / "native_api_usage.py"
     usage.write_text(
