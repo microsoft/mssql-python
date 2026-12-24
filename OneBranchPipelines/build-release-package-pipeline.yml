@@ -412,8 +412,9 @@ extends:
             pool:
               type: linux
               isCustom: true
-              name: Azure Pipelines
-              vmImage: 'ubuntu-latest'
+              name: Python-1ES-pool
+              demands:
+                - imageOverride -equals PYTHON-1ES-UB2404
             variables:
               ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
               ob_sdl_binskim_enabled: false
