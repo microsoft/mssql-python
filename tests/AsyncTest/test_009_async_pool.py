@@ -63,6 +63,14 @@ def _native_pools_token_provider():
     return type(version) is int and version >= 1
 
 
+def _native_pools_integrated():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_INTEGRATED_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
 # PR validation runs the latest native nightly; released runtimes before the
 # native pool skip these until the dependency pin moves forward.
 requires_native_pool = pytest.mark.skipif(
@@ -291,6 +299,202 @@ async def test_entra_tenant_rejects_older_native_before_raw_type_error():
 
     assert caught.value.__cause__ is None
     native_connect.assert_not_awaited()
+
+
+_NO_MARKER = object()
+_SUPPORTED_INTEGRATED_PLATFORMS = ("linux", "win32")
+
+
+def _integrated_backend(version=1):
+    native_connect = AsyncMock(return_value=Mock())
+    native_connect.__text_signature__ = (
+        "($type, client_context_dict, python_logger=None, autocommit=False, "
+        "*, entra_tenant=None, managed_identity_tenant=None)"
+    )
+    backend = SimpleNamespace(PyAsyncConnection=SimpleNamespace(connect=native_connect))
+    if version is not _NO_MARKER:
+        backend._ASYNC_POOL_INTEGRATED_VERSION = version
+    return backend, native_connect
+
+
+def _unconnected_pool():
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = FakeNativePool()
+    pool._acquire_timeout = 10.0
+    return pool
+
+
+def _integrated_environment(backend, platform):
+    return (
+        patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend),
+        patch(
+            "mssql_python.async_query.async_connection.sys",
+            SimpleNamespace(platform=platform),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", _SUPPORTED_INTEGRATED_PLATFORMS + ("darwin",))
+@pytest.mark.parametrize(
+    "version",
+    (_NO_MARKER, None, False, True, 0, 1.0, "1"),
+    ids=("missing", "none", "false", "true", "zero", "float", "string"),
+)
+async def test_pooled_trusted_connection_requires_native_integrated_capability(version, platform):
+    backend, native_connect = _integrated_backend(version)
+    loader, system = _integrated_environment(backend, platform)
+
+    with loader, system:
+        with pytest.raises(InterfaceError, match="pooled integrated authentication") as caught:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid;Trusted_Connection=Yes",
+                pool=_unconnected_pool(),
+            )
+
+    assert caught.value.__cause__ is None
+    native_connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", _SUPPORTED_INTEGRATED_PLATFORMS)
+@pytest.mark.parametrize("version", (1, 2))
+@pytest.mark.parametrize(
+    ("options", "trusted"),
+    (
+        ("Trusted_Connection=Yes", "Yes"),
+        ("trusted_connection=yes", "yes"),
+        ("TRUSTED_CONNECTION=YES", "YES"),
+        ("Trusted_Connection={Yes}", "Yes"),
+        ("Trusted_Connection=Yes;UID=ignored-user;PWD=ignored-password", "Yes"),
+    ),
+    ids=("canonical", "lower", "upper", "braced", "uid-pwd-ignored"),
+)
+async def test_pooled_trusted_connection_reaches_native_on_windows_and_linux(
+    options, trusted, version, platform
+):
+    backend, native_connect = _integrated_backend(version)
+    pool = _unconnected_pool()
+    loader, system = _integrated_environment(backend, platform)
+
+    with loader, system:
+        await _AsyncConnection.connect(
+            f"Server=test-server.example.invalid;{options}",
+            pool=pool,
+        )
+
+    native_connect.assert_awaited_once()
+    (context,), arguments = native_connect.call_args
+    assert context["trusted_connection"] == trusted
+    assert arguments["pool"] is pool._native_pool
+    assert arguments["token_provider"] is None
+    assert "entra_tenant" not in arguments
+    assert "managed_identity_tenant" not in arguments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ("darwin", "cygwin", "freebsd14", "emscripten"))
+async def test_pooled_trusted_connection_fails_closed_off_windows_and_linux(platform):
+    backend, native_connect = _integrated_backend()
+    loader, system = _integrated_environment(backend, platform)
+
+    with loader, system:
+        with pytest.raises(InterfaceError, match="only on Windows and Linux"):
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid;Trusted_Connection=Yes",
+                pool=_unconnected_pool(),
+            )
+
+    native_connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", _SUPPORTED_INTEGRATED_PLATFORMS + ("darwin",))
+@pytest.mark.parametrize(
+    ("options", "arguments", "conflict"),
+    (
+        (";Authentication=SqlPassword;UID=user;PWD=placeholder", {}, "Authentication"),
+        (";Authentication=ActiveDirectoryMSI", {}, "Authentication"),
+        (";Authentication=ActiveDirectoryDefault", {}, "Authentication"),
+        (
+            ";Authentication=ActiveDirectoryServicePrincipal;UID=client;PWD=placeholder",
+            {"entra_tenant": "test-tenant"},
+            "Authentication, entra_tenant",
+        ),
+        ("", {"token_provider": "provider"}, "token_provider"),
+        ("", {"entra_tenant": "test-tenant"}, "entra_tenant"),
+        ("", {"entra_tenant": ""}, "entra_tenant"),
+        ("", {"managed_identity_tenant": "test-tenant"}, "managed_identity_tenant"),
+    ),
+    ids=(
+        "sql-password-mode",
+        "managed-identity",
+        "default",
+        "service-principal-with-tenant",
+        "token-provider",
+        "entra-tenant",
+        "empty-entra-tenant",
+        "managed-identity-tenant",
+    ),
+)
+async def test_pooled_trusted_connection_rejects_invalid_combinations_before_native(
+    options, arguments, conflict, platform
+):
+    class ForbiddenProvider:
+        def get_token(self, _scope):
+            pytest.fail("token provider reached")
+
+    if arguments.get("token_provider") == "provider":
+        arguments = {**arguments, "token_provider": ForbiddenProvider()}
+    backend, native_connect = _integrated_backend()
+    loader, system = _integrated_environment(backend, platform)
+
+    with loader, system:
+        with pytest.raises(InterfaceError, match=f"cannot be combined with {conflict}$"):
+            await _AsyncConnection.connect(
+                f"Server=test-server.example.invalid;Trusted_Connection=Yes{options}",
+                pool=_unconnected_pool(),
+                **arguments,
+            )
+
+    native_connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", _SUPPORTED_INTEGRATED_PLATFORMS + ("darwin",))
+@pytest.mark.parametrize("version", (_NO_MARKER, 1), ids=("missing", "present"))
+@pytest.mark.parametrize(
+    ("options", "pooled"),
+    (
+        ("Trusted_Connection=Yes", False),
+        ("Trusted_Connection=Yes;UID=ignored-user", False),
+        ("Trusted_Connection=No;UID=user;PWD=placeholder", True),
+        ("Trusted_Connection=true", True),
+    ),
+    ids=("direct-trusted", "direct-trusted-uid", "pooled-not-trusted", "pooled-invalid-value"),
+)
+async def test_python_integrated_guards_leave_other_connects_to_native(
+    options, pooled, version, platform
+):
+    backend, native_connect = _integrated_backend(version)
+    pool = _unconnected_pool() if pooled else None
+    loader, system = _integrated_environment(backend, platform)
+
+    with loader, system:
+        await _AsyncConnection.connect(
+            f"Server=test-server.example.invalid;{options}",
+            pool=pool,
+            managed_identity_tenant=None if pooled else "native-validates-this",
+        )
+
+    native_connect.assert_awaited_once()
+    (context,), arguments = native_connect.call_args
+    assert context["trusted_connection"] == options.split(";")[0].split("=")[1]
+    if pooled:
+        assert arguments["pool"] is pool._native_pool
+    else:
+        assert "pool" not in arguments
+        assert arguments["managed_identity_tenant"] == "native-validates-this"
 
 
 @pytest.mark.asyncio
@@ -696,7 +900,13 @@ async def test_pool_context_preserves_block_exception():
 @pytest.mark.parametrize(
     "suffix",
     (
-        ";Trusted_Connection=Yes",
+        pytest.param(
+            ";Trusted_Connection=Yes",
+            marks=pytest.mark.skipif(
+                _native_pools_integrated(),
+                reason="installed mssql-python-rs pools integrated authentication",
+            ),
+        ),
         ";Authentication=ActiveDirectoryDefault",
         ";ConnectRetryCount=1",
     ),
@@ -711,6 +921,40 @@ async def test_pool_rejects_unsupported_options_before_io(suffix):
                 pool=pool,
             )
     finally:
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not _native_pools_integrated() or sys.platform == "win32" or sys.platform.startswith("linux"),
+    reason="needs a native runtime pooling integrated authentication on another platform",
+)
+async def test_pooled_trusted_connection_fails_closed_before_io_off_windows_and_linux():
+    loopback = "127.0.0.1"  # DevSkim: ignore DS162092 - loopback-only preflight probe
+    listener = socket.socket()
+    listener.setblocking(False)
+    listener.bind((loopback, 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
+    try:
+        with pytest.raises(InterfaceError, match="only on Windows and Linux"):
+            await _AsyncConnection.connect(
+                f"Server={loopback},{port};Trusted_Connection=Yes",
+                pool=pool,
+            )
+        try:
+            connected, _ = await asyncio.wait_for(
+                asyncio.get_running_loop().sock_accept(listener),
+                timeout=0.25,
+            )
+        except asyncio.TimeoutError:
+            pass
+        else:
+            connected.close()
+            pytest.fail("pooled integrated authentication opened a socket")
+    finally:
+        listener.close()
         await pool.aclose()
 
 
