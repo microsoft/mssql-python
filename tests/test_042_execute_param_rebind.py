@@ -388,6 +388,8 @@ def _run_binding_subprocess(conn_str, script, *args):
         text=True,
         timeout=60,
     )
+    if result.returncode == 77:  # The script lacks a server permission it needs.
+        pytest.skip(result.stderr.strip() or "Subprocess requested skip")
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -925,6 +927,7 @@ def test_native_guid_array_connection_close_reentry(conn_str, mode):
         import uuid
         import pytest
         from mssql_python import connect, ddbc_bindings as ddbc, pooling, ProgrammingError
+        from mssql_python import DatabaseError
 
         mode = sys.argv[1]
         fail_disconnect = mode == "pooled-disconnect-failure"
@@ -956,9 +959,17 @@ def test_native_guid_array_connection_close_reentry(conn_str, mode):
 
         def physical_connection_id(connection):
             with connection.cursor() as probe:
-                probe.execute(
-                    "SELECT connection_id FROM sys.dm_exec_connections WHERE session_id = @@SPID"
-                )
+                try:
+                    probe.execute(
+                        "SELECT connection_id FROM sys.dm_exec_connections "
+                        "WHERE session_id = @@SPID"
+                    )
+                except DatabaseError as exc:
+                    # Requires VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on 2022+).
+                    if "permission" not in str(exc).lower():
+                        raise
+                    sys.stderr.write("requires VIEW SERVER STATE to read sys.dm_exec_connections")
+                    sys.exit(77)
                 return probe.fetchone()[0]
 
         class ClosingUUID(uuid.UUID):
