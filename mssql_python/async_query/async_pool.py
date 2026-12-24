@@ -1,10 +1,10 @@
-"""Internal asyncio connection pool backed by mssql-py-core.
+"""Asyncio connection pool backed by mssql-py-core.
 
-``_AsyncPool`` is an opt-in preview, also exported as the draft public name
-``mssql_python.async_query.AsyncPool`` pending API-owner approval. It is not
-stable public API, and its names, defaults and behavior may change. The native
-pool owns capacity, reset, cleanup and the canonical pool key; this module only
-binds that pool to the Python connection-string API.
+``AsyncPool`` (``mssql_python.async_query.AsyncPool``) is an opt-in, documented
+preview. It is under active development and not intended for production use;
+its names, defaults and behavior may change. ``_AsyncPool`` remains an alias of
+the same class. The native pool owns capacity, reset, cleanup and the canonical
+pool key; this module only binds that pool to the Python connection-string API.
 
 Scope:
     SQL-password authentication, explicit user-assigned managed identity and
@@ -51,7 +51,7 @@ Keys:
     partition.
 
 Connect:
-    ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
+    ``AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
     capacity. ``acquire_timeout`` (per call, else the pool's value) is one
     absolute deadline covering Python preparation, queueing, login and reset;
     expiry raises ``OperationalError`` with ``pool_reason="AcquireTimeout"``.
@@ -96,7 +96,7 @@ from ._native import load_py_core
 from .exception_translator import translate_py_core_exceptions
 
 
-class _AsyncPool:
+class AsyncPool:
     """Thin wrapper over the loop-bound native async pool manager."""
 
     def __init__(
@@ -142,7 +142,7 @@ class _AsyncPool:
         with translate_py_core_exceptions():
             await self._native_pool.aclose()
 
-    async def __aenter__(self) -> "_AsyncPool":
+    async def __aenter__(self) -> "AsyncPool":
         with translate_py_core_exceptions():
             await self._native_pool.__aenter__()
         return self
@@ -158,3 +158,7 @@ class _AsyncPool:
                 bool | None,
                 await self._native_pool.__aexit__(exc_type, exc_value, traceback),
             )
+
+
+# Original internal name, kept so existing imports bind the same class.
+_AsyncPool = AsyncPool

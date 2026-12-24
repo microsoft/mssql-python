@@ -1,4 +1,4 @@
-"""Internal asynchronous cursor backed directly by mssql-py-core.
+"""Preview asynchronous cursor backed directly by mssql-py-core.
 
 Warning:
     Async query execution APIs are under active development and are not intended
@@ -24,11 +24,11 @@ from .exception_translator import translate_py_core_exceptions
 
 if TYPE_CHECKING:
     from .._pycore_types import AsyncCoreCursor
-    from .async_connection import _AsyncConnection
+    from .async_connection import AsyncConnection
 
 
-class _AsyncCursor:
-    """Internal Python wrapper over ``mssql_py_core.PyAsyncCursor``.
+class AsyncCursor:
+    """Python wrapper over ``mssql_py_core.PyAsyncCursor``.
 
     Warning:
         This preview API is under active development and is not intended for production use.
@@ -36,7 +36,7 @@ class _AsyncCursor:
     """
 
     def __init__(
-        self, py_core_async_cursor: "AsyncCoreCursor", connection: "_AsyncConnection | None" = None
+        self, py_core_async_cursor: "AsyncCoreCursor", connection: "AsyncConnection | None" = None
     ) -> None:
         self._py_core_async_cursor = py_core_async_cursor
         self._connection = connection
@@ -162,7 +162,7 @@ class _AsyncCursor:
         *parameters: Any,
         use_prepare: bool = True,
         reset_cursor: bool = True,
-    ) -> "_AsyncCursor":
+    ) -> "AsyncCursor":
         async with self._result_transition():
             return await async_execute.execute(
                 self,
@@ -316,3 +316,7 @@ class _AsyncCursor:
     def arraysize(self, value: int) -> None:
         with translate_py_core_exceptions():
             self._py_core_async_cursor.arraysize = value
+
+
+# Original internal name, kept so existing imports bind the same class.
+_AsyncCursor = AsyncCursor

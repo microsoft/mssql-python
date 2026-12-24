@@ -16,12 +16,12 @@ from typing import Any, Optional, Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .._pycore_types import AsyncCoreConnection
-    from .async_pool import _AsyncPool
+    from .async_pool import AsyncPool
 
 from ..logging import logger
 from ._native import load_py_core
 from ._connection_context import build_async_connection_context
-from .async_cursor import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
+from .async_cursor import AsyncCursor
 from .exception_translator import (
     DataError,
     DatabaseError,
@@ -88,7 +88,7 @@ class AsyncTokenProvider(Protocol):
         ...
 
 
-class _AsyncConnection:
+class AsyncConnection:
     """Thin Python wrapper over ``mssql_py_core.PyAsyncConnection``.
 
     Warning:
@@ -123,12 +123,12 @@ class _AsyncConnection:
         python_logger: Optional[Any] = None,
         *,
         token_provider: Optional[AsyncTokenProvider] = None,
-        pool: Optional["_AsyncPool"] = None,
+        pool: Optional["AsyncPool"] = None,
         acquire_timeout: int | float | None = None,
         isolation_level: str | None = None,
         entra_tenant: str | None = None,
         managed_identity_tenant: str | None = None,
-    ) -> "_AsyncConnection":
+    ) -> "AsyncConnection":
         """Establish a direct or pooled async connection.
 
         ``token_provider`` supplies a caller-owned async credential. It cannot
@@ -144,8 +144,8 @@ class _AsyncConnection:
         reject the combination with ``InterfaceError`` before calling the
         provider.
 
-        ``pool`` borrows a reset session from an ``AsyncPool`` (the draft
-        public name for ``_AsyncPool``); ``None`` keeps the direct path. A
+        ``pool`` borrows a reset session from an ``AsyncPool``; ``None`` keeps
+        the direct path. A
         native runtime exposing ``entra_tenant`` accepts explicit user-assigned
         managed identity and client-secret service principal authentication.
         ``managed_identity_tenant`` remains a managed-identity-only
@@ -162,10 +162,10 @@ class _AsyncConnection:
         """
         started = _monotonic()
         if pool is not None:
-            from .async_pool import _AsyncPool
+            from .async_pool import AsyncPool
 
-            if not isinstance(pool, _AsyncPool):
-                raise InterfaceError("Async operation failed", "pool must be an _AsyncPool or None")
+            if not isinstance(pool, AsyncPool):
+                raise InterfaceError("Async operation failed", "pool must be an AsyncPool or None")
         budget = acquire_timeout
         if budget is None and pool is not None:
             budget = pool._acquire_timeout
@@ -257,12 +257,12 @@ class _AsyncConnection:
         logger.debug("AsyncConnection.connect: connected")
         return cls(py_core_async_connection)
 
-    def cursor(self) -> _AsyncCursor:
+    def cursor(self) -> AsyncCursor:
         """Create a public asynchronous cursor sharing this connection."""
         with translate_py_core_exceptions():
             py_core_async_cursor = self._py_core_async_connection.cursor()
         logger.debug("AsyncConnection.cursor: cursor created")
-        return _AsyncCursor(py_core_async_cursor, self)
+        return AsyncCursor(py_core_async_cursor, self)
 
     async def commit(self) -> None:
         """Commit the active transaction, if any."""
@@ -285,7 +285,7 @@ class _AsyncConnection:
             await self._py_core_async_connection.close()
         logger.debug("AsyncConnection.close: completed")
 
-    async def __aenter__(self) -> "_AsyncConnection":
+    async def __aenter__(self) -> "AsyncConnection":
         logger.debug("AsyncConnection.__aenter__: entering context")
         with translate_py_core_exceptions():
             await self._py_core_async_connection.__aenter__()
@@ -338,4 +338,8 @@ class _AsyncConnection:
 
     def __repr__(self) -> str:
         state = "closed" if self.closed else "connected"
-        return f"_AsyncConnection({state})"
+        return f"AsyncConnection({state})"
+
+
+# Original internal name, kept so existing imports bind the same class.
+_AsyncConnection = AsyncConnection
