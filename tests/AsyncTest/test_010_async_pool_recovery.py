@@ -123,10 +123,10 @@ def _admin_execute(admin, operation):
         cursor.close()
 
 
-def _admin_scalar(admin, operation):
+def _admin_scalar(admin, operation, *parameters):
     cursor = admin.cursor()
     try:
-        cursor.execute(operation)
+        cursor.execute(operation, *parameters)
         return cursor.fetchone()[0]
     finally:
         cursor.close()
@@ -168,8 +168,48 @@ def _kill(admin, identity):
     _admin_execute(admin, f"KILL {_spid(identity)}")
 
 
-async def _let_client_observe_close():
-    await asyncio.sleep(1.5)
+SERVER_DROP_TIMEOUT = 10
+# py-core exposes no client-side liveness signal. Its pre-send check polls the
+# socket, so once the server has dropped the connection, allow the FIN/RST a
+# moment to reach the client before the next statement.
+CLIENT_CLOSE_SETTLE = 0.5
+
+
+async def _let_client_observe_close(admin, identity):
+    """Wait until the server no longer lists the killed connection, then settle.
+
+    KILL can return before the server has torn the connection down. Matching the
+    connection_id as well as the SPID keeps a reused SPID from looking alive.
+    """
+    spid, connection_id = identity.split(":")
+    deadline = time.monotonic() + SERVER_DROP_TIMEOUT
+    while _admin_scalar(
+        admin,
+        "SELECT COUNT(*) FROM sys.dm_exec_connections WHERE session_id = ? AND connection_id = ?",
+        int(spid),
+        connection_id,
+    ):
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"the server still lists killed session {spid} after {SERVER_DROP_TIMEOUT}s"
+            )
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(CLIENT_CLOSE_SETTLE)
+
+
+@contextmanager
+def _close_timing_note():
+    """Point a failure of the first statement after a KILL at close observation timing."""
+    try:
+        yield
+    except BaseException as error:
+        error.add_note(
+            "The server had dropped the killed session; if the client had not yet seen "
+            "the close, this statement went out on the dead socket, counted as possibly "
+            f"sent and was not recovered. CLIENT_CLOSE_SETTLE ({CLIENT_CLOSE_SETTLE}s) "
+            "may be too short for this environment."
+        )
+        raise
 
 
 @contextmanager
@@ -335,9 +375,10 @@ async def test_killed_borrowed_session_recovers_on_the_same_lease(recovery_strin
         await cursor.execute("SELECT 41 + ?", 1, use_prepare=True)
         assert (await cursor.fetchone())[0] == 42
         _kill(admin, old)
-        await _let_client_observe_close()
+        await _let_client_observe_close(admin, old)
         # The prepared handle died with the killed session and is prepared again.
-        await cursor.execute("SELECT 41 + ?", 1, use_prepare=True)
+        with _close_timing_note():
+            await cursor.execute("SELECT 41 + ?", 1, use_prepare=True)
         assert (await cursor.fetchone())[0] == 42
         await cursor.close()
         new = await _identity(connection)
@@ -363,8 +404,9 @@ async def test_default_retry_settings_recover_a_killed_session(async_connection_
         connection = await borrow(async_connection_string, autocommit=True)
         old = await _identity(connection)
         _kill(admin, old)
-        await _let_client_observe_close()
-        assert await _scalar(connection, "SELECT 42") == 42
+        await _let_client_observe_close(admin, old)
+        with _close_timing_note():
+            assert await _scalar(connection, "SELECT 42") == 42
         new = await _identity(connection)
         assert new != old
         await connection.close()
@@ -394,9 +436,10 @@ async def test_return_after_recovery_still_rolls_back(recovery_string, admin):
             identity = await _identity(connection)
             await connection.commit()
             _kill(admin, identity)
-            await _let_client_observe_close()
+            await _let_client_observe_close(admin, identity)
             cursor = connection.cursor()
-            await cursor.execute(f"INSERT INTO {table} VALUES (1)", use_prepare=False)
+            with _close_timing_note():
+                await cursor.execute(f"INSERT INTO {table} VALUES (1)", use_prepare=False)
             await cursor.close()
             recovered = await _identity(connection)
             assert recovered != identity
@@ -455,11 +498,15 @@ async def test_open_transaction_is_not_recovered(recovery_string, admin):
         connection = await borrow(recovery_string, autocommit=False)
         identity = await _identity(connection)
         _kill(admin, identity)
-        await _let_client_observe_close()
+        await _let_client_observe_close(admin, identity)
         cursor = connection.cursor()
         # Recovery is configured, so the refusal comes from the open transaction.
-        with pytest.raises(
-            OperationalError, match="Connection is dead and session state does not allow recovery"
+        with (
+            _close_timing_note(),
+            pytest.raises(
+                OperationalError,
+                match="Connection is dead and session state does not allow recovery",
+            ),
         ):
             await cursor.execute("SELECT 1", use_prepare=False)
         with pytest.raises(InterfaceError):
@@ -476,7 +523,7 @@ async def test_zero_retry_count_disables_recovery(async_connection_string, admin
         connection = await borrow(disabled, autocommit=True)
         identity = await _identity(connection)
         _kill(admin, identity)
-        await _let_client_observe_close()
+        await _let_client_observe_close(admin, identity)
         cursor = connection.cursor()
         # No reconnect is attempted: the statement reports the lost transport (EOF, or
         # a reset on platforms that surface one) instead of a recovery diagnostic.
@@ -497,10 +544,13 @@ async def test_failed_recovery_discards_and_releases_capacity(recovery_string, l
             identity = await _identity(connection)
             _admin_execute(login_admin, f"ALTER LOGIN [{name}] DISABLE")
             _kill(login_admin, identity)
-            await _let_client_observe_close()
+            await _let_client_observe_close(login_admin, identity)
             cursor = connection.cursor()
             # The recovery login is rejected; a non-transient login error is not retried.
-            with pytest.raises(DatabaseError, match="Login failed for user") as failure:
+            with (
+                _close_timing_note(),
+                pytest.raises(DatabaseError, match="Login failed for user") as failure,
+            ):
                 await cursor.execute("SELECT 1", use_prepare=False)
             assert {error["number"] for error in failure.value.sql_errors} == {18470}
             with pytest.raises(InterfaceError):
@@ -521,11 +571,12 @@ async def test_cancelled_recovery_preserves_cancelled_error(recovery_string, log
             identity = await _identity(connection)
             _slow_later_logins(login_admin, name, 8)
             _kill(login_admin, identity)
-            await _let_client_observe_close()
+            await _let_client_observe_close(login_admin, identity)
             cursor = connection.cursor()
             pending = asyncio.ensure_future(cursor.execute("SELECT 1", use_prepare=False))
             await asyncio.sleep(1)
-            assert not pending.done()
+            with _close_timing_note():
+                assert not pending.done(), "the statement finished instead of waiting on recovery"
             started = time.monotonic()
             pending.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -551,14 +602,17 @@ async def test_recovery_and_execution_share_the_query_timeout(
                 await connection.commit()
             _slow_later_logins(login_admin, name, 8)
             _kill(login_admin, identity)
-            await _let_client_observe_close()
+            await _let_client_observe_close(login_admin, identity)
             connection.timeout = 2
             cursor = connection.cursor()
             started = time.monotonic()
             # The deadline expires during recovery, so the diagnostic is the recovery
             # timeout rather than a login, I/O or exhausted-retry failure.
-            with pytest.raises(
-                OperationalError, match="Insufficient time to complete session recovery"
+            with (
+                _close_timing_note(),
+                pytest.raises(
+                    OperationalError, match="Insufficient time to complete session recovery"
+                ),
             ):
                 await cursor.execute("SELECT 1", use_prepare=False)
             assert time.monotonic() - started < 4
@@ -577,13 +631,16 @@ async def test_recovery_consumes_the_statement_timeout(recovery_string, login_ad
                 await connection.commit()
             _slow_later_logins(login_admin, name, 2)
             _kill(login_admin, identity)
-            await _let_client_observe_close()
+            await _let_client_observe_close(login_admin, identity)
             connection.timeout = 4
             cursor = connection.cursor()
             started = time.monotonic()
             # Recovery, before the statement or during the implicit BEGIN, leaves under
             # two seconds of the four second budget for the three second statement.
-            with pytest.raises(OperationalError, match="Query timeout expired"):
+            with (
+                _close_timing_note(),
+                pytest.raises(OperationalError, match="Query timeout expired"),
+            ):
                 await cursor.execute("WAITFOR DELAY '00:00:03'", use_prepare=False)
             assert time.monotonic() - started < 5.5
             await cursor.close()
