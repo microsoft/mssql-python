@@ -699,18 +699,20 @@ jobs:
 
   strategy:
     matrix:
-      SQL2022:
-        sqlServerImage: 'mcr.microsoft.com/mssql/server:2022-latest'
-        sqlVersion: 'SQL2022'
-        pythonVersion: '3.13'
       SQL2025:
         sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
         sqlVersion: 'SQL2025'
         pythonVersion: '3.14'
-      SQL2025_Python315:
-        sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
-        sqlVersion: 'SQL2025'
-        pythonVersion: '3.15'
+      # PRs run one macOS leg; main CI keeps the full matrix.
+      ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+        SQL2022:
+          sqlServerImage: 'mcr.microsoft.com/mssql/server:2022-latest'
+          sqlVersion: 'SQL2022'
+          pythonVersion: '3.13'
+        SQL2025_Python315:
+          sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
+          sqlVersion: 'SQL2025'
+          pythonVersion: '3.15'
 
   steps:
   - checkout: self
