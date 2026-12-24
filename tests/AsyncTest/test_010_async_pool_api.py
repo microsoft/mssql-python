@@ -1,10 +1,9 @@
-"""Preview public async API (ADO 50635); decisions in docs/async-pool-public-api-decisions.md.
+"""Internal async pool API (ADO 50635); decisions in docs/async-pool-api-decisions.md.
 
-``AsyncConnection``, ``AsyncCursor`` and ``AsyncPool`` are the real class names;
-``_AsyncConnection``, ``_AsyncCursor`` and ``_AsyncPool`` are aliases of the same
-classes. These tests pin the names, the unchanged connect signature, the direct
-default, the pool timeout defaults and the separation from synchronous
-``mssql_python.pooling``.
+``_AsyncPool`` stays internal alongside ``_AsyncConnection`` and ``_AsyncCursor``.
+These tests pin the pool defaults and their path to the native pool, the
+unchanged connect signature, the direct default and the separation from
+synchronous ``mssql_python.pooling``.
 """
 
 import importlib
@@ -15,13 +14,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 import mssql_python
-import mssql_python.async_query as async_query
 from mssql_python import InterfaceError
-from mssql_python.async_query import AsyncConnection, AsyncCursor, AsyncPool
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
-from mssql_python.async_query import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
 from mssql_python.async_query import _AsyncPool  # pyright: ignore[reportPrivateUsage]
-from mssql_python.async_query import async_connection, async_cursor, async_pool
 from mssql_python.async_query._native import load_py_core
 from mssql_python.pooling import PoolingManager
 
@@ -67,71 +62,8 @@ def _connection_backend():
     return backend, native_connect, native_connection
 
 
-@pytest.mark.parametrize(
-    ("public", "private", "module"),
-    (
-        (AsyncConnection, _AsyncConnection, async_connection),
-        (AsyncCursor, _AsyncCursor, async_cursor),
-        (AsyncPool, _AsyncPool, async_pool),
-    ),
-)
-def test_public_names_are_the_real_classes_with_private_aliases(public, private, module):
-    name = public.__name__
-    assert name in ("AsyncConnection", "AsyncCursor", "AsyncPool")
-    assert public.__qualname__ == name
-    assert public.__module__ == module.__name__
-    assert private is public
-    assert getattr(module, name) is public
-    assert getattr(module, f"_{name}") is public
-    assert name in async_query.__all__
-    assert f"_{name}" not in async_query.__all__
-
-
-def test_async_token_provider_stays_exported():
-    assert "AsyncTokenProvider" in async_query.__all__
-
-
-def test_sync_package_does_not_export_async_names():
-    for name in ("AsyncConnection", "AsyncCursor", "AsyncPool"):
-        assert name not in mssql_python.__all__
-
-
-@pytest.mark.asyncio
-async def test_public_connection_cursor_and_pool_share_one_type():
-    backend, _, native_connection = _connection_backend()
-    with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
-        connection = await AsyncConnection.connect(_SERVER)
-    cursor = connection.cursor()
-
-    assert isinstance(connection, AsyncConnection)
-    assert isinstance(connection, _AsyncConnection)
-    assert isinstance(cursor, AsyncCursor)
-    assert isinstance(cursor, _AsyncCursor)
-    assert cursor._py_core_async_cursor is native_connection.cursor.return_value
-
-    with patch(
-        "mssql_python.async_query.async_pool.load_py_core",
-        return_value=SimpleNamespace(_AsyncPool=FakeNativePool),
-    ):
-        pool = AsyncPool()
-    assert isinstance(pool, _AsyncPool)
-
-
-@pytest.mark.asyncio
-async def test_repr_and_pool_type_error_use_public_names():
-    backend, _, native_connection = _connection_backend()
-    with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
-        connection = await AsyncConnection.connect(_SERVER)
-    assert repr(connection) == "AsyncConnection(connected)"
-    native_connection.closed = True
-    assert repr(connection) == "AsyncConnection(closed)"
-
-    with pytest.raises(InterfaceError, match="pool must be an AsyncPool or None"):
-        await AsyncConnection.connect(_SERVER, pool=object())
-
-
 def test_connect_signature_keeps_positions_and_keyword_only_additions():
-    parameters = inspect.signature(AsyncConnection.connect).parameters
+    parameters = inspect.signature(_AsyncConnection.connect).parameters
     positional = [
         (name, parameter.default)
         for name, parameter in parameters.items()
@@ -165,7 +97,7 @@ async def test_positional_connect_arguments_keep_their_meaning():
     backend, native_connect, _ = _connection_backend()
     custom_logger = Mock()
     with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
-        await AsyncConnection.connect(_SERVER, True, 7, custom_logger)
+        await _AsyncConnection.connect(_SERVER, True, 7, custom_logger)
 
     native_connect.assert_awaited_once_with(
         {**_CONTEXT, "connect_timeout": 7},
@@ -180,7 +112,7 @@ async def test_positional_connect_arguments_keep_their_meaning():
 async def test_pool_none_keeps_the_direct_path(pool_argument):
     backend, native_connect, native_connection = _connection_backend()
     with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
-        connection = await AsyncConnection.connect(_SERVER, **pool_argument)
+        connection = await _AsyncConnection.connect(_SERVER, **pool_argument)
 
     assert connection._py_core_async_connection is native_connection
     native_connect.assert_awaited_once_with(
@@ -196,7 +128,7 @@ def _fake_pool(**config):
         "mssql_python.async_query.async_pool.load_py_core",
         return_value=SimpleNamespace(_AsyncPool=FakeNativePool),
     ):
-        return AsyncPool(**config)
+        return _AsyncPool(**config)
 
 
 @pytest.mark.asyncio
@@ -214,7 +146,7 @@ async def test_pooled_connect_uses_pool_or_per_call_acquire_timeout(pool_config,
     backend, native_connect, _ = _connection_backend()
     pool = _fake_pool(**pool_config)
     with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
-        await AsyncConnection.connect(_SERVER, pool=pool, **per_call)
+        await _AsyncConnection.connect(_SERVER, pool=pool, **per_call)
 
     forwarded = native_connect.await_args.kwargs
     assert forwarded["pool"] is pool._native_pool
@@ -222,7 +154,7 @@ async def test_pooled_connect_uses_pool_or_per_call_acquire_timeout(pool_config,
 
 
 def test_async_pool_signature_is_keyword_only_with_defaults():
-    parameters = inspect.signature(AsyncPool).parameters
+    parameters = inspect.signature(_AsyncPool).parameters
     assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in parameters.values())
     assert {name: p.default for name, p in parameters.items()} == {
         **_DEFAULT_TIMEOUTS,
@@ -270,7 +202,7 @@ def test_async_pool_rejects_positional_arguments_before_loading_native():
     load = Mock(side_effect=AssertionError("native pool loaded"))
     with patch("mssql_python.async_query.async_pool.load_py_core", load):
         with pytest.raises(TypeError):
-            AsyncPool(30, 5, 30)
+            _AsyncPool(30, 5, 30)
     load.assert_not_called()
 
 
@@ -284,13 +216,13 @@ def test_async_pool_rejects_positional_arguments_before_loading_native():
 )
 async def test_async_pool_rejects_invalid_values(field, value):
     with pytest.raises(InterfaceError, match=field):
-        AsyncPool(**{field: value})
+        _AsyncPool(**{field: value})
 
 
 @pytest.mark.asyncio
 @requires_native_pool
 async def test_native_pool_accepts_the_defaults():
-    pool = AsyncPool()
+    pool = _AsyncPool()
     await pool.aclose()
 
 
@@ -318,9 +250,9 @@ async def test_async_pool_and_sync_pooling_do_not_affect_each_other(monkeypatch)
         "mssql_python.async_query.async_pool.load_py_core",
         return_value=SimpleNamespace(_AsyncPool=FakeNativePool),
     ):
-        pool = AsyncPool(max_size=3, idle_timeout=0)
+        pool = _AsyncPool(max_size=3, idle_timeout=0)
     with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
-        await AsyncConnection.connect(_SERVER, pool=pool)
+        await _AsyncConnection.connect(_SERVER, pool=pool)
     pool.disable()
     pool.enable()
     await pool.aclose()
@@ -339,13 +271,13 @@ async def test_async_pool_and_sync_pooling_do_not_affect_each_other(monkeypatch)
 
 @pytest.mark.asyncio
 @requires_native_pool
-async def test_public_names_reuse_a_pooled_connection(conn_str):
+async def test_default_pool_reuses_a_pooled_connection(conn_str):
     if not conn_str:
         pytest.skip("DB_CONNECTION_STRING is not set")
-    async with AsyncPool(max_size=1) as pool:
+    async with _AsyncPool() as pool:
         connection_ids = []
         for _ in range(2):
-            async with await AsyncConnection.connect(conn_str, pool=pool) as connection:
+            async with await _AsyncConnection.connect(conn_str, pool=pool) as connection:
                 cursor = connection.cursor()
                 try:
                     await cursor.execute(

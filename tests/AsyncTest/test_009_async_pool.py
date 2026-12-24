@@ -504,7 +504,7 @@ async def test_accepted_caller_cancellation_is_never_reported_as_timeout():
 
 @pytest.mark.asyncio
 async def test_connect_rejects_non_pool_object():
-    with pytest.raises(InterfaceError, match="pool must be an AsyncPool or None"):
+    with pytest.raises(InterfaceError, match="pool must be an _AsyncPool or None"):
         await _AsyncConnection.connect("Server=test-server.example.invalid", pool=object())
 
 

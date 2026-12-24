@@ -75,7 +75,7 @@ async def test_connect_accepts_login_options_with_real_py_core(async_connection_
         assert connection.autocommit is True
         assert connection.closed is False
         assert connection.is_connected() is True
-        assert repr(connection) == "AsyncConnection(connected)"
+        assert repr(connection) == "_AsyncConnection(connected)"
     finally:
         await connection.close()
 
@@ -579,7 +579,7 @@ async def test_connection_exposes_complete_native_surface(async_connection):
     with pytest.raises(AttributeError):
         setattr(async_connection, "closed", True)
     assert async_connection.is_connected() is True
-    assert repr(async_connection) == "AsyncConnection(connected)"
+    assert repr(async_connection) == "_AsyncConnection(connected)"
 
     await cursor.close()
     assert await async_connection.commit() is None
@@ -609,7 +609,7 @@ async def test_close_can_be_called_repeatedly(async_connection_string):
 
     assert connection.closed is True
     assert connection.is_connected() is False
-    assert repr(connection) == "AsyncConnection(closed)"
+    assert repr(connection) == "_AsyncConnection(closed)"
 
 
 @pytest.mark.asyncio

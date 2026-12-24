@@ -1,10 +1,8 @@
 """Asynchronous query support backed directly by mssql-py-core.
 
-The preview public entry points are ``AsyncConnection``, ``AsyncCursor``, and
-``AsyncPool``. The original internal names ``_AsyncConnection``,
-``_AsyncCursor``, and ``_AsyncPool`` remain importable as aliases of the same
-classes. Methods retain DB-API names; the API is a documented preview, not a
-stable compatibility guarantee.
+The internal entry points are ``_AsyncConnection``, ``_AsyncCursor``, and
+``_AsyncPool``.
+Their methods retain DB-API names, but the classes are not stable public API.
 ``_TableValuedParameter`` lazily exposes the native TVP constructor. The
 ``SQL_*`` tokens are native setinputsizes() hints; server support is required
 for the corresponding SQL types, particularly JSON and VECTOR.
@@ -19,11 +17,8 @@ from typing import Any
 
 from ._native import load_py_core
 from .async_connection import AsyncTokenProvider as AsyncTokenProvider
-from .async_connection import AsyncConnection as AsyncConnection
 from .async_connection import _AsyncConnection as _AsyncConnection
-from .async_cursor import AsyncCursor as AsyncCursor
 from .async_cursor import _AsyncCursor as _AsyncCursor
-from .async_pool import AsyncPool as AsyncPool
 from .async_pool import _AsyncPool as _AsyncPool
 from .exception_translator import (
     DataError,
@@ -73,9 +68,6 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    "AsyncConnection",
-    "AsyncCursor",
-    "AsyncPool",
     "AsyncTokenProvider",
     "DataError",
     "DatabaseError",

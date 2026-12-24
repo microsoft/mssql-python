@@ -17,10 +17,10 @@ from .exception_translator import translate_py_core_exceptions
 
 if TYPE_CHECKING:
     from .._pycore_types import AsyncCoreCursor
-    from .async_cursor import AsyncCursor
+    from .async_cursor import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
 
 
-def _get_py_core_async_cursor(cursor: "AsyncCursor") -> "AsyncCoreCursor":
+def _get_py_core_async_cursor(cursor: "_AsyncCursor") -> "AsyncCoreCursor":
     return cursor._py_core_async_cursor  # pyright: ignore[reportPrivateUsage]
 
 
@@ -121,7 +121,7 @@ def _is_non_mutating_rejection(error: BaseException) -> bool:
 
 
 def _reconcile_failed_execution(
-    cursor: "AsyncCursor", error: BaseException, *, source_started: bool = False
+    cursor: "_AsyncCursor", error: BaseException, *, source_started: bool = False
 ) -> None:
     if not source_started and _is_non_mutating_rejection(error):
         return
@@ -134,12 +134,12 @@ def _reconcile_failed_execution(
 
 
 async def execute(
-    cursor: "AsyncCursor",
+    cursor: "_AsyncCursor",
     operation: str,
     *parameters: Any,
     use_prepare: bool = True,
     reset_cursor: bool = True,
-) -> "AsyncCursor":
+) -> "_AsyncCursor":
     """Execute a statement using the py-core async cursor."""
     tvp_state = _TVPExecutionState()
     if len(parameters) == 1 and isinstance(parameters[0], (tuple, list, Row)):
@@ -193,7 +193,7 @@ async def execute(
 
 
 async def executemany(
-    cursor: "AsyncCursor",
+    cursor: "_AsyncCursor",
     operation: str,
     seq_of_parameters: Iterable[Sequence[Any] | Mapping[str, Any]],
     *,

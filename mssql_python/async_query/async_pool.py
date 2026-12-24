@@ -1,10 +1,9 @@
-"""Asyncio connection pool backed by mssql-py-core.
+"""Internal asyncio connection pool backed by mssql-py-core.
 
-``AsyncPool`` (``mssql_python.async_query.AsyncPool``) is an opt-in, documented
-preview. It is under active development and not intended for production use;
-its names, defaults and behavior may change. ``_AsyncPool`` remains an alias of
-the same class. The native pool owns capacity, reset, cleanup and the canonical
-pool key; this module only binds that pool to the Python connection-string API.
+``_AsyncPool`` is an internal, opt-in preview. It is not public API, and its
+names, defaults and behavior may change. The native pool owns capacity, reset,
+cleanup and the canonical pool key; this module only binds that pool to the
+Python connection-string API.
 
 Scope:
     SQL-password authentication, explicit user-assigned managed identity and
@@ -20,10 +19,10 @@ Scope:
     identity), raw access tokens and a nonzero ConnectRetryCount are rejected
     with ``InterfaceError`` before any I/O. Pooled connections have transparent
     session recovery disabled; an omitted ConnectRetryCount is treated as zero.
-    Accepted is not the same as supported: the first preview release supports
-    pooled SQL-password authentication only. Pooled managed identity, service
-    principal and token-provider modes are accepted but not yet supported until
-    each has live evidence.
+    Accepted is not the same as supported: pooled SQL-password authentication
+    is the first supported mode. Pooled managed identity, service principal and
+    token-provider modes are accepted but not yet supported until each has live
+    evidence.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
     not change sync behavior.
 
@@ -58,7 +57,7 @@ Keys:
     partition.
 
 Connect:
-    ``AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
+    ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
     capacity. ``acquire_timeout`` (per call, else the pool's value) is one
     absolute deadline covering Python preparation, queueing, login and reset;
     expiry raises ``OperationalError`` with ``pool_reason="AcquireTimeout"``.
@@ -103,7 +102,7 @@ from ._native import load_py_core
 from .exception_translator import translate_py_core_exceptions
 
 
-class AsyncPool:
+class _AsyncPool:
     """Thin wrapper over the loop-bound native async pool manager."""
 
     def __init__(
@@ -149,7 +148,7 @@ class AsyncPool:
         with translate_py_core_exceptions():
             await self._native_pool.aclose()
 
-    async def __aenter__(self) -> "AsyncPool":
+    async def __aenter__(self) -> "_AsyncPool":
         with translate_py_core_exceptions():
             await self._native_pool.__aenter__()
         return self
@@ -165,7 +164,3 @@ class AsyncPool:
                 bool | None,
                 await self._native_pool.__aexit__(exc_type, exc_value, traceback),
             )
-
-
-# Original internal name, kept so existing imports bind the same class.
-_AsyncPool = AsyncPool
