@@ -172,16 +172,29 @@ def test_native_binding_reuse_invalidates_on_codec_change(db_connection, binding
 
 def test_native_binding_reuse_conversion_failure(db_connection, binding_measurement):
     with db_connection.cursor() as current:
-        sizes = [(SQL.SQL_INTEGER.value, 10, 0), (SQL.SQL_SMALLINT.value, 5, 0)]
+        sql = "SELECT ?,?,?"
+        sizes = [
+            (SQL.SQL_VARCHAR.value, 20, 0),
+            (SQL.SQL_INTEGER.value, 10, 0),
+            (SQL.SQL_SMALLINT.value, 5, 0),
+        ]
         current.setinputsizes(sizes)
-        current.execute("SELECT ?,?", [12, 13]).fetchone()
+        assert tuple(current.execute(sql, [None, 12, 13]).fetchone()) == (None, 12, 13)
+        current.setinputsizes(sizes)
+        with binding_measurement() as cached:
+            assert tuple(current.execute(sql, [None, 14, 15]).fetchone()) == (None, 14, 15)
+        assert _bind_calls(cached) == 0
         current.setinputsizes(sizes)
         with pytest.raises((RuntimeError, OverflowError, DatabaseError)):
-            current.execute("SELECT ?,?", [14, 2**40])
+            current.execute(sql, [None, 16, 2**40])
         current.setinputsizes(sizes)
         with binding_measurement() as recovered:
-            assert tuple(current.execute("SELECT ?,?", [15, 16]).fetchone()) == (15, 16)
-        assert _bind_calls(recovered) == 2
+            assert tuple(current.execute(sql, [None, 17, 18]).fetchone()) == (None, 17, 18)
+        assert _bind_calls(recovered) == 3
+        current.setinputsizes(sizes)
+        with binding_measurement() as reused:
+            assert tuple(current.execute(sql, [None, 19, 20]).fetchone()) == (None, 19, 20)
+        assert _bind_calls(reused) == 0
 
 
 def test_native_binding_reuse_owns_no_python_values(db_connection, binding_measurement):
@@ -908,7 +921,7 @@ def test_repeat_execute_reuses_prepared_statement(conn_str):
     ]
 
 
-@pytest.mark.parametrize("scenario", ["null", "length", "dae", "json", "recovery"])
+@pytest.mark.parametrize("scenario", ["null", "null-sql-type", "length", "dae", "json", "recovery"])
 def test_null_reuse_and_changing_length_fallback(conn_str, scenario):
     """Keep pointer interposition and native buffer lifetime failures isolated."""
     from mssql_python import ddbc_bindings, get_native_provider_info
@@ -1007,6 +1020,20 @@ def _binding_reuse_probe(scenario):
                         cur.execute("{CALL #null_binding_proc(?,?,?,?)}", [None] * 4)
                         assert tuple(cur.fetchone()) == (None,) * 4
                         assert len(bindings) == procedure_bind_start + 4, bindings
+                elif scenario == "null-sql-type":
+                    sql = "SELECT CAST(? AS NVARCHAR(20))"
+                    for sqltype, calls in [
+                        (SQL.SQL_VARCHAR.value, 1),
+                        (SQL.SQL_VARCHAR.value, 0),
+                        (SQL.SQL_WVARCHAR.value, 1),
+                        (SQL.SQL_WVARCHAR.value, 0),
+                    ]:
+                        start = len(bindings)
+                        cur.setinputsizes([(sqltype, 20, 0)])
+                        assert _roundtrip(cur, sql, (None,)) is None
+                        assert len(bindings) - start == calls, bindings[start:]
+                        assert bindings[-1][1:4] == (SQL.SQL_C_DEFAULT.value, sqltype, 20)
+                        assert bindings[-1][-1] == -1
                 elif scenario == "length":
                     for hint, values in [
                         ((-9, 100, 0), ["\u03bb" * 60, "\U0001f600\x00x", "z" * 4, "", "y" * 60]),

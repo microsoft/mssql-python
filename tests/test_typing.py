@@ -129,7 +129,7 @@ from collections.abc import Awaitable
 from typing import NamedTuple
 from azure.identity.aio import DefaultAzureCredential
 from mssql_python.async_query import AsyncTokenProvider, _AsyncConnection
-from mssql_python._pycore_types import AsyncCoreConnection
+from mssql_python._pycore_types import AsyncCoreConnection, AsyncCorePool
 
 class Token(NamedTuple):
     token: str
@@ -142,11 +142,21 @@ class AwaitableCredential:
     def get_token(self, scope: str) -> Awaitable[Token]:
         raise NotImplementedError
 
-async def connect(native: type[AsyncCoreConnection]) -> None:
+async def connect(native: type[AsyncCoreConnection], pool: AsyncCorePool) -> None:
     for provider in (Credential(), AwaitableCredential(), DefaultAzureCredential()):
         credential: AsyncTokenProvider = provider
-        await _AsyncConnection.connect("Server=localhost", token_provider=credential)
-        await native.connect({"server": "localhost"}, token_provider=credential)
+        await _AsyncConnection.connect(
+            "Server=localhost", token_provider=credential  # DevSkim: ignore DS162092
+        )
+        await native.connect(
+            {"server": "localhost"},  # DevSkim: ignore DS162092
+            token_provider=credential,
+        )
+    await native.connect(
+        {"server": "localhost"},  # DevSkim: ignore DS162092
+        pool=pool,
+        entra_tenant="tenant",
+    )
 """,
         encoding="utf-8",
     )

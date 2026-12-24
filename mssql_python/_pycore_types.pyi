@@ -110,6 +110,7 @@ class AsyncCoreConnection(Protocol):
         pool: AsyncCorePool | None = None,
         acquire_timeout: float | None = None,
         isolation_level: str | None = None,
+        entra_tenant: str | None = None,
         managed_identity_tenant: str | None = None,
     ) -> AsyncCoreConnection: ...
     def cursor(self) -> AsyncCoreCursor: ...

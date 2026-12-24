@@ -12,7 +12,7 @@ Functions:
 import pytest
 import os
 import re
-from mssql_python import connect
+from mssql_python import SQL_DRIVER_NAME, SQL_DRIVER_VER, connect
 from mssql_python.connection_string_parser import sanitize_connection_string
 import time
 
@@ -51,9 +51,86 @@ def is_azure_sql_connection(conn_str):
     return server_match is not None
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--json-release-qualification",
+        action="store_true",
+        help="Fail on every skip/xfail in the explicitly selected JSON release test set.",
+    )
+
+
+class _JsonReleaseQualification:
+    @staticmethod
+    def require_execution(report):
+        if report.skipped or hasattr(report, "wasxfail"):
+            reason = str(report.longrepr)
+            report.outcome = "failed"
+            report.longrepr = f"Required JSON qualification case did not pass: {reason}"
+            if hasattr(report, "wasxfail"):
+                del report.wasxfail
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        outcome = yield
+        self.require_execution(outcome.get_result())
+
+    def pytest_collectreport(self, report):
+        self.require_execution(report)
+
+
 def pytest_configure(config):
-    # Add any necessary configuration here
-    pass
+    if config.getoption("--json-release-qualification"):
+        config.pluginmanager.register(_JsonReleaseQualification())
+
+
+def _json_driver_capabilities(driver_name, driver_version, environ):
+    """Select expectations, never infer one JSON capability from another's probe."""
+    native = frozenset({"scalar", "tvp", "metadata"})
+    declared = environ.get("MSSQL_TEST_JSON_CAPABILITIES")
+    if declared is not None:
+        capabilities = frozenset(declared.split(","))
+        if capabilities == {"none"}:
+            capabilities = frozenset()
+        elif not capabilities or not capabilities <= native:
+            raise ValueError("MSSQL_TEST_JSON_CAPABILITIES must be none or scalar,tvp,metadata")
+        if environ.get("MSSQL_TEST_NATIVE_JSON") == "1" and capabilities != native:
+            raise ValueError("MSSQL_TEST_NATIVE_JSON=1 requires all JSON capabilities")
+        return capabilities
+    if environ.get("MSSQL_TEST_NATIVE_JSON") == "1":
+        return native
+
+    name = driver_name.casefold()
+    if re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", driver_version):
+        version = tuple(int(part) for part in driver_version.split("."))
+        # SQLGetInfo omits the final Windows file-version component.
+        if len(version) == 3:
+            version += (1,)
+        if name in {"mssqlodbc.dll", "mssqlodbc.so", "mssqlodbc.dylib"}:
+            if version == (18, 6, 2, 1):
+                return native
+        elif name in {"msodbcsql18.dll", "libmsodbcsql.18.dylib"} or name.startswith(
+            "libmsodbcsql-18."
+        ):
+            if version in {(18, 7, 1, 1), (18, 7, 2, 1)}:
+                return frozenset()
+            if version == (18, 8, 1, 1):
+                return native
+    raise ValueError(
+        f"Unqualified JSON test driver: {driver_name!r} {driver_version!r}. "
+        "Declare its expected scalar,tvp,metadata capabilities (or none) with "
+        "MSSQL_TEST_JSON_CAPABILITIES; do not infer them from the Python provider."
+    )
+
+
+@pytest.fixture
+def json_driver_capabilities(db_connection, record_property):
+    name = db_connection.getinfo(SQL_DRIVER_NAME)
+    version = db_connection.getinfo(SQL_DRIVER_VER)
+    record_property("json_driver_name", name)
+    record_property("json_driver_version", version)
+    capabilities = _json_driver_capabilities(name, version, os.environ)
+    record_property("json_driver_capabilities", ",".join(sorted(capabilities)) or "none")
+    return capabilities
 
 
 @pytest.fixture(scope="session")
