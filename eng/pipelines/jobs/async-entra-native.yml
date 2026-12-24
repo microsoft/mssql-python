@@ -7,6 +7,9 @@ parameters:
     type: string
   - name: pool
     type: object
+  - name: fullMatrix
+    type: string
+    default: 'true'
 
 jobs:
 - job: AsyncEntraNative_${{ parameters.legName }}
@@ -19,6 +22,12 @@ jobs:
   displayName: 'Async Entra authentication regressions (${{ parameters.legName }})'
   timeoutInMinutes: 45
   pool: ${{ parameters.pool }}
+  # Only macOS is full-matrix only; an empty matrix creates no job on PRs.
+  strategy:
+    matrix:
+      ${{ if or(ne(parameters.legName, 'macOS'), eq(parameters.fullMatrix, 'true')) }}:
+        ${{ parameters.legName }}:
+          asyncEntraLeg: '${{ parameters.legName }}'
 
   steps:
   - checkout: self

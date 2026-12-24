@@ -7,13 +7,28 @@ trigger:
     include:
       - main
 
+# Nightly full matrix; covers the legs PR runs skip.
+schedules:
+- cron: '0 3 * * *'
+  displayName: 'Nightly full matrix'
+  branches:
+    include:
+    - main
+  always: false
+
 parameters:
   - name: rsVersionOverride
     displayName: 'Exact mssql-python-rs test version (empty uses latest published nightly)'
     type: string
     default: ''
+  - name: prMatrix
+    displayName: 'Use the reduced PR job matrix on a non-PR run'
+    type: boolean
+    default: false
 
 variables:
+  # PRs run a reduced matrix; main CI, nightly and manual runs keep every leg.
+  fullMatrix: ${{ not(or(eq(variables['Build.Reason'], 'PullRequest'), parameters.prMatrix)) }}
   pytestRetryArgs: '--reruns 3 -rfER'
   # QEMU 10.2.3, qualified against the ARM64 GCC startup crash and shutdown tests.
   arm64QemuImage: 'tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0'
@@ -107,6 +122,7 @@ jobs:
   parameters:
     legName: macOS
     buildRequirements: 'eng/requirements-build-macos.txt'
+    fullMatrix: ${{ variables.fullMatrix }}
     pool:
       vmImage: 'macos-latest'
 
@@ -188,9 +204,10 @@ jobs:
         sqlVersion: 'SQL2025'
         sqlMajor: '17'
         pythonVersion: '3.14'
-      LocalDB_Python314:
-        sqlVersion: 'LocalDB'
-        pythonVersion: '3.14'
+      ${{ if eq(variables.fullMatrix, 'true') }}:
+        LocalDB_Python314:
+          sqlVersion: 'LocalDB'
+          pythonVersion: '3.14'
       LocalDB_Python315:
         sqlVersion: 'LocalDB'
         pythonVersion: '3.15'
@@ -703,8 +720,7 @@ jobs:
         sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
         sqlVersion: 'SQL2025'
         pythonVersion: '3.14'
-      # PRs run one macOS leg; main CI keeps the full matrix.
-      ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+      ${{ if eq(variables.fullMatrix, 'true') }}:
         SQL2022:
           sqlServerImage: 'mcr.microsoft.com/mssql/server:2022-latest'
           sqlVersion: 'SQL2022'
@@ -911,11 +927,12 @@ jobs:
         distroName: 'Debian'
         sqlServerImage: 'mcr.microsoft.com/mssql/server:2022-latest'
         useAzureSQL: 'false'
-      Debian_SQL2025:
-        dockerImage: 'debian:12'
-        distroName: 'Debian-SQL2025'
-        sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
-        useAzureSQL: 'false'
+      ${{ if eq(variables.fullMatrix, 'true') }}:
+        Debian_SQL2025:
+          dockerImage: 'debian:12'
+          distroName: 'Debian-SQL2025'
+          sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
+          useAzureSQL: 'false'
       Debian_Python315:
         dockerImage: 'python:3.15.0rc3-bookworm'
         distroName: 'Debian-Python315'
@@ -1246,18 +1263,19 @@ jobs:
         dockerImage: 'ubuntu:24.04'
         distroName: 'Ubuntu'
         archName: 'arm64'
-      Debian_ARM64:
-        # Python 3.11 is preinstalled (byte-compiled natively at image-build
-        # time) so we never run the apt python3 post-install byte-compilation
-        # that SIGSEGVs (exit 139) under QEMU user-mode emulation. Still Debian
-        # 12 (bookworm) underneath, so the msodbcsql18 debian/12 repo applies.
-        dockerImage: 'python:3.11-bookworm'
-        distroName: 'Debian'
-        archName: 'arm64'
-      Debian_Python315_ARM64:
-        dockerImage: 'python:3.15.0rc3-bookworm'
-        distroName: 'Debian-Python315'
-        archName: 'arm64'
+      ${{ if eq(variables.fullMatrix, 'true') }}:
+        Debian_ARM64:
+          # Python 3.11 is preinstalled (byte-compiled natively at image-build
+          # time) so we never run the apt python3 post-install byte-compilation
+          # that SIGSEGVs (exit 139) under QEMU user-mode emulation. Still Debian
+          # 12 (bookworm) underneath, so the msodbcsql18 debian/12 repo applies.
+          dockerImage: 'python:3.11-bookworm'
+          distroName: 'Debian'
+          archName: 'arm64'
+        Debian_Python315_ARM64:
+          dockerImage: 'python:3.15.0rc3-bookworm'
+          distroName: 'Debian-Python315'
+          archName: 'arm64'
 
   steps:
   - template: steps/restore-linux-checkout-owner.yml
@@ -1708,6 +1726,12 @@ jobs:
     name: Python-1ES-pool
     demands:
     - imageOverride -equals PYTHON-1ES-UB2404
+  # Full-matrix only: the single leg is omitted on PRs, so no job is created.
+  strategy:
+    matrix:
+      ${{ if eq(variables.fullMatrix, 'true') }}:
+        RHEL9_ARM64:
+          rhelLeg: 'arm64'
 
   steps:
   - template: steps/restore-linux-checkout-owner.yml
