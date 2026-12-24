@@ -606,12 +606,15 @@ async def test_recovery_and_execution_share_the_query_timeout(
             connection.timeout = 2
             cursor = connection.cursor()
             started = time.monotonic()
-            # The deadline expires during recovery, so the diagnostic is the recovery
-            # timeout rather than a login, I/O or exhausted-retry failure.
+            # The deadline expires during the slowed recovery login, so the diagnostic is
+            # a timeout rather than a login, I/O or exhausted-retry failure. Whether the
+            # reconnect loop or the statement deadline notices first decides which one.
             with (
                 _close_timing_note(),
                 pytest.raises(
-                    OperationalError, match="Insufficient time to complete session recovery"
+                    OperationalError,
+                    match="Timeout Error: (Insufficient time to complete session recovery"
+                    "|Query timeout expired)",
                 ),
             ):
                 await cursor.execute("SELECT 1", use_prepare=False)
