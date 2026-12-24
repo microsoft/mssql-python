@@ -1,0 +1,171 @@
+{
+  "recorded_at": "2026-12-24T18:42:21.494369+00:00",
+  "command": [
+    "python",
+    "benchmarks/bench_async_pool.py",
+    "--iterations",
+    "20",
+    "--concurrency",
+    "20",
+    "--max-size",
+    "10",
+    "--shutdown-timeout",
+    "1",
+    "--shutdown-matrix",
+    "--shutdown-connections",
+    "10",
+    "--shutdown-repeats",
+    "3",
+    "--shutdown-hold-ms",
+    "2000",
+    "--json",
+    "benchmarks/results/async-pool-2026-12-24-local-macos-run-e.json"
+  ],
+  "arguments": {
+    "iterations": 20,
+    "concurrency": 20,
+    "max_size": 10,
+    "acquire_timeout": 30.0,
+    "cleanup_timeout": 5.0,
+    "shutdown_timeout": 1.0,
+    "queue_matrix": false,
+    "depths": "1,2,5,10",
+    "cancel_rates": "0,0.1,0.25",
+    "hold_ms": 5.0,
+    "seed": 1,
+    "cleanup_matrix": false,
+    "cleanup_iterations": 20,
+    "unread_rows": "10000,100000",
+    "txn_rows": 1000,
+    "shutdown_matrix": true,
+    "shutdown_connections": "10",
+    "shutdown_borrowed": 0.5,
+    "shutdown_hold_ms": 2000.0,
+    "shutdown_repeats": 3,
+    "saturation": false,
+    "saturation_levels": "1,2,4",
+    "saturation_hold_ms": 500.0,
+    "saturation_max_waiting": null,
+    "json": "benchmarks/results/async-pool-2026-12-24-local-macos-run-e.json"
+  },
+  "budgets_s": {
+    "acquire": 30.0,
+    "cleanup": 5.0,
+    "shutdown": 1.0
+  },
+  "environment": {
+    "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_count": 12,
+    "python": "3.13.16",
+    "mssql_python": "not installed",
+    "mssql_python_rs": "0.6.0",
+    "source_commit": "482645914e36",
+    "server": "Microsoft SQL Server 2022 (RTM-CU18) (KB5050771) - 16.0.4185.3 (X64) ",
+    "server_host": "Linux Ubuntu 22.04 X64",
+    "server_cpus": 12,
+    "server_memory_mb": 6270
+  },
+  "results": {
+    "sync_pooled_connect_close": {
+      "count": 20,
+      "median_ms": 1.1627295170910656,
+      "p95_ms": 1.5256250044330955,
+      "p99_ms": 1.5749579761177301,
+      "max_ms": 1.5749579761177301,
+      "mean_ms": 1.2177812459412962
+    },
+    "direct_connect_close": {
+      "count": 20,
+      "median_ms": 10.2615209762007,
+      "p95_ms": 11.500999971758574,
+      "p99_ms": 15.081916004419327,
+      "max_ms": 15.081916004419327,
+      "mean_ms": 10.397956345696002
+    },
+    "pooled_hit_reset_return": {
+      "count": 20,
+      "median_ms": 1.0839579917956144,
+      "p95_ms": 1.3025839580222964,
+      "p99_ms": 1.305874960962683,
+      "max_ms": 1.305874960962683,
+      "mean_ms": 1.1013437062501907
+    },
+    "pooled_checkout_reset": {
+      "count": 20,
+      "median_ms": 0.950562534853816,
+      "p95_ms": 1.1315839947201312,
+      "p99_ms": 1.158874947577715,
+      "max_ms": 1.158874947577715,
+      "mean_ms": 0.9675521054305136
+    },
+    "pooled_return_cleanup": {
+      "count": 20,
+      "median_ms": 0.13047951506450772,
+      "p95_ms": 0.17099996330216527,
+      "p99_ms": 0.18891599029302597,
+      "max_ms": 0.18891599029302597,
+      "mean_ms": 0.13379160081967711
+    },
+    "contended_acquire": {
+      "count": 20,
+      "median_ms": 14.588603982701898,
+      "p95_ms": 19.016082980670035,
+      "p99_ms": 19.308209011796862,
+      "max_ms": 19.308209011796862,
+      "mean_ms": 14.070197808905505
+    },
+    "shutdown_matrix": [
+      {
+        "connections": 10,
+        "mode": "idle",
+        "borrowed": 0,
+        "hold_ms": 0,
+        "aclose": {
+          "count": 3,
+          "median_ms": 0.4361659521237016,
+          "p95_ms": 0.4533329629339278,
+          "p99_ms": 0.4533329629339278,
+          "max_ms": 0.4533329629339278,
+          "mean_ms": 0.41226363585640985
+        },
+        "after_last_return": {
+          "count": 3,
+          "median_ms": 0.42770797153934836,
+          "p95_ms": 0.44474995229393244,
+          "p99_ms": 0.44474995229393244,
+          "max_ms": 0.44474995229393244,
+          "mean_ms": 0.40431929907451075
+        },
+        "max_budget_share": 0.0004533329629339278,
+        "errors": {}
+      },
+      {
+        "connections": 10,
+        "mode": "borrowed",
+        "borrowed": 5,
+        "hold_ms": 2000.0,
+        "aclose": {
+          "count": 3,
+          "median_ms": 1002.9211250366643,
+          "p95_ms": 1004.7607079613954,
+          "p99_ms": 1004.7607079613954,
+          "max_ms": 1004.7607079613954,
+          "mean_ms": 1003.270971996244
+        },
+        "after_last_return": {
+          "count": 3,
+          "median_ms": -998.392540961504,
+          "p95_ms": -997.4716670112684,
+          "p99_ms": -997.4716670112684,
+          "max_ms": -997.4716670112684,
+          "mean_ms": -998.6880276507387
+        },
+        "max_budget_share": 1.0047607079613954,
+        "errors": {
+          "ShutdownTimeout": 3
+        }
+      }
+    ]
+  }
+}

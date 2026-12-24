@@ -1,0 +1,242 @@
+{
+  "recorded_at": "2026-12-24T18:42:08.165182+00:00",
+  "command": [
+    "python",
+    "benchmarks/bench_async_pool.py",
+    "--iterations",
+    "20",
+    "--concurrency",
+    "20",
+    "--max-size",
+    "10",
+    "--cleanup-matrix",
+    "--cleanup-iterations",
+    "5",
+    "--unread-rows",
+    "3000000,7000000",
+    "--json",
+    "benchmarks/results/async-pool-2026-12-24-local-macos-run-c.json"
+  ],
+  "arguments": {
+    "iterations": 20,
+    "concurrency": 20,
+    "max_size": 10,
+    "acquire_timeout": 30.0,
+    "cleanup_timeout": 5.0,
+    "shutdown_timeout": 30.0,
+    "queue_matrix": false,
+    "depths": "1,2,5,10",
+    "cancel_rates": "0,0.1,0.25",
+    "hold_ms": 5.0,
+    "seed": 1,
+    "cleanup_matrix": true,
+    "cleanup_iterations": 5,
+    "unread_rows": "3000000,7000000",
+    "txn_rows": 1000,
+    "shutdown_matrix": false,
+    "shutdown_connections": "1,10,50,100",
+    "shutdown_borrowed": 0.5,
+    "shutdown_hold_ms": 100.0,
+    "shutdown_repeats": 3,
+    "saturation": false,
+    "saturation_levels": "1,2,4",
+    "saturation_hold_ms": 500.0,
+    "saturation_max_waiting": null,
+    "json": "benchmarks/results/async-pool-2026-12-24-local-macos-run-c.json"
+  },
+  "budgets_s": {
+    "acquire": 30.0,
+    "cleanup": 5.0,
+    "shutdown": 30.0
+  },
+  "environment": {
+    "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_count": 12,
+    "python": "3.13.16",
+    "mssql_python": "not installed",
+    "mssql_python_rs": "0.6.0",
+    "source_commit": "482645914e36",
+    "server": "Microsoft SQL Server 2022 (RTM-CU18) (KB5050771) - 16.0.4185.3 (X64) ",
+    "server_host": "Linux Ubuntu 22.04 X64",
+    "server_cpus": 12,
+    "server_memory_mb": 6270
+  },
+  "results": {
+    "sync_pooled_connect_close": {
+      "count": 20,
+      "median_ms": 1.7840414948295802,
+      "p95_ms": 2.6236249832436442,
+      "p99_ms": 2.646333014126867,
+      "max_ms": 2.646333014126867,
+      "mean_ms": 1.8610979488585144
+    },
+    "direct_connect_close": {
+      "count": 20,
+      "median_ms": 8.428395522059873,
+      "p95_ms": 13.717207999434322,
+      "p99_ms": 17.35016703605652,
+      "max_ms": 17.35016703605652,
+      "mean_ms": 9.126566702616401
+    },
+    "pooled_hit_reset_return": {
+      "count": 20,
+      "median_ms": 1.0613334889058024,
+      "p95_ms": 1.1610410292632878,
+      "p99_ms": 1.3424589997157454,
+      "max_ms": 1.3424589997157454,
+      "mean_ms": 1.0747561580501497
+    },
+    "pooled_checkout_reset": {
+      "count": 20,
+      "median_ms": 0.9260204969905317,
+      "p95_ms": 1.0333749814890325,
+      "p99_ms": 1.2052090023644269,
+      "max_ms": 1.2052090023644269,
+      "mean_ms": 0.940510249347426
+    },
+    "pooled_return_cleanup": {
+      "count": 20,
+      "median_ms": 0.12904152390547097,
+      "p95_ms": 0.17304200446233153,
+      "p99_ms": 0.1735000405460596,
+      "max_ms": 0.1735000405460596,
+      "mean_ms": 0.13424590870272368
+    },
+    "contended_acquire": {
+      "count": 20,
+      "median_ms": 10.697208490455523,
+      "p95_ms": 15.988332976121455,
+      "p99_ms": 16.619125031866133,
+      "max_ms": 16.619125031866133,
+      "mean_ms": 11.057574997539632
+    },
+    "cleanup_matrix": [
+      {
+        "state": "clean",
+        "autocommit": true,
+        "close": {
+          "count": 5,
+          "median_ms": 0.20770798437297344,
+          "p95_ms": 0.23574999067932367,
+          "p99_ms": 0.23574999067932367,
+          "max_ms": 0.23574999067932367,
+          "mean_ms": 0.2070498070679605
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 1.134707999881357,
+          "p95_ms": 1.263582962565124,
+          "p99_ms": 1.263582962565124,
+          "max_ms": 1.263582962565124,
+          "mean_ms": 1.125991391018033
+        },
+        "p99_budget_share": 4.714999813586474e-05,
+        "max_budget_share": 4.714999813586474e-05,
+        "reused": 5,
+        "reset_leaks": 0,
+        "close_errors": {}
+      },
+      {
+        "state": "open txn (1000 rows)",
+        "autocommit": false,
+        "close": {
+          "count": 5,
+          "median_ms": 1.5433329972438514,
+          "p95_ms": 1.640833041165024,
+          "p99_ms": 1.640833041165024,
+          "max_ms": 1.640833041165024,
+          "mean_ms": 1.3846914051100612
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 1.4734169817529619,
+          "p95_ms": 2.056708966847509,
+          "p99_ms": 2.056708966847509,
+          "max_ms": 2.056708966847509,
+          "mean_ms": 1.4848251943476498
+        },
+        "p99_budget_share": 0.00032816660823300483,
+        "max_budget_share": 0.00032816660823300483,
+        "reused": 5,
+        "reset_leaks": 0,
+        "close_errors": {}
+      },
+      {
+        "state": "unread 3000000 rows",
+        "autocommit": true,
+        "close": {
+          "count": 5,
+          "median_ms": 1381.0187919880264,
+          "p95_ms": 1400.288750010077,
+          "p99_ms": 1400.288750010077,
+          "max_ms": 1400.288750010077,
+          "mean_ms": 1378.1464585918002
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 1.4664999907836318,
+          "p95_ms": 1.5682909870520234,
+          "p99_ms": 1.5682909870520234,
+          "max_ms": 1.5682909870520234,
+          "mean_ms": 1.4740579994395375
+        },
+        "p99_budget_share": 0.2800577500020154,
+        "max_budget_share": 0.2800577500020154,
+        "reused": 5,
+        "reset_leaks": 0,
+        "close_errors": {}
+      },
+      {
+        "state": "unread 7000000 rows",
+        "autocommit": true,
+        "close": {
+          "count": 5,
+          "median_ms": 3201.258167042397,
+          "p95_ms": 3219.8242919985205,
+          "p99_ms": 3219.8242919985205,
+          "max_ms": 3219.8242919985205,
+          "mean_ms": 3197.15239162324
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 1.4889159938320518,
+          "p95_ms": 2.670458983629942,
+          "p99_ms": 2.670458983629942,
+          "max_ms": 2.670458983629942,
+          "mean_ms": 1.7210831865668297
+        },
+        "p99_budget_share": 0.6439648583997041,
+        "max_budget_share": 0.6439648583997041,
+        "reused": 5,
+        "reset_leaks": 0,
+        "close_errors": {}
+      },
+      {
+        "state": "session state",
+        "autocommit": true,
+        "close": {
+          "count": 5,
+          "median_ms": 0.05158304702490568,
+          "p95_ms": 0.07837498560547829,
+          "p99_ms": 0.07837498560547829,
+          "max_ms": 0.07837498560547829,
+          "mean_ms": 0.05536661483347416
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 0.7610410102643073,
+          "p95_ms": 1.001457974780351,
+          "p99_ms": 1.001457974780351,
+          "max_ms": 1.001457974780351,
+          "mean_ms": 0.8178833872079849
+        },
+        "p99_budget_share": 1.567499712109566e-05,
+        "max_budget_share": 1.567499712109566e-05,
+        "reused": 5,
+        "reset_leaks": 0,
+        "close_errors": {}
+      }
+    ]
+  }
+}

@@ -98,7 +98,7 @@ python benchmarks/bench_async_pool.py --iterations 200 --max-size 10 \
 
 `--json PATH` writes the environment banner fields, the command line, all
 arguments and every scenario's summary to one file. Recorded runs live in
-[`results/`](results/) as `async-pool-<YYYY-MM-DD>-<where>.md` with the JSON
+[`results/`](results/) as `async-pool-<YYYY-MM-DD>-<where>.md` with the JSON from each run
 next to it, and must state the topology (for example local Docker or a CI
 runner) because these numbers are not portable across setups.
 
