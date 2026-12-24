@@ -150,7 +150,13 @@ class _AsyncConnection:
         ``managed_identity_tenant`` remains a managed-identity-only
         compatibility alias. Tenant inputs require ``pool`` and cannot be
         combined. The committed ``0.6.0`` native pin predates service principal
-        pooling.
+        pooling. A runtime advertising ``_ASYNC_POOL_DEFAULT_VERSION`` also
+        pools ``Authentication=ActiveDirectoryDefault`` with ``entra_tenant``
+        and no UID, PWD or ``token_provider``: each connect creates and closes
+        one driver-owned ``DefaultAzureCredential`` that requests that tenant
+        before pool lookup, and its exact token keys the pool because Default
+        can resolve to a different identity. Runtimes without that capability
+        reject pooled Default before any I/O.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
