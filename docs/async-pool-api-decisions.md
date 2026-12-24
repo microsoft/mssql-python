@@ -1,22 +1,24 @@
-# Async pool public API decisions
+# Async pool API decisions
 
 ADO work item 50635 ("[Async pooling] Public API and release rollout"). The
-mssql-python maintainers own this API; this document records the decisions they made
-for the first preview release of the async pooling surface. The async API remains a
-preview that is under active development and not intended for production use.
+mssql-python maintainers own the async pool; this document records the decisions they
+made for it. The pool stays internal (`_AsyncPool`), like the async query entry points
+`_AsyncConnection` and `_AsyncCursor`, and remains a preview that is under active
+development and not intended for production use.
 
 Source design: "Integrating Async Connection Pooling with mssql-python" (mssql-rs
 `docs/async-connection-pooling-mssql-python-integration.md`), sections 1, 2, 4, 6.6,
 7 and 8.2. User-facing documentation is the README section "Async connection pooling
 (preview)".
 
-## Public surface
+## Surface
 
-All names live in `mssql_python.async_query`. Nothing is added to the top-level
-`mssql_python` package.
+All names live in `mssql_python.async_query` and stay internal. Nothing is added to
+the top-level `mssql_python` package, and `AsyncConnection`, `AsyncCursor` and
+`AsyncPool` are not exported.
 
 ```python
-class AsyncPool:
+class _AsyncPool:
     def __init__(
         self,
         *,
@@ -30,11 +32,11 @@ class AsyncPool:
     def enable(self) -> None: ...
     def disable(self) -> None: ...
     async def aclose(self) -> None: ...
-    async def __aenter__(self) -> "AsyncPool": ...
+    async def __aenter__(self) -> "_AsyncPool": ...
     async def __aexit__(self, exc_type, exc_value, traceback) -> bool | None: ...
 
 
-class AsyncConnection:
+class _AsyncConnection:
     @classmethod
     async def connect(
         cls,
@@ -44,40 +46,32 @@ class AsyncConnection:
         python_logger: Any | None = None,
         *,
         token_provider: AsyncTokenProvider | None = None,
-        pool: AsyncPool | None = None,
+        pool: _AsyncPool | None = None,
         acquire_timeout: int | float | None = None,
         isolation_level: str | None = None,
         entra_tenant: str | None = None,
         managed_identity_tenant: str | None = None,
-    ) -> "AsyncConnection": ...
-    def cursor(self) -> "AsyncCursor": ...
-    # commit, rollback, close, async context manager, timeout, autocommit,
-    # closed and is_connected are unchanged.
-
-
-class AsyncCursor:
-    # Unchanged apart from the class name.
-    ...
+    ) -> "_AsyncConnection": ...
 ```
 
-`AsyncPool` wraps the native `mssql_py_core._AsyncPool` manager, which is the only pool
+`_AsyncPool` wraps the native `mssql_py_core._AsyncPool` manager, which is the only pool
 and the only key authority; Python builds no pool key. The positional parameters of
-`AsyncConnection.connect` keep their order and meaning, `pool=None` keeps the direct,
+`_AsyncConnection.connect` keep their order and meaning, `pool=None` keeps the direct,
 unpooled path, and sync `mssql_python.connect` and `mssql_python.pooling(...)` are
 unchanged.
 
 ## Decisions
 
-### 1. Public names
+### 1. Naming and ownership
 
-- **Chosen:** the classes themselves are named `AsyncConnection`, `AsyncCursor` and
-  `AsyncPool`. `_AsyncConnection`, `_AsyncCursor` and `_AsyncPool` stay as module-level
-  aliases bound to the same class objects.
-- **Rationale:** `__name__`, `repr`, type checks and error messages (for example
-  "pool must be an AsyncPool or None") show the names users import, while existing
-  private imports keep working.
-- **Revisit if:** the API moves out of preview and the private aliases can be removed,
-  or the names are also exported from the top-level `mssql_python` package.
+- **Chosen:** the pool stays internal as `_AsyncPool`, alongside `_AsyncConnection` and
+  `_AsyncCursor`. No public `AsyncConnection`, `AsyncCursor` or `AsyncPool` names are
+  exported.
+- **Rationale:** public naming of the async entry points belongs to the async query API
+  work (ADO 47079), which deliberately keeps them private while that API is unstable,
+  and a public pool is not useful while `connect` is private.
+- **Revisit if:** the async query API owner makes the entry points public; the pool then
+  goes public together with them, coordinated with that owner.
 
 ### 2. Timeout defaults
 
@@ -91,11 +85,11 @@ unchanged.
 - **Revisit if:** workload benchmarks, which must re-validate these values before
   general availability, show that a default is too short or too long.
 
-### 3. Positional arguments for `AsyncPool`
+### 3. Positional arguments for `_AsyncPool`
 
 - **Chosen:** keyword-only.
-- **Rationale:** parameter order does not become public API, so settings can be added
-  or reordered without breaking callers.
+- **Rationale:** parameter order does not become part of the contract, so settings can
+  be added or reordered without breaking callers, including when the pool goes public.
 - **Revisit if:** user feedback shows a strong need for positional construction.
 
 ### 4. `max_waiting` default
@@ -144,16 +138,17 @@ unchanged.
 
 ### 9. Versioning and preview label
 
-- **Chosen:** ship the names as a documented preview in `mssql_python.async_query`,
-  keeping the existing "under active development, not for production" warnings and
-  giving no compatibility guarantee.
-- **Rationale:** users can try the API and give feedback while the team keeps the
-  freedom to change names, defaults and behavior.
-- **Revisit if:** the release gates for general availability pass.
+- **Chosen:** keep the pool an internal preview in `mssql_python.async_query`, with the
+  existing "under active development, not for production" warnings and no
+  compatibility guarantee.
+- **Rationale:** the pool follows the async query API, whose entry points are internal
+  preview today.
+- **Revisit if:** the async query API is published, at which point the pool's public
+  name and stability promise are decided together with it.
 
-### 10. Supported authentication for the first release
+### 10. Supported authentication
 
-- **Chosen:** the first release supports pooled SQL password authentication only. Other
+- **Chosen:** pooled SQL password authentication is the first supported mode. Other
   pooled modes that the code accepts are documented as accepted but not yet supported:
   user-assigned managed identity (with `managed_identity_tenant`, or `entra_tenant`
   where the native runtime accepts it), client-secret service principal (with
