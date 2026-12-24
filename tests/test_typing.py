@@ -177,6 +177,11 @@ async def run(connection_string: str) -> None:
         cursor: AsyncCursor = connection.cursor()
         await cursor.close()
         await connection.close()
+    async with AsyncPool() as default_pool:
+        pooled = await AsyncConnection.connect(
+            connection_string, pool=default_pool, acquire_timeout=2.5
+        )
+        await pooled.close()
     direct = await AsyncConnection.connect(connection_string, False, 30, None, pool=None)
     await direct.close()
 """,
