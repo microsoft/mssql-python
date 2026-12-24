@@ -46,7 +46,12 @@ the installer never falls back to another version. Cross-architecture Windows
 builds validate the target wheel without installing it into the host Python.
 
 The GitHub PR-validation checks run in Azure DevOps using
-`eng/pipelines/pr-validation-pipeline.yml`. This validation pipeline (including
+`eng/pipelines/pr-validation-pipeline.yml`. Its Linux and Windows jobs run on the
+custom 1ES pool (`Python-1ES-pool`, images `PYTHON-1ES-UB2404` and
+`PYTHON-1ES-MMS2022`); macOS jobs stay on Microsoft-hosted `macos-latest` because
+1ES hosted pools have no macOS images. The daily ODBC validation and OneBranch
+Linux release-build, Conda, and artifact consolidation jobs also use the 1ES
+Ubuntu image. This PR validation pipeline (including
 its main-branch CI runs) defaults to the latest published nightly from the Azure
 Python feed, not the stable PyPI pin. It resolves the version once before the
 matrix and passes that exact version to every build/test job. The

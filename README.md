@@ -277,7 +277,7 @@ until credential tasks settle. Async cancellation propagates as
 
 Regular pytest jobs run mocked authentication contract tests and local SQL Server
 query integration tests using `DB_CONNECTION_STRING`, like synchronous testing.
-A dedicated Python 3.12 `AsyncEntraNative` matrix runs authentication regressions
+A dedicated Python 3.12 set of `AsyncEntraNative_*` jobs runs authentication regressions
 on Linux, Windows, and macOS. Linux/macOS exercise the real mssql-python → py-core
 FedAuth connection path against a mock TDS server, mocking
 only the Azure credentials. It verifies built-in modes, custom providers, scope
