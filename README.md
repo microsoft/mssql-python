@@ -210,9 +210,10 @@ so pinned release validation continues to skip this path. Supply all three input
 
 A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
 when the installed native runtime advertises pooled token-provider support
-(`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed `0.5.0` native pin does not
-include it; on that runtime the combination is rejected with `InterfaceError`
-before the provider is called. With support:
+(`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed native pin
+(`eng/versions/mssql-python-rs.version`) does not advertise it yet; on a runtime
+without it the combination is rejected with `InterfaceError` before the provider
+is called. With support:
 
 - the provider is awaited exactly once per pooled connect, on the caller's event
   loop and contextvars, for `https://database.windows.net/.default`, before pool
