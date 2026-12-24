@@ -183,14 +183,14 @@ jobs:
       SQLServer2022:
         sqlVersion: 'SQL2022'
         sqlMajor: '16'
-        pythonVersion: '3.12'
+        pythonVersion: '3.13'
       SQLServer2025:
         sqlVersion: 'SQL2025'
         sqlMajor: '17'
         pythonVersion: '3.14'
-      LocalDB_Python311:
+      LocalDB_Python314:
         sqlVersion: 'LocalDB'
-        pythonVersion: '3.11'
+        pythonVersion: '3.14'
       LocalDB_Python315:
         sqlVersion: 'LocalDB'
         pythonVersion: '3.15'
