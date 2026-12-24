@@ -114,8 +114,9 @@ extends:
             pool:
               type: linux
               isCustom: true
-              name: Azure Pipelines
-              vmImage: 'ubuntu-latest'
+              name: Python-1ES-pool
+              demands:
+                - imageOverride -equals PYTHON-1ES-UB2404
             steps:
               - checkout: none
               - bash: |
@@ -301,11 +302,14 @@ extends:
           - job: BuildConda
             displayName: 'Build + validate Linux conda'
             timeoutInMinutes: 120
+            workspace:
+              clean: all
             pool:
               type: linux
               isCustom: true
-              name: Azure Pipelines
-              vmImage: 'ubuntu-latest'
+              name: Python-1ES-pool
+              demands:
+                - imageOverride -equals PYTHON-1ES-UB2404
             variables:
               ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
               # The live Encrypt=yes TLS gate is NOT run in the build pipeline: it needs a
@@ -360,17 +364,15 @@ extends:
               - bash: |
                   set -euo pipefail
                   sudo apt-get update
-                  sudo apt-get install -y qemu-user qemu-user-binfmt libc6-arm64-cross
-                  # Ubuntu 26.04 provides static emulators in qemu-user; qemu-user-binfmt
-                  # supplies systemd registration files, not update-binfmts entries.
+                  sudo apt-get install -y qemu-user-static libc6-arm64-cross
                   sudo systemctl restart systemd-binfmt.service
-                  qemu-aarch64 --version
+                  qemu-aarch64-static --version
                   test -x /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1 || { echo "ERROR: ARM64 glibc loader is missing after apt install" >&2; exit 1; }
                   handler="/proc/sys/fs/binfmt_misc/qemu-aarch64"
                   grep -qx enabled "$handler" || { echo "ERROR: aarch64 binfmt handler is missing or disabled after systemd-binfmt restart" >&2; exit 1; }
                   interpreter="$(sed -n 's/^interpreter //p' "$handler")"
                   # Ubuntu 24.04 can register a binfmt-P symlink to the same emulator.
-                  if [[ -z "$interpreter" ]] || ! installed="$(readlink -e "/usr/bin/qemu-aarch64")" \
+                  if [[ -z "$interpreter" ]] || ! installed="$(readlink -e "/usr/bin/qemu-aarch64-static")" \
                     || ! registered="$(readlink -e "$interpreter")" || [[ "$registered" != "$installed" ]]; then
                     echo "ERROR: aarch64 binfmt handler does not resolve to the installed qemu-user emulator" >&2
                     exit 1
