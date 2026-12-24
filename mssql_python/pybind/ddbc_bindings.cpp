@@ -774,6 +774,7 @@ static SQLRETURN ResetParamBindings(SqlHandle& handle, SQLHANDLE hStmt) {
     if (SQL_SUCCEEDED(rc)) {
         handle.paramsBound = false;
         handle.boundParamBuffers.clear();
+        handle.arrayBindingRetention.reset();
     }
     return rc;
 }
@@ -2224,11 +2225,27 @@ void DriverLoader::loadDriver() {
     }
 }
 
-FailedBindingBuffers::FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers)
-    : _buffers(std::make_unique<std::vector<std::shared_ptr<void>>>(std::move(buffers))) {}
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+static thread_local bool failBindingRetentionAllocation = false;
+static thread_local size_t bindingRetentionAllocationFailures = 0;
+
+static void TestBindingRetentionAllocation() {
+    if (failBindingRetentionAllocation) {
+        ++bindingRetentionAllocationFailures;
+        throw std::bad_alloc();
+    }
+}
+#endif
+
+FailedBindingBuffers::FailedBindingBuffers(std::vector<std::shared_ptr<void>> buffers) {
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    TestBindingRetentionAllocation();
+#endif
+    _buffers = std::make_unique<std::vector<std::shared_ptr<void>>>(std::move(buffers));
+}
 
 FailedBindingBuffers::~FailedBindingBuffers() {
-    if (_buffers) {
+    if (_buffers && !_buffers->empty()) {
         // If even parent teardown failed, the driver may still use these addresses.
         // Abandon native storage to process teardown rather than free bound buffers.
         std::fputs("mssql-python: retaining binding storage after failed native teardown\n", stderr);
@@ -2239,7 +2256,7 @@ FailedBindingBuffers::~FailedBindingBuffers() {
 // SqlHandle definition
 static thread_local StatementOperation* activeStatementOperation = nullptr;
 
-class RetiredStatementError : public std::runtime_error {
+class StatementStateError : public std::runtime_error {
   public:
     using std::runtime_error::runtime_error;
 };
@@ -2420,7 +2437,7 @@ SqlHandle::SqlHandle(SQLSMALLINT type, SQLHANDLE rawHandle,
 
 SqlHandle::~SqlHandle() {
     if (_handle) {
-        free();
+        freeHandleUnchecked(nullptr);
     }
     if (_type == SQL_HANDLE_STMT && _cleanupState) {
         --_cleanupState->childStatementCount;
@@ -2436,10 +2453,16 @@ std::unique_lock<std::mutex> SqlHandle::lockForCleanup() const {
 
 SQLHANDLE SqlHandle::get() const {
     if (_failedBindingBuffers) {
-        throw RetiredStatementError(
+        throw StatementStateError(
             "Statement is unavailable after failed binding cleanup; close the cursor");
     }
     return _handle;
+}
+
+void SqlHandle::checkArrayBindingIdle() const {
+    if (bindingParameterArray) {
+        throw StatementStateError("Statement has parameter array binding in progress");
+    }
 }
 
 void SqlHandle::retainFailedParameters(std::vector<std::shared_ptr<void>> buffers) {
@@ -2450,9 +2473,17 @@ void SqlHandle::retainFailedBindings(std::shared_ptr<FailedBindingBuffers> buffe
     _failedBindingBuffers = std::move(buffers);
     py::gil_scoped_release release;
     auto cleanupLock = lockForCleanup();
+    registerFailedBindings();
+}
+
+// The caller holds the native cleanup gate, without the GIL.
+void SqlHandle::registerFailedBindings() {
     if (!_handle || _implicitly_freed || (_cleanupState && _cleanupState->disconnected)) {
         _failedBindingBuffers->release();
     } else if (_cleanupState) {
+#ifdef MSSQL_ARROW_TEST_INTERPOSITION
+        TestBindingRetentionAllocation();
+#endif
         _cleanupState->failedBindingBuffers.push_back(_failedBindingBuffers);
     }
 }
@@ -2479,7 +2510,13 @@ void SqlHandle::markImplicitlyFreed() {
     retainedDaeBindings.reset();
     paramsBound = false;
     boundParamSignature.clear();
-    boundParamBuffers.clear();
+    // An in-progress array binding still writes these buffers. Conversion
+    // callbacks run before each guarded bind, which detects the invalidation;
+    // BindParameterArray's exception cleanup then releases them.
+    if (!bindingParameterArray) {
+        boundParamBuffers.clear();
+        arrayBindingRetention.reset();
+    }
     boundParamAddresses.clear();
     boundParamEncoding.clear();
 }
@@ -2505,6 +2542,11 @@ void SqlHandle::freeChecked() {
 }
 
 SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
+    checkArrayBindingIdle();
+    return freeHandleUnchecked(error);
+}
+
+SQLRETURN SqlHandle::freeHandleUnchecked(ErrorInfo* error) {
     PERF_TIMER("SqlHandle::free");
     clearResult();
     bool pythonShuttingDown = is_python_finalizing();
@@ -2538,10 +2580,21 @@ SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
             paramsBound = false;
             boundParamSignature.clear();
             boundParamBuffers.clear();
+            arrayBindingRetention.reset();
             boundParamAddresses.clear();
             boundParamEncoding.clear();
             if (_failedBindingBuffers) _failedBindingBuffers->release();
         } else {
+            if (arrayBindingRetention && !boundParamBuffers.empty()) {
+                arrayBindingRetention->adopt(boundParamBuffers);
+                _failedBindingBuffers = std::move(arrayBindingRetention);
+                try {
+                    registerFailedBindings();
+                } catch (const std::bad_alloc&) {
+                    std::fputs("mssql-python: failed to register array storage after native free "
+                               "failure; the retired statement retains it\n", stderr);
+                }
+            }
             if (_type == SQL_HANDLE_STMT && _cleanupState) {
                 _cleanupState->childFreeFailed = true;
             }
@@ -2560,6 +2613,7 @@ SQLRETURN SqlHandle::freeHandle(ErrorInfo* error) {
 }
 
 void SqlHandle::close_cursor() {
+    checkArrayBindingIdle();
     clearResult();
     if (is_python_finalizing()) {
         return;
@@ -2617,6 +2671,7 @@ void SqlHandle::cancel() {
 }
 
 SQLRETURN SQLResetStmt_wrap(SqlHandlePtr statementHandle) {
+    if (statementHandle) statementHandle->checkArrayBindingIdle();
     if (!statementHandle || !statementHandle->get()) {
         return SQL_INVALID_HANDLE;
     }
@@ -2991,6 +3046,7 @@ static void CheckFetchError(const SqlHandlePtr& handle, SQLRETURN ret) {
 
 // Wrap SQLExecDirect
 SQLRETURN SQLExecDirect_wrap(SqlHandlePtr StatementHandle, const std::u16string& Query) {
+    if (StatementHandle) StatementHandle->checkArrayBindingIdle();
     PERF_TIMER("SQLExecDirect_wrap");
     StatementHandle->clearResult();
     LOG("SQLExecDirect: Executing query directly - statement_handle=%p, "
@@ -3067,6 +3123,7 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
                           const std::u16string& query,
                           py::list params, const py::object& input_sizes, py::list is_stmt_prepared,
                           bool use_prepare, const py::dict& encoding_settings) {
+    if (statementHandle) statementHandle->checkArrayBindingIdle();
     PERF_TIMER("SQLExecute_wrap");
     ValidateInputSizes(input_sizes.ptr());
     if (!statementHandle || !statementHandle->get()) {
@@ -3226,8 +3283,16 @@ SQLRETURN SQLExecute_wrap(const SqlHandlePtr statementHandle,
 
 SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list& columnwise_params,
                              std::vector<ParamInfo>& paramInfos, size_t paramSetSize,
-                             std::vector<std::shared_ptr<void>>& paramBuffers,
                              const std::string& charEncoding = "utf-8") {
+    handle.checkArrayBindingIdle();
+    struct BindingGuard {
+        SqlHandle& handle;
+        explicit BindingGuard(SqlHandle& handle) : handle(handle) {
+            handle.arrayBindingAborted = false;
+            handle.bindingParameterArray = true;
+        }
+        ~BindingGuard() { handle.bindingParameterArray = false; }
+    } bindingGuard(handle);
     PERF_TIMER("BindParameterArray");
     LOG("BindParameterArray: Starting column-wise array binding - "
         "param_count=%zu, param_set_size=%zu",
@@ -3236,7 +3301,10 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
         ThrowStdException("Parameter count does not match parameter metadata count");
     }
 
-    std::vector<std::shared_ptr<void>> tempBuffers;
+    // ODBC can retain earlier columns even if converting a later column throws.
+    auto& tempBuffers = handle.boundParamBuffers;
+    auto retention = std::make_shared<FailedBindingBuffers>(
+        std::vector<std::shared_ptr<void>>{});
 
     try {
         SQLRETURN describeRc = PreResolveUdtTypes(handle, hStmt, paramInfos);
@@ -3245,6 +3313,7 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
         describeRc = PreResolveUnknownNullTypes(handle, hStmt, paramInfos);
         if (!SQL_SUCCEEDED(describeRc))
             return describeRc;
+        handle.arrayBindingRetention = retention;
         size_t reservedParameterBytes = 0;
         for (const ParamInfo& info : paramInfos) {
             ReserveNativeParameterBytes(reservedParameterBytes, paramSetSize,
@@ -3869,8 +3938,11 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                             std::memset(&guidArray[i], 0, sizeof(SQLGUID));
                             strLenOrIndArray[i] = SQL_NULL_DATA;
                             continue;
-                        } else if (py::isinstance<py::bytes>(element)) {
-                            py::bytes b = element.cast<py::bytes>();
+                        } else if (py::isinstance<py::bytes>(element) ||
+                                   py::isinstance(element, uuid_class)) {
+                            py::bytes b = py::isinstance<py::bytes>(element)
+                                              ? element.cast<py::bytes>()
+                                              : element.attr("bytes_le").cast<py::bytes>();
                             if (PyBytes_GET_SIZE(b.ptr()) != 16) {
                                 LOG("BindParameterArray: GUID bytes wrong "
                                     "length - param_index=%d, row=%zu, "
@@ -3880,9 +3952,6 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
                                 ThrowStdException("UUID binary data must be "
                                                   "exactly 16 bytes long.");
                             }
-                            std::memcpy(uuid_bytes.data(), PyBytes_AS_STRING(b.ptr()), 16);
-                        } else if (py::isinstance(element, uuid_class)) {
-                            py::bytes b = element.attr("bytes_le").cast<py::bytes>();
                             std::memcpy(uuid_bytes.data(), PyBytes_AS_STRING(b.ptr()), 16);
                         } else {
                             LOG("BindParameterArray: GUID type mismatch - "
@@ -3939,15 +4008,25 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
             LOG("BindParameterArray: Calling SQLBindParameter - "
                 "param_index=%d, buffer_length=%lld",
                 paramIndex, static_cast<long long>(bufferLength));
-            RETCODE rc;
+            RETCODE rc = SQL_ERROR;
+            bool statementLive;
             {
                 PERF_TIMER("BindParameterArray::SQLBindParameter_call");
-                rc = SQLBindParameter_ptr(hStmt, static_cast<SQLUSMALLINT>(paramIndex + 1),
-                                         static_cast<SQLUSMALLINT>(info.inputOutputType),
-                                         static_cast<SQLSMALLINT>(info.paramCType),
-                                         static_cast<SQLSMALLINT>(info.paramSQLType),
-                                         info.paramSQLType == SQL_SS_JSON ? 0 : info.columnSize,
-                                         info.decimalDigits, dataPtr, bufferLength, strLenOrIndArray);
+                // Python conversion callbacks can close the parent connection,
+                // which frees hStmt. Bind only while disconnect is locked out.
+                py::gil_scoped_release release;
+                statementLive = handle.runIfNotImplicitlyFreed([&] {
+                    rc = SQLBindParameter_ptr(
+                        hStmt, static_cast<SQLUSMALLINT>(paramIndex + 1),
+                        static_cast<SQLUSMALLINT>(info.inputOutputType),
+                        static_cast<SQLSMALLINT>(info.paramCType),
+                        static_cast<SQLSMALLINT>(info.paramSQLType),
+                        info.paramSQLType == SQL_SS_JSON ? 0 : info.columnSize, info.decimalDigits,
+                        dataPtr, bufferLength, strLenOrIndArray);
+                });
+            }
+            if (!statementLive || handle.arrayBindingAborted) {
+                throw StatementStateError("Connection was closed during parameter array binding");
             }
             if (!SQL_SUCCEEDED(rc)) {
                 LOG("BindParameterArray: SQLBindParameter failed - "
@@ -3958,14 +4037,35 @@ SQLRETURN BindParameterArray(SqlHandle& handle, SQLHANDLE hStmt, const py::list&
             }
         }
     } catch (...) {
-        LOG("BindParameterArray: Exception during binding, cleaning up "
-            "buffers");
+        SQLRETURN resetRc = SQL_SUCCESS;
+        bool statementLive;
+        {
+            py::gil_scoped_release release;
+            statementLive = handle.runIfNotImplicitlyFreed(
+                [&] { resetRc = ResetParamBindings(handle, hStmt); });
+        }
+        if (!statementLive) {
+            // Parent cleanup freed hStmt and its bindings; nothing references the buffers.
+            handle.paramsBound = false;
+            handle.boundParamBuffers.clear();
+            handle.arrayBindingRetention.reset();
+        } else if (!SQL_SUCCEEDED(resetRc)) {
+            retention->adopt(tempBuffers);
+            std::fputs("mssql-python: failed to reset array parameter bindings; retaining storage\n",
+                       stderr);
+            try {
+                handle.retainFailedBindings(std::move(retention));
+            } catch (const std::bad_alloc&) {
+                // Retirement and ownership transfer precede parent registration.
+                std::fputs("mssql-python: failed to register retained array storage with the "
+                           "connection; the retired statement retains it\n", stderr);
+            }
+        }
         throw;
     }
-    paramBuffers.insert(paramBuffers.end(), tempBuffers.begin(), tempBuffers.end());
     LOG("BindParameterArray: Successfully bound all parameters - "
         "total_params=%zu, buffer_count=%zu",
-        columnwise_params.size(), paramBuffers.size());
+        columnwise_params.size(), tempBuffers.size());
     return SQL_SUCCESS;
 }
 
@@ -4030,6 +4130,7 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
                               const py::list& columnwise_params,
                               std::vector<ParamInfo>& paramInfos, py::handle paramSetSizeArg,
                               const py::dict& encodingSettings) {
+    if (statementHandle) statementHandle->checkArrayBindingIdle();
     PERF_TIMER("SQLExecuteMany_wrap");
     const size_t paramSetSize = static_cast<size_t>(
         ValidateNativeRowCountArgument(paramSetSizeArg, "Parameter set size", false));
@@ -4077,16 +4178,16 @@ SQLRETURN SQLExecuteMany_wrap(const SqlHandlePtr statementHandle, const std::u16
         LOG("SQLExecuteMany: Using array binding (non-DAE) - calling "
             "BindParameterArray with encoding '%s'",
             charEncoding.c_str());
-        std::vector<std::shared_ptr<void>> paramBuffers;
-        rc = BindParameterArray(*statementHandle, hStmt, columnwise_params, paramInfos, paramSetSize, paramBuffers,
-                                charEncoding);
+        if (statementHandle->paramsBound) {
+            rc = ResetParamBindings(*statementHandle, hStmt);
+            if (!SQL_SUCCEEDED(rc)) return rc;
+        }
+        rc = BindParameterArray(*statementHandle, hStmt, columnwise_params, paramInfos,
+                                paramSetSize, charEncoding);
         if (!SQL_SUCCEEDED(rc)) {
             LOG("SQLExecuteMany: BindParameterArray failed - rc=%d", rc);
             return rc;
         }
-        // Cancellation can unwind before Python resets the statement.
-        statementHandle->boundParamBuffers.swap(paramBuffers);
-
         rc = SQLSetStmtAttr_ptr(hStmt, SQL_ATTR_PARAMSET_SIZE, (SQLPOINTER)paramSetSize, 0);
         if (!SQL_SUCCEEDED(rc)) {
             LOG("SQLExecuteMany: SQLSetStmtAttr(PARAMSET_SIZE) failed - rc=%d", rc);
@@ -5991,12 +6092,15 @@ SQLRETURN SQLBindColums(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& 
 }
 
 void ValidateFetchedRowCount(const ColumnBuffers& buffers, SQLUSMALLINT numCols,
-                             SQLULEN numRowsFetched) {
+                             SQLULEN numRowsFetched, int fetchSize) {
     if (numRowsFetched == 0) {
         ThrowStdException("Driver reported a successful fetch with zero rows");
     }
     if (numCols == 0) {
         ThrowStdException("Driver returned rows for a result set with no columns");
+    }
+    if (numRowsFetched > static_cast<SQLULEN>(fetchSize)) {
+        ThrowStdException("Driver returned more rows than the requested fetch size");
     }
     for (SQLUSMALLINT col = 0; col < numCols; ++col) {
         if (numRowsFetched > buffers.indicators[col].size()) {
@@ -6411,7 +6515,7 @@ static py::list TestBoundDecimalRows(SQLSMALLINT dataType, SQLLEN indicator) {
 template <typename Metadata>
 SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata& columnNames,
                          py::list& rows, SQLUSMALLINT numCols, SQLULEN& numRowsFetched,
-                         const std::vector<SQLUSMALLINT>& lobColumns,
+                         int fetchSize, const std::vector<SQLUSMALLINT>& lobColumns,
                          const std::string& charEncoding = "utf-16le", int charCtype = SQL_C_WCHAR,
                          py::handle messages = {}, py::handle converters = {}) {
     PERF_TIMER("FetchBatchData");
@@ -6426,6 +6530,7 @@ SQLRETURN FetchBatchData(SQLHSTMT hStmt, ColumnBuffers& buffers, const Metadata&
     if (!SQL_SUCCEEDED(ret)) {
         return ret;
     }
+    ValidateFetchedRowCount(buffers, numCols, numRowsFetched, fetchSize);
     ConvertBufferedRows(hStmt, buffers, columnNames, rows, numCols, numRowsFetched,
                          lobColumns, charEncoding, charCtype, messages, converters);
     return ret;
@@ -6691,8 +6796,8 @@ SQLRETURN FetchMany_wrap(SqlHandlePtr StatementHandle, py::list& rows, py::handl
 
     fetchStateGuard.configure(fetchSize);
 
-    ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, lobColumns,
-                         charEncoding, charCtype, messages, converters);
+    ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, fetchSize,
+                         lobColumns, charEncoding, charCtype, messages, converters);
     CheckFetchError(StatementHandle, ret);
     if (!SQL_SUCCEEDED(ret) && ret != SQL_NO_DATA) {
         LOG("FetchMany_wrap: Error when fetching data - SQLRETURN=%d", ret);
@@ -7116,13 +7221,13 @@ py::object RunFetchValidationTest(const std::string& scenario) {
         return binding.toPython();
     } else if (scenario == "oversized_rows") {
         ColumnBuffers buffers(1, 1);
-        ValidateFetchedRowCount(buffers, 1, 2);
+        ValidateFetchedRowCount(buffers, 1, 2, 2);
     } else if (scenario == "rows_without_columns") {
         ColumnBuffers buffers(0, 1);
-        ValidateFetchedRowCount(buffers, 0, 1);
+        ValidateFetchedRowCount(buffers, 0, 1, 1);
     } else if (scenario == "zero_rows") {
         ColumnBuffers buffers(1, 1);
-        ValidateFetchedRowCount(buffers, 1, 0);
+        ValidateFetchedRowCount(buffers, 1, 0, 1);
     } else if (scenario == "odd_wchar") {
         ColumnBuffers buffers(1, 1);
         buffers.wcharBuffers[0].resize(2);
@@ -8733,8 +8838,8 @@ SQLRETURN FetchAll_wrap(SqlHandlePtr StatementHandle, py::list& rows,
     fetchStateGuard.configure(fetchSize);
 
     while (ret != SQL_NO_DATA) {
-        ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, lobColumns,
-                             charEncoding, charCtype, messages, converters);
+        ret = FetchBatchData(hStmt, buffers, columnNames, rows, numCols, numRowsFetched, fetchSize,
+                             lobColumns, charEncoding, charCtype, messages, converters);
         CheckFetchError(StatementHandle, ret);
         if (!SQL_SUCCEEDED(ret) && ret != SQL_NO_DATA) {
             LOG("FetchAll_wrap: Error when fetching data - SQLRETURN=%d", ret);
@@ -8823,6 +8928,7 @@ py::tuple CallProcedure_wrap(SqlHandlePtr statement, const std::u16string& query
                              py::list parameters, const py::dict& encodingSettings,
                              py::list messages, const std::string& charEncoding,
                              const std::string& wcharEncoding, int charCtype) {
+    statement->checkArrayBindingIdle();
     SQLHSTMT hStmt = statement->get();
     statement->resultMetadata.clear();
     py::list values = parameters.attr("copy")().cast<py::list>();
@@ -9188,7 +9294,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
             instance.attr("ddbc_error") = py::str(error.diagnostic.ddbcErrorMsg);
             instance.attr("map_sqlstate") = py::bool_(error.mapSqlState);
             PyErr_SetObject(type.ptr(), instance.ptr());
-        } catch (const RetiredStatementError& error) {
+        } catch (const StatementStateError& error) {
             try {
                 RaiseStatementError("HY010", error.what());
             } catch (py::error_already_set& pythonError) {
@@ -9302,6 +9408,12 @@ PYBIND11_MODULE(ddbc_bindings, m) {
         .def("request_close", &ArrowReaderState::requestClose);
 
 #ifdef MSSQL_ARROW_TEST_INTERPOSITION
+    m.def("_test_binding_retention_allocation_failure", [](bool enabled) {
+        failBindingRetentionAllocation = enabled;
+        const size_t failures = bindingRetentionAllocationFailures;
+        bindingRetentionAllocationFailures = 0;
+        return failures;
+    });
     m.def("_test_sql_handle", [](SQLSMALLINT type, std::uintptr_t handle,
                                  const SqlHandlePtr& parent) {
         return std::make_shared<SqlHandle>(type, reinterpret_cast<SQLHANDLE>(handle),
@@ -9342,6 +9454,7 @@ PYBIND11_MODULE(ddbc_bindings, m) {
     arrowTestPointers["SQLDriverConnect_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDriverConnect_ptr);
     arrowTestPointers["SQLFreeStmt_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeStmt_ptr);
     arrowTestPointers["SQLFreeHandle_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLFreeHandle_ptr);
+    arrowTestPointers["SQLDisconnect_ptr"] = reinterpret_cast<std::uintptr_t>(&SQLDisconnect_ptr);
     m.attr("_arrow_test_pointer_addresses") = std::move(arrowTestPointers);
 #endif
 
