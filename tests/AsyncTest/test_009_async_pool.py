@@ -71,6 +71,14 @@ def _native_pools_integrated():
     return type(version) is int and version >= 1
 
 
+def _native_pool_recovers():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_RECOVERY_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
 # PR validation runs the latest native nightly; released runtimes before the
 # native pool skip these until the dependency pin moves forward.
 requires_native_pool = pytest.mark.skipif(
@@ -908,7 +916,13 @@ async def test_pool_context_preserves_block_exception():
             ),
         ),
         ";Authentication=ActiveDirectoryDefault",
-        ";ConnectRetryCount=1",
+        pytest.param(
+            ";ConnectRetryCount=1",
+            marks=pytest.mark.skipif(
+                _native_pool_recovers(),
+                reason="pooled session recovery accepts a nonzero ConnectRetryCount",
+            ),
+        ),
     ),
 )
 @requires_native_pool
