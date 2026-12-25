@@ -14,12 +14,18 @@ Scope:
     acquires its own token. A caller-owned async ``token_provider`` is pooled
     when the native runtime advertises ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``:
     it is awaited once per connect, including on reuse, and its exact token keys
-    the pool; the driver never closes it. Certificate credentials,
-    Trusted_Connection=Yes, other Entra modes (including system-assigned managed
-    identity) and raw access tokens are rejected with ``InterfaceError`` before
-    any I/O. ConnectRetryCount follows the Recovery rules below.
-    ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
-    not change sync behavior.
+    the pool; the driver never closes it. Trusted_Connection=Yes is pooled when
+    the native runtime advertises ``_ASYNC_POOL_INTEGRATED_VERSION``, on Windows
+    and Linux only: the login uses the calling thread's Windows identity or the
+    default Kerberos principal and credential cache at connect time, and each
+    pooled login is bound to that identity. A Windows thread that impersonates
+    another identity is rejected; without the native capability, on macOS and
+    on other platforms, pooled Trusted_Connection=Yes raises ``InterfaceError``
+    before any native call. Certificate credentials, other Entra modes
+    (including system-assigned managed identity) and raw access tokens are
+    rejected with ``InterfaceError`` before any I/O. ConnectRetryCount follows
+    the Recovery rules below. ``mssql_python.pooling(...)`` controls only the
+    sync pool, and this pool does not change sync behavior.
 
 Recovery:
     With a native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION``, a borrowed
@@ -66,10 +72,12 @@ Configuration:
 Keys:
     Connections are reused only between requests whose effective settings
     match: endpoint, database, SQL login and password, Entra tenant, auth mode,
-    normalized client ID and credential fingerprint, or exact provider token,
-    application name and intent, TLS and certificate settings, packet size,
-    keep-alive, IP preference, login timeout and recovery settings. Rotating a
-    client secret or provider token selects a different physical session.
+    normalized client ID and credential fingerprint, exact provider token, or
+    integrated identity, application name and intent, TLS and certificate
+    settings, packet size, keep-alive, IP preference, login timeout and recovery
+    settings. Rotating a client secret or provider token, or switching the
+    Windows identity or Kerberos credential cache, selects a different physical
+    session.
     Autocommit and ``isolation_level`` are reapplied to each checkout and do not
     partition.
 
