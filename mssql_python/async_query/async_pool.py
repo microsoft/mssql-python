@@ -18,6 +18,10 @@ Scope:
     Trusted_Connection=Yes, other Entra modes (including system-assigned managed
     identity) and raw access tokens are rejected with ``InterfaceError`` before
     any I/O. ConnectRetryCount follows the Recovery rules below.
+    Accepted is not the same as supported: pooled SQL-password authentication
+    is the first supported mode. Pooled managed identity, service principal and
+    token-provider modes are accepted but not yet supported until each has live
+    evidence.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
     not change sync behavior.
 
@@ -54,8 +58,11 @@ Ownership:
     connections in the child process instead.
 
 Configuration:
-    ``acquire_timeout``, ``cleanup_timeout`` and ``shutdown_timeout`` are
-    required finite positive seconds; their defaults are not yet agreed.
+    ``acquire_timeout`` (default 30), ``cleanup_timeout`` (default 5, matching
+    the direct-close budget) and ``shutdown_timeout`` (default 30) are finite
+    positive seconds; booleans are rejected. The defaults are passed to the
+    native pool explicitly and will be re-validated with workload benchmarks
+    before general availability. All arguments are keyword-only.
     ``max_size`` (default 100) limits physical connections per pool key, not
     per manager, so two keys can hold up to twice that many. ``max_waiting``
     (default None, unlimited) limits queued callers per key; a full queue raises
@@ -125,9 +132,9 @@ class _AsyncPool:
     def __init__(
         self,
         *,
-        acquire_timeout: int | float,
-        cleanup_timeout: int | float,
-        shutdown_timeout: int | float,
+        acquire_timeout: int | float = 30,
+        cleanup_timeout: int | float = 5,
+        shutdown_timeout: int | float = 30,
         max_size: int = 100,
         max_waiting: int | None = None,
         idle_timeout: int | float = 600,
