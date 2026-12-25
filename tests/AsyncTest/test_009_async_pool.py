@@ -387,7 +387,7 @@ async def test_pooled_trusted_connection_reaches_native_on_windows_and_linux(
 
     with loader, system:
         await _AsyncConnection.connect(
-            f"Server=test-server.example.invalid;{options}",
+            f"Server=localhost;{options}",
             pool=pool,
         )
 
@@ -460,7 +460,7 @@ async def test_pooled_trusted_connection_rejects_invalid_combinations_before_nat
     with loader, system:
         with pytest.raises(InterfaceError, match=f"cannot be combined with {conflict}$"):
             await _AsyncConnection.connect(
-                f"Server=test-server.example.invalid;Trusted_Connection=Yes{options}",
+                f"Server=localhost;Trusted_Connection=Yes{options}",
                 pool=_unconnected_pool(),
                 **arguments,
             )
@@ -490,7 +490,7 @@ async def test_python_integrated_guards_leave_other_connects_to_native(
 
     with loader, system:
         await _AsyncConnection.connect(
-            f"Server=test-server.example.invalid;{options}",
+            f"Server=localhost;{options}",
             pool=pool,
             managed_identity_tenant=None if pooled else "native-validates-this",
         )
