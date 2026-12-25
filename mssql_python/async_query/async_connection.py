@@ -8,6 +8,7 @@ Warning:
 
 import asyncio
 import math
+import sys
 import time
 from collections.abc import Awaitable
 from contextlib import suppress
@@ -128,6 +129,7 @@ class _AsyncConnection:
         isolation_level: str | None = None,
         entra_tenant: str | None = None,
         managed_identity_tenant: str | None = None,
+        managed_identity_principal_id: str | None = None,
     ) -> "_AsyncConnection":
         """Establish a direct or pooled async connection.
 
@@ -145,14 +147,27 @@ class _AsyncConnection:
         provider.
 
         ``pool`` borrows a reset session from an internal ``_AsyncPool``. A
-        native runtime exposing ``entra_tenant`` accepts explicit user-assigned
-        managed identity and client-secret service principal authentication.
-        ``managed_identity_tenant`` remains a managed-identity-only
-        compatibility alias. Tenant inputs require ``pool`` and cannot be
-        combined. The committed ``0.6.0`` native pin predates service principal
-        pooling. A native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION``
-        recovers a borrowed session like a direct one, under ConnectRetryCount
-        and ConnectRetryInterval, except with a pooled ``token_provider``, which
+        native runtime exposing the managed identity connect arguments accepts
+        managed identity when ``Authentication=ActiveDirectoryMSI`` and
+        ``managed_identity_tenant`` or ``entra_tenant`` is the trusted tenant.
+        Set ``UID`` to the client ID for user-assigned identity. Omit ``UID``
+        for system-assigned identity and pass its trusted current ARM
+        ``principalId`` in ``managed_identity_principal_id``; this requires the
+        native async pool auth contract v2, which the committed ``0.6.0`` native
+        pin exposes. Pooled system-assigned identity is only qualified on Linux
+        so far; other platforms fail closed with ``InterfaceError`` before any
+        native call until their live qualification exists. Direct
+        system-assigned connections and pooled user-assigned identity are
+        unaffected. A native runtime exposing ``entra_tenant`` also accepts
+        client-secret service principal authentication; the committed ``0.6.0``
+        native pin predates it. ``managed_identity_tenant`` remains a
+        managed-identity-only compatibility alias. Tenant inputs cannot be
+        combined. The tenant and principal arguments apply only to pooled
+        connections; direct managed identity connections need neither. Other
+        Entra modes remain unpooled and are rejected when a pool is supplied.
+        A native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a
+        borrowed session like a direct one, under ConnectRetryCount and
+        ConnectRetryInterval, except with a pooled ``token_provider``, which
         still rejects a nonzero ConnectRetryCount; older pooling runtimes reject
         a nonzero ConnectRetryCount.
 
@@ -173,17 +188,23 @@ class _AsyncConnection:
         if budget is None and pool is not None:
             budget = pool._acquire_timeout
         if budget is not None:
-            if (
-                isinstance(budget, bool)
-                or not isinstance(budget, (int, float))
-                or not math.isfinite(budget)
-                or budget <= 0
-            ):
+            if isinstance(budget, bool) or not isinstance(budget, (int, float)):
                 raise InterfaceError(
                     "Async operation failed",
                     "acquire_timeout must be a finite positive number of seconds",
                 )
-            budget = float(budget)
+            try:
+                budget = float(budget)
+            except OverflowError:
+                raise InterfaceError(
+                    "Async operation failed",
+                    "acquire_timeout must be a finite positive number of seconds",
+                ) from None
+            if not math.isfinite(budget) or budget <= 0:
+                raise InterfaceError(
+                    "Async operation failed",
+                    "acquire_timeout must be a finite positive number of seconds",
+                )
 
         logger_bridge = python_logger
         if logger_bridge is None and logger.is_debug_enabled:
@@ -200,6 +221,33 @@ class _AsyncConnection:
         with translate_py_core_exceptions():
             client_context_dict = build_async_connection_context(connection_str, timeout)
             py_core = load_py_core()
+            pooled_system_identity = (
+                pool is not None
+                and str(client_context_dict.get("authentication", "")).casefold()
+                == "activedirectorymsi"
+                and not client_context_dict.get("user_name")
+            )
+            if pooled_system_identity:
+                if not managed_identity_principal_id:
+                    raise InterfaceError(
+                        "Async operation failed",
+                        "pooled system-assigned managed identity requires "
+                        "managed_identity_principal_id",
+                    )
+                auth_version = getattr(py_core, "_ASYNC_POOL_AUTH_VERSION", None)
+                if type(auth_version) is not int or auth_version < 2:
+                    raise InterfaceError(
+                        "Async operation failed",
+                        "pooled system-assigned managed identity requires native "
+                        "async pool auth contract v2",
+                    )
+                if not sys.platform.startswith("linux"):
+                    raise InterfaceError(
+                        "Async operation failed",
+                        "pooled system-assigned managed identity is only qualified on "
+                        "Linux so far; use a direct connection or user-assigned identity "
+                        "on this platform",
+                    )
             native_options: dict[str, Any] = {"token_provider": token_provider}
             deadline: float | None = None
             if budget is not None:
@@ -227,6 +275,8 @@ class _AsyncConnection:
                 native_options["entra_tenant"] = entra_tenant
             if managed_identity_tenant is not None:
                 native_options["managed_identity_tenant"] = managed_identity_tenant
+            if managed_identity_principal_id is not None:
+                native_options["managed_identity_principal_id"] = managed_identity_principal_id
 
             connect: Awaitable["AsyncCoreConnection"] = py_core.PyAsyncConnection.connect(
                 client_context_dict,
