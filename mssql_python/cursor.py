@@ -5745,7 +5745,7 @@ class Cursor:
 
 
 # Installed only where CPython supplies public dictionary/type/function watchers.
-# Python 3.10/3.11 and free-threaded builds retain the methods above.
+# Python 3.11 and free-threaded builds retain the methods above.
 from mssql_python._native_fetch import install as _install_native_fetch
 
 _NATIVE_FETCH_RUNTIME = _install_native_fetch(Cursor, Row, globals())

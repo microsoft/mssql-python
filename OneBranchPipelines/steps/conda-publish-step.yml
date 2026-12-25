@@ -70,7 +70,7 @@ parameters:
   # against this job's independently downloaded artifact before upload.
   - name: pythonVersions
     type: string
-    default: '3.10,3.11,3.12,3.13,3.14,3.15'
+    default: '3.11,3.12,3.13,3.14,3.15'
   # Optional display-name prefix (e.g. '[TEST] ' for the dummy pipeline).
   - name: labelPrefix
     type: string

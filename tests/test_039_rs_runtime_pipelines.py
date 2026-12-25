@@ -851,20 +851,19 @@ class TestReleaseBuildDependencies:
             assert values == [f"universal: {universal}"]
         assert "${{ matrix.universal }}" in self._compile_command(workflow, "matrix.output")
 
-    def test_asyncio_backport_is_only_installed_below_python_311(self):
+    def test_locks_omit_backports_for_pythons_below_the_311_floor(self):
         for lock_name in (
             "requirements-build-windows.txt",
             "requirements-build-macos.txt",
             "requirements-test-linux.txt",
+            "requirements-build-linux.txt",
         ):
             lock = (ROOT / "eng" / lock_name).read_text(encoding="utf-8")
-            requirement = next(
-                line for line in lock.splitlines() if line.startswith("backports-asyncio-runner==")
-            )
-            assert re.fullmatch(
-                r"backports-asyncio-runner==[^ ;]+ ; python_(?:full_)?version < ['\"]3\.11['\"] \\",
-                requirement,
-            )
+            for backport in ("backports-asyncio-runner==", "exceptiongroup=="):
+                assert not any(line.startswith(backport) for line in lock.splitlines()), (
+                    lock_name,
+                    backport,
+                )
 
     def test_release_test_locks_include_performance_and_windows_timezone_dependencies(self):
         for lock_name in (
@@ -882,7 +881,7 @@ class TestReleaseBuildDependencies:
         matrix = {item["name"]: item for item in job["strategy"]["matrix"]["include"]}
         for name in ("Linux build", "Linux test", "macOS", "Windows build host"):
             stable = matrix[name]
-            assert stable["versions"].split() == ["3.10", "3.11", "3.12", "3.13", "3.14"]
+            assert stable["versions"].split() == ["3.11", "3.12", "3.13", "3.14"]
             assert stable.get("allowSourceBuilds", False) is False
             preview = matrix[f"{name} Python 3.15"]
             assert preview["versions"] == "3.15"
