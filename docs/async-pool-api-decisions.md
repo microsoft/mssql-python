@@ -60,6 +60,11 @@ and the only key authority; Python builds no pool key. The positional parameters
 unpooled path, and sync `mssql_python.connect` and `mssql_python.pooling(...)` are
 unchanged.
 
+Transparent session recovery for pooled connections comes from separate work (ADO
+50757) and is not one of these decisions: on a native runtime exposing
+`_ASYNC_POOL_RECOVERY_VERSION` it is on by default, as on direct async connections. The
+README documents the rules.
+
 ## Decisions
 
 ### 1. Naming and ownership

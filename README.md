@@ -251,10 +251,29 @@ The pooled provider connection string follows the custom-provider rules below
 and must not be combined with `entra_tenant` or `managed_identity_tenant`.
 
 System-assigned managed identity, certificate credentials, other Entra modes,
-raw access tokens, `Trusted_Connection=Yes` and a nonzero `ConnectRetryCount`
-remain unsupported with the async pool and fail before network I/O. Pooled
-user-assigned managed identity also rejects a password. Direct, unpooled Entra
-connections keep the behavior described above.
+raw access tokens and `Trusted_Connection=Yes` remain unsupported with the async
+pool and fail before network I/O. Pooled user-assigned managed identity also
+rejects a password. Direct, unpooled Entra connections keep the behavior
+described above.
+
+A native runtime exposing `_ASYNC_POOL_RECOVERY_VERSION` also recovers borrowed
+pooled connections, SQL password, managed identity and service principal alike,
+after a broken session. Recovery is on by default: an omitted
+`ConnectRetryCount` means 1, as on direct async connections, so existing pools
+start recovering when the runtime is upgraded. `ConnectRetryCount` (0-255,
+default 1; `0` disables recovery) and `ConnectRetryInterval` (1-60 seconds,
+default 10) behave as on direct async connections and partition pooled reuse.
+Recovery runs only before a request is sent and never inside an open transaction
+or with unread results; a request that may have reached the server is not
+replayed. Failed, refused or cancelled recovery makes the connection unusable,
+and `close()` discards it. Entra recovery acquires a new token on the caller's
+event loop, so by default a pooled service principal's client secret is retained
+for the whole borrow, not just the connect call. Set `ConnectRetryCount=0` to
+opt out of recovery and keep the secret only for the connect call. A pooled
+`token_provider` connection is not recovered: an omitted `ConnectRetryCount`
+means 0 and a nonzero value is rejected with `InterfaceError` before the
+provider is called. Pooling runtimes without `_ASYNC_POOL_RECOVERY_VERSION`
+reject a nonzero `ConnectRetryCount`.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
@@ -463,6 +482,12 @@ availability. Settings cannot be changed on a live pool; close it and create a n
 - **Return:** `close()` rolls back an active transaction and returns a clean session.
   A clean `async with` exit commits when autocommit is off; an exceptional exit rolls
   back. Interrupted, cancelled, or failed sessions are discarded, not reused.
+- **Recovery:** on a native runtime exposing `_ASYNC_POOL_RECOVERY_VERSION`, transparent
+  session recovery is on by default for pooled connections (an omitted
+  `ConnectRetryCount` means 1; `0` disables it), except with a pooled `token_provider`.
+  The rules, including the effect on a pooled service principal's secret, are in
+  [Asynchronous Entra ID authentication (preview)](#asynchronous-entra-id-authentication-preview).
+  `ConnectRetryCount` and `ConnectRetryInterval` partition pooled reuse.
 - **Sync pooling is separate:** `mssql_python.pooling(...)` continues to control only
   the synchronous ODBC pool. `_AsyncPool` does not read or change it.
 
@@ -484,9 +509,9 @@ it is not a support claim. Pooled checks run before any network I/O.
 | Other `Authentication` values (for example `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, `ActiveDirectoryInteractive`) | Rejected (`NotSupportedError`) | Rejected (`NotSupportedError`) | Not supported |
 
 The tenant keywords (`managed_identity_tenant`, `entra_tenant`) apply only to pooled
-connects; a direct connect that passes one is rejected rather than ignored. Pooled
-connections also reject a nonzero `ConnectRetryCount` (omitted is treated as zero). In
-this repository, pooled SQL password authentication has live tests against SQL Server;
+connects; a direct connect that passes one is rejected rather than ignored. Pooling
+runtimes without `_ASYNC_POOL_RECOVERY_VERSION` reject a nonzero `ConnectRetryCount`
+and treat an omitted one as zero. In this repository, pooled SQL password authentication has live tests against SQL Server;
 the pooled managed identity, service principal, and token provider paths have only
 mocked or loopback tests. Each of those modes stays "not yet supported" until it has
 live evidence and the release gates pass.

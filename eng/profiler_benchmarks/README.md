@@ -12,7 +12,7 @@ python -m eng.profiler_benchmarks.controller --base main --candidate HEAD \
 python -m eng.profiler_benchmarks.report profiler-results/report.json
 ```
 
-The fixed registry has 40 tasks. `--scenarios` runs a local subset, but subset
+The fixed registry has 41 tasks. `--scenarios` runs a local subset, but subset
 reports remain incomplete and cannot produce a verdict.
 
 `lob_varchar_256k_fetchall` fetches one 256 KiB `VARCHAR(MAX)` value to exercise
@@ -55,6 +55,14 @@ separate profiling-OFF study's fixed-width text.
 Reports calculate fresh paired changes from profiling-ON measurements;
 they do not embed historical speedups or promise to reproduce production-latency
 results. The two API rows use the existing comparison policy below.
+
+`async_pool_checkout` measures 100 sequential pooled async checkouts, each an
+`_AsyncConnection.connect(pool=...)` followed by `close()`, on a pool with
+`max_size=1`. Pool construction, the warm-up connect that opens the single
+physical session, and pool shutdown are outside timing, so every timed checkout
+is a pool hit: acquisition, session reset and return cleanup. Pool internals run
+in the installed mssql-py-core runtime, which is shared by both revisions, so the
+paired comparison isolates changes to the Python async connect and pool wrappers.
 
 `row_to_dict` measures **warm-only** conversion of 10,000 real cursor-fetched rows
 with 32 unique integer columns and deterministic NULLs using `dict(row._mapping)`.
@@ -99,10 +107,12 @@ ordered INT values. Both exclude query execution and validate every returned
 value/type outside the fetch timer. These controls target initial rowset growth
 and shared setup costs without large declared string allocations.
 
-The row-to-dictionary workload has no guaranteed instrumented native phase, so **only**
-`row_to_dict` permits an empty native diagnostics dictionary. Skipped results,
-malformed counters, and missing native samples from the other 39 tasks remain
-invalid in both the worker and report validation. The row uses the existing
+The row-to-dictionary and async pool workloads have no guaranteed instrumented
+native phase (async work runs in mssql-py-core, outside the instrumented ODBC
+layer), so **only** `row_to_dict` and `async_pool_checkout` permit an empty native
+diagnostics dictionary. Skipped results, malformed counters, and missing native
+samples from the other 39 tasks remain invalid in both the worker and report
+validation. The row uses the existing
 paired wall-time comparison and unchanged thresholds: it can demonstrate an
 observed main-relative improvement, not assert a speedup in advance or establish
 pyodbc superiority or broader performance qualification.

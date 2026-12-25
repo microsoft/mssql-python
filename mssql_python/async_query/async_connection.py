@@ -154,8 +154,13 @@ class _AsyncConnection:
         compatibility alias. Tenant inputs require ``pool`` and cannot be
         combined. A runtime whose native connect does not accept
         ``entra_tenant`` raises ``NotSupportedError`` for it; the committed
-        native pin is such a runtime. Pooled modes other than SQL password are
-        accepted but not yet supported.
+        native pin is such a runtime. A native runtime exposing
+        ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a borrowed session like a
+        direct one, under ConnectRetryCount and ConnectRetryInterval, except
+        with a pooled ``token_provider``, which still rejects a nonzero
+        ConnectRetryCount; older pooling runtimes reject a nonzero
+        ConnectRetryCount. Pooled modes other than SQL password are accepted but
+        not yet supported.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
