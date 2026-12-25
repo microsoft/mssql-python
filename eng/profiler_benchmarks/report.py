@@ -56,9 +56,12 @@ TASK_NAMES = {
     "text_conversion_nvarchar_full_fetchall": "200 x 8 NVARCHAR(4000) / full-width UTF-16 (astral)",
     "narrow_varchar_fetchall": "200,000 x 8 VARCHAR(32) / fetchall control",
     "narrow_integer_fetchall": "200,000 x 8 INT / fetchall control",
+    "async_pool_checkout": "100 async pool checkouts / connect + close (warm, max_size 1)",
     "row_to_dict": "10,000 rows x 32 columns / dict(row._mapping) (warm)",
 }
 CASES = tuple(TASK_NAMES)
+# Tasks whose timed work never reaches the instrumented ODBC layer.
+NO_NATIVE_PHASES = frozenset({"async_pool_checkout", "row_to_dict"})
 MAX_BYTES = 8 * 1024 * 1024
 MAX_COMMENT_CHARS = 60000
 MAX_DIAGNOSTIC_ROWS = 20
@@ -126,11 +129,11 @@ def text(value, limit=160):
 
 
 def validate_phases(name, layer, stats):
-    """Only warm row-to-dictionary conversion may have no native instrumentation."""
+    """Only NO_NATIVE_PHASES tasks may have no native instrumentation."""
     if (
         not isinstance(stats, dict)
         or len(stats) > 300
-        or (layer == "cpp" and not stats and name != "row_to_dict")
+        or (layer == "cpp" and not stats and name not in NO_NATIVE_PHASES)
     ):
         raise ValueError("Missing or oversized profiling data")
     for label, counter in stats.items():

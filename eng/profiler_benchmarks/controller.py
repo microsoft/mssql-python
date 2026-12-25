@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import time
 
-from .report import LEGS, validate_phases
+from .report import LEGS, NO_NATIVE_PHASES, validate_phases
 from . import workloads
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -156,7 +156,7 @@ def measure_scenario(profiler, name):
             result = profiler.run(name)[0]
         if result["cpp"] is None or result["py"] is None:
             raise RuntimeError(f"Scenario {name} was skipped")
-        if not result["cpp"] and name != "row_to_dict":
+        if not result["cpp"] and name not in NO_NATIVE_PHASES:
             raise RuntimeError(f"Scenario {name} has no native samples")
         for layer in ("cpp", "py"):
             validate_phases(name, layer, result[layer])
