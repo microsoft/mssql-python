@@ -66,13 +66,17 @@ The remaining scenarios are also opt-in:
 - `--cleanup-matrix` times `close()` on a single-slot warmed pool when the
   borrowed session is clean, has an open transaction with autocommit off
   (`--txn-rows` pending inserts into a temp table), has an unread generated
-  result set (`--unread-rows`, comma separated), or carries SET option and temp
-  table changes. Each state runs `--cleanup-iterations` times and reports
-  p50/p95/p99/max, the p99 and max share of `cleanup_timeout`, the checkout
-  that follows (reset after that state), how often the same physical session
-  came back, whether any SET option or temp table survived reset, and any
-  `close()` errors (a cleanup that overruns `cleanup_timeout` raises and
-  discards the session).
+  result set (`--unread-rows`, comma separated), or carries `LOCK_TIMEOUT`,
+  `TEXTSIZE`, `ANSI_WARNINGS` and temp table changes. Setup runs as plain
+  (unprepared) batches so that state persists on the borrowed session; the
+  session-state workload is checked once to really change every setting.
+  Generated rowsets do not depend on catalog size and their row counts are
+  verified before timing. Each state runs `--cleanup-iterations` times and
+  reports p50/p95/p99/max, the p99 and max share of `cleanup_timeout`, the
+  checkout that follows (reset after that state), how often the same physical
+  session came back, whether any of those settings or temp tables differed
+  from a fresh session's values after reset, and any `close()` errors (a
+  cleanup that overruns `cleanup_timeout` raises and discards the session).
 - `--shutdown-matrix` times `aclose()` with K pooled connections
   (`--shutdown-connections`, `max_size` equals K), once all idle and once with
   a `--shutdown-borrowed` share still checked out and returned

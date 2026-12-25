@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import datetime
 import importlib.metadata
 import json
@@ -23,17 +24,31 @@ from typing import Any
 from mssql_python import OperationalError, connect
 from mssql_python.async_query import _AsyncConnection, _AsyncPool
 
-# Generated rowset; sys.all_objects squared yields several million rows.
+# Generated rowset independent of catalog size: nine cross-joined 10-row
+# VALUES lists give up to 10**9 rows, so TOP returns exactly the requested
+# count. No CTE, so it nests as a derived table and after INSERT.
+ROWSET_CAPACITY = 10**9
 ROWSET_SQL = (
     "SELECT TOP ({rows}) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, "
-    "REPLICATE('x', 100) AS payload "
-    "FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b"
+    "REPLICATE('x', 100) AS payload FROM "
+    + " CROSS JOIN ".join(
+        f"(VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) AS d{level}(x)" for level in range(1, 10)
+    )
 )
-# Physical session identity plus state that checkout reset must clear.
+# Physical session identity, then every setting the session-state workload
+# changes (LOCK_TIMEOUT, TEXTSIZE, ANSI_WARNINGS) and the temp tables the
+# workloads create. Checkout reset must return all of these to a fresh
+# session's values.
 SESSION_SQL = (
     "SELECT @@SPID, CONVERT(VARCHAR(30), (SELECT TOP (1) connect_time "
     "FROM sys.dm_exec_connections WHERE session_id = @@SPID), 126), "
-    "@@LOCK_TIMEOUT, OBJECT_ID('tempdb..#bench_state'), OBJECT_ID('tempdb..#bench_pending')"
+    "@@LOCK_TIMEOUT, @@TEXTSIZE, @@OPTIONS & 8, "
+    "OBJECT_ID('tempdb..#bench_state'), OBJECT_ID('tempdb..#bench_pending')"
+)
+SESSION_STATE_SQL = (
+    "SET LOCK_TIMEOUT 1000; SET TEXTSIZE 2048; SET ANSI_WARNINGS OFF; "
+    "CREATE TABLE #bench_state (n INT PRIMARY KEY); "
+    "INSERT INTO #bench_state SELECT n FROM ({rowset}) AS r"
 )
 
 
@@ -269,6 +284,18 @@ async def run_queue_matrix(
     return rows
 
 
+async def verify_rowset(connection: _AsyncConnection, rows: int) -> None:
+    """Fail before timing unless the generated rowset has exactly ``rows`` rows."""
+    cursor = connection.cursor()
+    try:
+        await cursor.execute(f"SELECT COUNT_BIG(*) FROM ({ROWSET_SQL.format(rows=rows)}) AS r")
+        produced = (await cursor.fetchall())[0][0]
+    finally:
+        await cursor.close()
+    if produced != rows:
+        raise RuntimeError(f"generated rowset returned {produced} rows, expected {rows}")
+
+
 def cleanup_states(unread_rows: list[int], txn_rows: int) -> list[tuple[str, bool, list[str]]]:
     """Return (name, autocommit, statements) for each borrowed-session state."""
     states = [
@@ -289,11 +316,7 @@ def cleanup_states(unread_rows: list[int], txn_rows: int) -> list[tuple[str, boo
         (
             "session state",
             True,
-            [
-                "SET LOCK_TIMEOUT 1000; SET TEXTSIZE 2048; SET ANSI_WARNINGS OFF; "
-                "CREATE TABLE #bench_state (n INT PRIMARY KEY); "
-                f"INSERT INTO #bench_state SELECT n FROM ({ROWSET_SQL.format(rows=1000)}) AS r"
-            ],
+            [SESSION_STATE_SQL.format(rowset=ROWSET_SQL.format(rows=1000))],
         )
     )
     return states
@@ -312,7 +335,9 @@ async def run_cleanup_matrix(
     records its identity, leaves it in the given state and times ``close()``.
     The following checkout is timed too, so it includes reset after that state,
     and reports whether the same physical session came back and whether any
-    SET option or temp table survived reset.
+    setting or temp table checked by ``SESSION_SQL`` differs from the fresh
+    session's baseline. Setup failures release the connection untimed and
+    re-raise.
     """
     rows: list[dict[str, Any]] = []
     print(
@@ -320,36 +345,64 @@ async def run_cleanup_matrix(
         f"{'p99/bdg':>7} {'max/bdg':>7} {'reused':>6} {'leaks':>5} {'errors':>6} "
         f"{'chk p50':>8} {'chk p99':>8}"
     )
+    connection = await _AsyncConnection.connect(connection_string, autocommit=True)
+    try:
+        for count in sorted({*unread_rows, txn_rows, 1000}):
+            await verify_rowset(connection, count)
+    finally:
+        await connection.close()
     for name, autocommit, statements in cleanup_states(unread_rows, txn_rows):
         pool = make_pool(budgets, max_size=1)
         close_samples: list[float] = []
         checkout_samples: list[float] = []
         reused = leaks = 0
         errors: Counter[str] = Counter()
-        previous: tuple[Any, Any] | None = None
+        previous: tuple[Any, ...] | None = None
+        baseline: tuple[Any, ...] | None = None
         try:
             # One untimed cycle so every timed checkout follows the same state.
+            # Its fresh session supplies the baseline settings.
             for iteration in range(iterations + 1):
                 started = time.perf_counter()
                 connection = await _AsyncConnection.connect(
                     connection_string, autocommit=autocommit, pool=pool
                 )
                 checkout_ms = (time.perf_counter() - started) * 1000
-                cursor = connection.cursor()
-                await cursor.execute(SESSION_SQL)
-                spid, connect_time, lock_timeout, state_table, pending_table = (
-                    await cursor.fetchall()
-                )[0]
-                identity = (spid, connect_time)
-                if iteration:
-                    checkout_samples.append(checkout_ms)
-                    if identity == previous:
-                        reused += 1
-                        if lock_timeout != -1 or state_table or pending_table:
-                            leaks += 1
-                previous = identity
-                for statement in statements:
-                    await cursor.execute(statement)
+                try:
+                    cursor = connection.cursor()
+                    await cursor.execute(SESSION_SQL)
+                    session = tuple((await cursor.fetchall())[0])
+                    identity, settings = session[:2], session[2:]
+                    if baseline is None:
+                        baseline = settings
+                    if iteration:
+                        checkout_samples.append(checkout_ms)
+                        if identity == previous:
+                            reused += 1
+                            if settings != baseline:
+                                leaks += 1
+                    previous = identity
+                    for statement in statements:
+                        # A plain batch: a prepared statement would scope SET
+                        # options and temp tables to itself, leaving nothing
+                        # for return cleanup or checkout reset to handle.
+                        await cursor.execute(statement, use_prepare=False)
+                    if iteration == 0 and name == "session state":
+                        # The leak check is only meaningful if the workload
+                        # changes every checked setting and creates its table.
+                        await cursor.execute(SESSION_SQL)
+                        applied = tuple((await cursor.fetchall())[0])[2:]
+                        changed = [new != old for new, old in zip(applied, baseline)]
+                        # LOCK_TIMEOUT, TEXTSIZE, ANSI_WARNINGS, #bench_state; not #bench_pending
+                        if changed != [True, True, True, True, False]:
+                            raise RuntimeError(
+                                f"session state workload did not change the checked "
+                                f"settings: baseline={baseline} applied={applied}"
+                            )
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await connection.close()
+                    raise
                 started = time.perf_counter()
                 try:
                     await connection.close()
@@ -526,12 +579,13 @@ async def run_saturation(
                     elif reason == "timeout":
                         timeouts.append(elapsed)
                     return
-                waits.append((time.perf_counter() - started) * 1000)
-                outcomes["done"] += 1
+                waited = (time.perf_counter() - started) * 1000
                 try:
                     await asyncio.sleep(hold_ms / 1000)
                 finally:
                     await connection.close()
+                waits.append(waited)
+                outcomes["done"] += 1
 
             waiters = level * max_size
             tasks = [asyncio.create_task(waiter()) for _ in range(waiters)]
@@ -723,6 +777,8 @@ def main() -> None:
         parser.error("unread rows, shutdown connections and saturation levels must be positive")
     if min(args.cleanup_iterations, args.txn_rows, args.shutdown_repeats) <= 0:
         parser.error("cleanup iterations, txn rows and shutdown repeats must be positive")
+    if max(*unread_rows, args.txn_rows) > ROWSET_CAPACITY:
+        parser.error(f"unread rows and txn rows must be at most {ROWSET_CAPACITY}")
     if not 0 < args.shutdown_borrowed <= 1:
         parser.error("shutdown-borrowed must be in (0, 1]")
     if min(args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout) <= 0:
