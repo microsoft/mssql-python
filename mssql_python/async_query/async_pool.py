@@ -16,11 +16,35 @@ Scope:
     it is awaited once per connect, including on reuse, and its exact token keys
     the pool; the driver never closes it. Certificate credentials,
     Trusted_Connection=Yes, other Entra modes (including system-assigned managed
-    identity), raw access tokens and a nonzero ConnectRetryCount are rejected
-    with ``InterfaceError`` before any I/O. Pooled connections have transparent
-    session recovery disabled; an omitted ConnectRetryCount is treated as zero.
+    identity) and raw access tokens are rejected with ``InterfaceError`` before
+    any I/O. ConnectRetryCount follows the Recovery rules below.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
     not change sync behavior.
+
+Recovery:
+    With a native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION``, a borrowed
+    connection recovers transparently from a broken session, like a direct async
+    connection. ConnectRetryCount (0-255, default 1; zero disables recovery) is
+    the total number of reconnection attempts, ConnectRetryInterval (1-60
+    seconds, default 10) the wait between them. Connection-string parsing
+    rejects other values with ``ValueError`` before the native runtime or any
+    I/O, as for direct connections. Recovery happens only before a request is
+    sent, and never inside an open transaction or with unread results. It keeps
+    the connection's pool slot, may change the server session (and SPID) and
+    prepares statements again. A request that may have reached the server is
+    never replayed: its error is raised instead. When recovery fails, is refused
+    or is interrupted, the connection becomes unusable (``InterfaceError``) and
+    ``close()`` discards it, releasing its slot. The query timeout covers
+    recovery and execution together, and cancellation stops recovery and raises
+    ``CancelledError``. Managed identity and service principal recovery acquire
+    their token through a new credential on the caller's event loop, so a
+    service principal's client secret is retained for the borrow while recovery
+    is enabled; ConnectRetryCount=0 keeps it only for the connect call. A pooled
+    ``token_provider`` connection is not recovered: an omitted ConnectRetryCount
+    is treated as zero and a nonzero one is rejected with ``InterfaceError``
+    before the provider is awaited or any I/O. Pooling runtimes without
+    ``_ASYNC_POOL_RECOVERY_VERSION`` reject a nonzero ConnectRetryCount and
+    treat an omitted one as zero.
 
 Ownership:
     Create the pool inside a running event loop. It is bound to that loop and to
