@@ -1018,7 +1018,7 @@ inline void ProcessWChar(PyObject* row, ColumnBuffers& buffers, const void* colI
         const auto* wcharData = static_cast<const SQLWCHAR*>(colInfo->textData) +
                                 rowIdx * colInfo->fetchBufferSize;
         PyList_SET_ITEM(row, col - 1, FetchText::decode_batch_utf16_native(
-            reinterpret_cast<const char*>(wcharData), numCharsInData * sizeof(SQLWCHAR)));
+            wcharData, numCharsInData));
     } else {
         // Slow path: LOB data requires separate fetch call
         PyList_SET_ITEM(row, col - 1,
