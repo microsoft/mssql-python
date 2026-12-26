@@ -32,7 +32,7 @@ Every pool is created with explicit `--acquire-timeout` (default 30),
 the proposed defaults, so the opt-in scenarios below report against them.
 
 ```bash
-DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;******;Encrypt=no" \
+DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;PWD=YourStrongPassword123!;Encrypt=no" \
   python benchmarks/bench_async_pool.py \
   --iterations 100 --concurrency 100 --max-size 10
 ```
