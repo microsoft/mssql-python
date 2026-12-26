@@ -22,8 +22,14 @@ Their reviewer-facing output is the impact-first **PR Performance Report**.
 
 Measures synchronous pooled connect/close, direct async connect/close, warmed
 async pool hits (including reset and return cleanup), and contended acquisition
-latency. Contended samples time the pooled `connect()`, so they include queueing
-and checkout reset; the timer stops before the borrower's own return cleanup.
+latency. Warmed hits are also split into checkout (pooled `connect()`, including
+reset) and return (`close()`, including cleanup). Contended samples time the
+pooled `connect()`, so they include queueing and checkout reset; the timer stops
+before the borrower's own return cleanup.
+
+Every pool is created with explicit `--acquire-timeout` (default 30),
+`--cleanup-timeout` (default 5) and `--shutdown-timeout` (default 30) seconds,
+the proposed defaults, so the opt-in scenarios below report against them.
 
 ```bash
 DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;PWD=YourStrongPassword123!;Encrypt=no" \
@@ -31,10 +37,11 @@ DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;PWD=YourStrongPass
   --iterations 100 --concurrency 100 --max-size 10
 ```
 
-The output starts with the platform, Python, `mssql-python`, `mssql-python-rs`
-and SQL Server versions, then reports median, p95, and p99 wall-clock latency in
-milliseconds. Record the SQL Server topology and command line alongside it
-whenever results are used as qualification evidence.
+The output starts with the platform, machine, Python, `mssql-python`,
+`mssql-python-rs`, source commit (`git describe`), SQL Server version and SQL
+Server host (OS, architecture, CPUs, memory), then reports median, p95, and p99
+wall-clock latency in milliseconds. Record the SQL Server topology and command
+line alongside it whenever results are used as qualification evidence.
 
 Add `--queue-matrix` to measure contended acquisition at a fixed `--max-size`
 across queue depths (`--depths`, callers per pool slot) and cancellation rates
@@ -53,6 +60,51 @@ python benchmarks/bench_async_pool.py --iterations 200 --concurrency 100 \
 This is a live SQL workload, so waits include checkout reset and return cleanup.
 It does not isolate the native queue bookkeeping; use the Rust pool tests for
 that.
+
+The remaining scenarios are also opt-in:
+
+- `--cleanup-matrix` times `close()` on a single-slot warmed pool when the
+  borrowed session is clean, has an open transaction with autocommit off
+  (`--txn-rows` pending inserts into a temp table), has an unread generated
+  result set (`--unread-rows`, comma separated), or carries `LOCK_TIMEOUT`,
+  `TEXTSIZE`, `ANSI_WARNINGS` and temp table changes. Setup runs as plain
+  (unprepared) batches so that state persists on the borrowed session; the
+  session-state workload is checked once to really change every setting.
+  Generated rowsets do not depend on catalog size and their row counts are
+  verified before timing. Each state runs `--cleanup-iterations` times and
+  reports p50/p95/p99/max, the p99 and max share of `cleanup_timeout`, the
+  checkout that follows (reset after that state), how often the same physical
+  session came back, whether any of those settings or temp tables differed
+  from a fresh session's values after reset, and any `close()` errors (a
+  cleanup that overruns `cleanup_timeout` raises and discards the session).
+- `--shutdown-matrix` times `aclose()` with K pooled connections
+  (`--shutdown-connections`, `max_size` equals K), once all idle and once with
+  a `--shutdown-borrowed` share still checked out and returned
+  `--shutdown-hold-ms` after `aclose()` starts. Each cell repeats
+  `--shutdown-repeats` times and reports the share of `shutdown_timeout` used,
+  the time from the borrowers starting to return to `aclose()` finishing, and any
+  `ShutdownTimeout` (after which the scenario calls `aclose()` again).
+- `--saturation` borrows all `--max-size` slots, then starts
+  `--saturation-levels` waiters per slot. Holders and waiters keep their
+  connection for `--saturation-hold-ms`, so the last wave waits about
+  `level * hold`. Rows report completions, `AcquireTimeout` and `WaitQueueFull`
+  counts, waits at or above 50% and 80% of `acquire_timeout`, and the wait
+  distribution, with unlimited `max_waiting` and then bounded at
+  `--saturation-max-waiting` (default `--max-size`).
+
+```bash
+python benchmarks/bench_async_pool.py --iterations 200 --max-size 10 \
+  --cleanup-matrix --unread-rows 10000,100000 \
+  --shutdown-matrix --shutdown-connections 1,10,50,100 \
+  --saturation --saturation-levels 1,2,4 --saturation-hold-ms 500 \
+  --json async-pool.json
+```
+
+`--json PATH` writes the environment banner fields, the command line, all
+arguments and every scenario's summary to one file. Recorded runs live in
+[`results/`](results/) as `async-pool-<YYYY-MM-DD>-<where>.md` with the JSON from each run
+next to it, and must state the topology (for example local Docker or a CI
+runner) because these numbers are not portable across setups.
 
 ## Why Benchmarks?
 - To measure the efficiency of `pyodbc` and `mssql_python` in handling database operations.
