@@ -88,6 +88,7 @@ def test_connect_signature_keeps_positions_and_keyword_only_additions():
         "isolation_level",
         "entra_tenant",
         "managed_identity_tenant",
+        "managed_identity_principal_id",
     ]
     assert all(parameters[name].default is None for name in keyword_only)
 

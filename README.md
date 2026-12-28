@@ -177,9 +177,9 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
-connections. The pooling exceptions are explicit user-assigned managed identity,
-client-secret service principal authentication and a caller-owned `token_provider`,
-described below. This does not change synchronous authentication, synchronous query
+connections. The pooling exceptions are managed identity, user-assigned or
+system-assigned, client-secret service principal authentication and a caller-owned
+`token_provider`, described below. This does not change synchronous authentication, synchronous query
 execution, or synchronous connection pooling. The async API remains under development
 and is not intended for production use.
 
@@ -200,27 +200,49 @@ Built-in async modes use `azure.identity.aio`:
 The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
 
-Explicit user-assigned managed identity and client-secret service principal
-authentication can opt into the internal `_AsyncPool` only when the installed native
-`mssql-python-rs` runtime exposes that support. Managed identity pooling needs the
-native `managed_identity_tenant` keyword or `entra_tenant`; service principal pooling
-needs a native `connect` that accepts `entra_tenant`. The committed native pin
-(`eng/versions/mssql-python-rs.version`) exposes `managed_identity_tenant` but not
-`entra_tenant`, so pinned release validation skips the service principal path.
-These pooled Entra paths, and the pooled `token_provider` path below, are accepted
-but not yet supported: pooled SQL password authentication is the first supported
-mode (see [Async connection pooling (preview)](#async-connection-pooling-preview)).
+Managed identity and client-secret service principal authentication can opt
+into the internal `_AsyncPool` only when the installed native `mssql-python-rs`
+runtime exposes that support. Managed identity pooling needs the native
+`managed_identity_tenant` keyword or `entra_tenant`; service principal pooling
+needs a native `connect` that accepts `entra_tenant`, and release validation
+skips the service principal path on a pinned runtime without it. These pooled
+Entra paths, and the pooled `token_provider` path below, are accepted but not yet
+supported: pooled SQL password authentication is the first supported mode (see
+[Async connection pooling (preview)](#async-connection-pooling-preview)).
 
-For managed identity, supply `Authentication=ActiveDirectoryMSI`, the non-nil
-client UUID in `UID`, the trusted concrete tenant in
+For user-assigned identity, supply `Authentication=ActiveDirectoryMSI`, the
+non-nil client UUID in `UID`, the trusted concrete tenant in
 `managed_identity_tenant` or `entra_tenant`, and an explicit `_AsyncPool`.
+
+For system-assigned identity, omit `UID` and supply:
+
+- `Authentication=ActiveDirectoryMSI`
+- the trusted concrete tenant in `managed_identity_tenant` or `entra_tenant`
+- the identity's trusted, current ARM `principalId` in `managed_identity_principal_id`.
+  The pool keys sessions on it, so update it when the identity is replaced.
+- an explicit `_AsyncPool` in `pool`
+
+Pooled system-assigned identity also needs a native runtime that implements async
+pool auth contract v2. With an earlier runtime, or without
+`managed_identity_principal_id`, the connect fails before network I/O.
+
+Pooled system-assigned identity is currently scoped to Linux, the only platform
+with live qualification so far. On other platforms a pooled system-assigned
+connect fails closed with `InterfaceError` before any native call until their
+live qualification exists. Direct, unpooled system-assigned connections and
+pooled user-assigned identity are unaffected on every platform.
+
 For service principal authentication, supply
 `Authentication=ActiveDirectoryServicePrincipal`, the client UUID in `UID`,
 the client secret in `PWD`, the trusted tenant in `entra_tenant`, and the pool.
 
-The native key separates the Entra mode, tenant, normalized client ID, and a
-process-keyed client-secret fingerprint. Rotating a secret cannot reuse the
-previous physical session, and healthy hits acquire no token.
+The tenant and principal arguments apply only to pooled connections. Direct,
+unpooled managed identity and service principal connections need neither.
+
+The native key separates the Entra mode, tenant, normalized client ID or
+system-assigned principal ID, and a process-keyed client-secret fingerprint.
+Rotating a secret cannot reuse the previous physical session, and healthy hits
+acquire no token.
 
 A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
 when the installed native runtime advertises pooled token-provider support
@@ -250,11 +272,10 @@ is called. With support:
 The pooled provider connection string follows the custom-provider rules below
 and must not be combined with `entra_tenant` or `managed_identity_tenant`.
 
-System-assigned managed identity, certificate credentials, other Entra modes,
-raw access tokens and `Trusted_Connection=Yes` remain unsupported with the async
-pool and fail before network I/O. Pooled user-assigned managed identity also
-rejects a password. Direct, unpooled Entra connections keep the behavior
-described above.
+Certificate credentials, other Entra modes, raw access tokens and
+`Trusted_Connection=Yes` remain unsupported with the async pool and fail before
+network I/O. Pooled user-assigned managed identity also rejects a password.
+Direct, unpooled Entra connections keep the behavior described above.
 
 A native runtime exposing `_ASYNC_POOL_RECOVERY_VERSION` also recovers borrowed
 pooled connections, SQL password, managed identity and service principal alike,
@@ -440,8 +461,8 @@ Any setting can be overridden by keyword, for example
 `_AsyncConnection.connect(...)` without `pool` (or with `pool=None`) keeps the existing
 direct, unpooled path. The positional parameters `connection_str`, `autocommit`,
 `timeout`, and `python_logger` keep their order and meaning; `pool`, `acquire_timeout`,
-`isolation_level`, `token_provider`, `entra_tenant`, and `managed_identity_tenant` are
-keyword-only.
+`isolation_level`, `token_provider`, `entra_tenant`, `managed_identity_tenant`, and
+`managed_identity_principal_id` are keyword-only.
 
 | Setting | Where | Default | Notes |
 |---|---|---|---|
@@ -502,14 +523,15 @@ it is not a support claim. Pooled checks run before any network I/O.
 | SQL password (`UID`/`PWD`, `Authentication=SqlPassword`) | Accepted | Accepted | Supported (preview) |
 | `Trusted_Connection=Yes` | Accepted | Rejected (`InterfaceError`) | Not supported |
 | `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, user-assigned (client ID in `UID`) | Accepted | Accepted with `managed_identity_tenant` on runtimes exposing pooled managed identity (the committed pin does), or with `entra_tenant` on runtimes whose native `connect` accepts it; otherwise `entra_tenant` raises `NotSupportedError` | Accepted, not yet supported |
-| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, system-assigned (no `UID`) | Accepted | Rejected (`InterfaceError`) | Not supported |
+| `ActiveDirectoryMSI` / `ActiveDirectoryManagedIdentity`, system-assigned (no `UID`) | Accepted | Accepted on Linux only, with a tenant keyword and `managed_identity_principal_id`, on runtimes implementing async pool auth contract v2 (`_ASYNC_POOL_AUTH_VERSION` 2 or later); otherwise rejected with `InterfaceError` before any native call | Accepted on Linux only, not yet supported |
 | `ActiveDirectoryServicePrincipal` with client secret | Accepted | Accepted with `entra_tenant` on runtimes whose native `connect` accepts it; the committed pin does not and raises `NotSupportedError` | Accepted, not yet supported |
 | `ActiveDirectoryDefault` | Accepted | Rejected (`InterfaceError`) | Not supported |
 | `token_provider` (caller-owned async credential) | Accepted | Accepted on runtimes advertising `_ASYNC_POOL_TOKEN_PROVIDER_VERSION`; the committed pin does not and raises `InterfaceError` before calling the provider | Accepted, not yet supported |
 | Other `Authentication` values (for example `ActiveDirectoryPassword`, `ActiveDirectoryIntegrated`, `ActiveDirectoryInteractive`) | Rejected (`NotSupportedError`) | Rejected (`NotSupportedError`) | Not supported |
 
-The tenant keywords (`managed_identity_tenant`, `entra_tenant`) apply only to pooled
-connects; a direct connect that passes one is rejected rather than ignored. Pooling
+The tenant keywords (`managed_identity_tenant`, `entra_tenant`) and
+`managed_identity_principal_id` apply only to pooled connects; a direct connect that
+passes one is rejected rather than ignored. Pooling
 runtimes without `_ASYNC_POOL_RECOVERY_VERSION` reject a nonzero `ConnectRetryCount`
 and treat an omitted one as zero. In this repository, pooled SQL password authentication has live tests against SQL Server;
 the pooled managed identity, service principal, and token provider paths have only

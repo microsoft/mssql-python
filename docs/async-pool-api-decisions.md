@@ -51,6 +51,7 @@ class _AsyncConnection:
         isolation_level: str | None = None,
         entra_tenant: str | None = None,
         managed_identity_tenant: str | None = None,
+        managed_identity_principal_id: str | None = None,
     ) -> "_AsyncConnection": ...
 ```
 
@@ -156,7 +157,10 @@ README documents the rules.
 - **Chosen:** pooled SQL password authentication is the first supported mode. Other
   pooled modes that the code accepts are documented as accepted but not yet supported:
   user-assigned managed identity (with `managed_identity_tenant`, or `entra_tenant`
-  where the native runtime accepts it), client-secret service principal (with
+  where the native runtime accepts it), system-assigned managed identity on Linux only
+  (no `UID`, a tenant keyword and `managed_identity_principal_id`, where the native
+  runtime implements async pool auth contract v2; other platforms reject it with
+  `InterfaceError` before any native call), client-secret service principal (with
   `entra_tenant` where the native runtime accepts it) and a caller-owned
   `token_provider` (where the native runtime advertises
   `_ASYNC_POOL_TOKEN_PROVIDER_VERSION`).
