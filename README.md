@@ -275,8 +275,8 @@ and must not be combined with `entra_tenant` or `managed_identity_tenant`.
 when the installed native runtime advertises pooled Default support
 (`_ASYNC_POOL_DEFAULT_VERSION`); on a runtime without it pooled Default fails
 before any I/O. Supply the trusted concrete Azure Public tenant in
-`entra_tenant` and no `UID`, `PWD`, `token_provider` or
-`managed_identity_tenant`; a missing, empty or multi-tenant (`common`,
+`entra_tenant` and no `UID`, `PWD`, `token_provider`, `managed_identity_tenant`
+or `managed_identity_principal_id`; a missing, empty or multi-tenant (`common`,
 `organizations`, `consumers`) tenant is rejected with `InterfaceError` before
 any credential is created or socket is opened. With support:
 

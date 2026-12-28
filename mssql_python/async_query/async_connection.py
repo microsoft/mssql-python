@@ -167,7 +167,9 @@ class _AsyncConnection:
         creates and closes one driver-owned ``DefaultAzureCredential`` that
         requests that tenant before pool lookup, and its exact token keys the
         pool because Default can resolve to a different identity. Runtimes
-        without that capability reject pooled Default before any I/O.
+        without that capability reject pooled Default before any I/O. Default,
+        pooled or direct, rejects ``managed_identity_principal_id`` with
+        ``InterfaceError`` before the native runtime is loaded.
         ``managed_identity_tenant`` remains a managed-identity-only
         compatibility alias. Tenant inputs cannot be combined. The tenant and
         principal arguments apply only to pooled connections; direct managed
@@ -228,6 +230,16 @@ class _AsyncConnection:
         )
         with translate_py_core_exceptions():
             client_context_dict = build_async_connection_context(connection_str, timeout)
+            if (
+                managed_identity_principal_id is not None
+                and str(client_context_dict.get("authentication", "")).casefold()
+                == "activedirectorydefault"
+            ):
+                raise InterfaceError(
+                    "Async operation failed",
+                    "ActiveDirectoryDefault cannot be combined with "
+                    "managed_identity_principal_id",
+                )
             py_core = load_py_core()
             pooled_system_identity = (
                 pool is not None

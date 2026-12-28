@@ -1820,6 +1820,13 @@ async def test_pooled_token_provider_rejects_invalid_combinations_before_io(
         ("", {"entra_tenant": "tenant/other"}),
         ("", {"managed_identity_tenant": "test-tenant"}),
         ("", {"entra_tenant": "test-tenant", "managed_identity_tenant": "test-tenant"}),
+        (
+            "",
+            {
+                "entra_tenant": "test-tenant",
+                "managed_identity_principal_id": "31111111-2222-3333-4444-555555555555",
+            },
+        ),
         (";UID=11111111-2222-3333-4444-555555555555", {"entra_tenant": "test-tenant"}),
         (";PWD=default-password", {"entra_tenant": "test-tenant"}),
         (";ConnectRetryCount=1", {"entra_tenant": "test-tenant"}),
@@ -1836,6 +1843,7 @@ async def test_pooled_token_provider_rejects_invalid_combinations_before_io(
         "path-tenant",
         "managed-identity-alias",
         "both-tenants",
+        "principal-id",
         "uid",
         "pwd",
         "retry-count",
@@ -1896,6 +1904,39 @@ async def test_pooled_default_rejects_invalid_combinations_before_io(
     finally:
         listener.close()
         await pool.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pooled", (True, False), ids=("pooled", "direct"))
+@pytest.mark.parametrize(
+    "authentication",
+    ("ActiveDirectoryDefault", "activedirectorydefault"),
+    ids=("exact", "casefold"),
+)
+async def test_default_rejects_managed_identity_principal_id_before_native(
+    monkeypatch, pooled, authentication
+):
+    constructed = Mock(side_effect=AssertionError("credential construction reached"))
+    aio = ModuleType("azure.identity.aio")
+    setattr(aio, "DefaultAzureCredential", constructed)
+    monkeypatch.setitem(sys.modules, "azure.identity.aio", aio)
+    load = Mock(side_effect=AssertionError("native runtime loaded"))
+    arguments = {"managed_identity_principal_id": "31111111-2222-3333-4444-555555555555"}
+    if pooled:
+        pool = object.__new__(_AsyncPool)
+        pool._native_pool = FakeNativePool()
+        pool._acquire_timeout = 10.0
+        arguments.update(pool=pool, entra_tenant="test-tenant")
+
+    with patch("mssql_python.async_query.async_connection.load_py_core", load):
+        with pytest.raises(InterfaceError, match="managed_identity_principal_id"):
+            await _AsyncConnection.connect(
+                f"Server=test-server.example.invalid;Authentication={authentication}",
+                **arguments,
+            )
+
+    load.assert_not_called()
+    constructed.assert_not_called()
 
 
 @pytest.mark.asyncio

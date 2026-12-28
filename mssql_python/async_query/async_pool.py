@@ -21,14 +21,14 @@ Scope:
     ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``: it is awaited once per connect,
     including on reuse, and its exact token keys the pool; the driver never
     closes it. ``ActiveDirectoryDefault`` is pooled when the runtime advertises
-    ``_ASYNC_POOL_DEFAULT_VERSION``: it needs ``entra_tenant`` and no UID, PWD
-    or managed identity arguments, and each connect creates one driver-owned
-    ``DefaultAzureCredential`` that requests that tenant before lookup, is
-    closed once its work settles, and keys the pool by its exact token, because
-    Default can resolve to a different identity. Certificate credentials,
-    Trusted_Connection=Yes, other Entra modes and raw access tokens are rejected
-    with ``InterfaceError`` before any I/O. ConnectRetryCount follows the
-    Recovery rules below.
+    ``_ASYNC_POOL_DEFAULT_VERSION``: it needs ``entra_tenant`` and no UID, PWD,
+    ``managed_identity_tenant`` or ``managed_identity_principal_id``, and each
+    connect creates one driver-owned ``DefaultAzureCredential`` that requests
+    that tenant before lookup, is closed once its work settles, and keys the
+    pool by its exact token, because Default can resolve to a different
+    identity. Certificate credentials, Trusted_Connection=Yes, other Entra modes
+    and raw access tokens are rejected with ``InterfaceError`` before any I/O.
+    ConnectRetryCount follows the Recovery rules below.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
     not change sync behavior.
 
