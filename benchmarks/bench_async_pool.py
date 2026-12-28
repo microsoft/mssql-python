@@ -8,6 +8,7 @@ import contextlib
 import datetime
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import random
@@ -336,8 +337,10 @@ async def run_cleanup_matrix(
     The following checkout is timed too, so it includes reset after that state,
     and reports whether the same physical session came back and whether any
     setting or temp table checked by ``SESSION_SQL`` differs from the fresh
-    session's baseline. Setup failures release the connection untimed and
-    re-raise.
+    session's baseline. An untimed warm-up cycle comes first and its return is
+    not checked; a final verification-only checkout checks the last timed
+    close, so every timed close has exactly one timed, checked checkout.
+    Setup failures release the connection untimed and re-raise.
     """
     rows: list[dict[str, Any]] = []
     print(
@@ -360,9 +363,13 @@ async def run_cleanup_matrix(
         previous: tuple[Any, ...] | None = None
         baseline: tuple[Any, ...] | None = None
         try:
-            # One untimed cycle so every timed checkout follows the same state.
-            # Its fresh session supplies the baseline settings.
-            for iteration in range(iterations + 1):
+            # Cycle 0 is an untimed warm-up whose fresh session supplies the
+            # baseline settings; its return is neither timed nor checked.
+            # Cycles 1..iterations each time one close(), and the checkout of
+            # the next cycle checks it, so a final verification-only cycle
+            # checks the last timed close.
+            for iteration in range(iterations + 2):
+                measured_close = 0 < iteration <= iterations
                 started = time.perf_counter()
                 connection = await _AsyncConnection.connect(
                     connection_string, autocommit=autocommit, pool=pool
@@ -375,14 +382,15 @@ async def run_cleanup_matrix(
                     identity, settings = session[:2], session[2:]
                     if baseline is None:
                         baseline = settings
-                    if iteration:
+                    if iteration > 1:
                         checkout_samples.append(checkout_ms)
                         if identity == previous:
                             reused += 1
                             if settings != baseline:
                                 leaks += 1
                     previous = identity
-                    for statement in statements:
+                    # The verification-only cycle leaves the session clean.
+                    for statement in statements if iteration <= iterations else []:
                         # A plain batch: a prepared statement would scope SET
                         # options and temp tables to itself, leaving nothing
                         # for return cleanup or checkout reset to handle.
@@ -407,11 +415,11 @@ async def run_cleanup_matrix(
                 try:
                     await connection.close()
                 except Exception as error:  # pylint: disable=broad-exception-caught
-                    if iteration:
+                    if measured_close:
                         errors[
                             f"{type(error).__name__}: {str(error).split('DDBC Error: ')[-1]}"
                         ] += 1
-                if iteration:
+                if measured_close:
                     close_samples.append((time.perf_counter() - started) * 1000)
         finally:
             await pool.aclose()
@@ -537,16 +545,19 @@ async def run_saturation(
 
     All ``max_size`` slots are borrowed first. Then ``level * max_size``
     waiters start together; holders and waiters each keep a connection for
-    ``hold_ms``, so waiters are served in about ``level`` waves and the last
-    wave waits roughly ``level * hold_ms``. Each level runs with unlimited
-    ``max_waiting`` and with ``max_waiting=bounded_waiting``.
+    ``hold_ms``. With unlimited ``max_waiting`` waiters are served in
+    ``level`` waves; with ``max_waiting=bounded_waiting`` callers beyond that
+    limit get WaitQueueFull at once, so only the admitted waiters form waves.
+    The last admitted wave waits roughly ``waves * hold_ms``. Each level runs
+    with unlimited ``max_waiting`` and with ``max_waiting=bounded_waiting``.
     """
     rows: list[dict[str, Any]] = []
     budget_ms = budgets.acquire * 1000
     print(
         f"{'max_waiting':>11} {'level':>5} {'waiters':>7} {'done':>5} {'timeout':>7} "
         f"{'full':>5} {'other':>5} {'>=50%':>5} {'>=80%':>5} "
-        f"{'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'max ms':>8} {'max/bdg':>7}"
+        f"{'p50 ms':>8} {'p95 ms':>8} {'p99 ms':>8} {'max ms':>8} {'max/bdg':>7} "
+        f"{'exp ms':>8}"
     )
     for max_waiting in (None, bounded_waiting):
         for level in levels:
@@ -588,6 +599,8 @@ async def run_saturation(
                 outcomes["done"] += 1
 
             waiters = level * max_size
+            admitted = waiters if max_waiting is None else min(waiters, max_waiting)
+            waves = math.ceil(admitted / max_size)
             tasks = [asyncio.create_task(waiter()) for _ in range(waiters)]
             await asyncio.sleep(0)
             ready.set()
@@ -610,14 +623,17 @@ async def run_saturation(
                 "max_budget_share": budget_share(max(waits), budgets.acquire) if waits else None,
                 "queue_full_rejection": summarize(rejections),
                 "acquire_timeout_raised": summarize(timeouts),
-                "expected_last_wave_ms": level * hold_ms,
+                "admitted_waiters": admitted,
+                "expected_waves": waves,
+                "expected_last_wave_ms": waves * hold_ms,
             }
             rows.append(row)
             share = f"{row['max_budget_share']:7.4f}" if waits else f"{'-':>7}"
             print(
                 f"{str(max_waiting):>11} {level:5d} {waiters:7d} {outcomes['done']:5d} "
                 f"{outcomes['timeout']:7d} {outcomes['full']:5d} {outcomes['other']:5d} "
-                f"{near_half:5d} {near_80:5d} {stats_text(waits)} {share}"
+                f"{near_half:5d} {near_80:5d} {stats_text(waits)} {share} "
+                f"{row['expected_last_wave_ms']:8.0f}"
             )
             if timeouts:
                 print(
@@ -666,15 +682,31 @@ def collect_environment(connection_string: str) -> dict[str, Any]:
         try:
             cursor.execute(
                 "SELECT h.host_platform, h.host_distribution, h.host_release, "
-                "h.host_architecture, s.cpu_count, s.physical_memory_kb / 1024 "
+                "s.cpu_count, s.physical_memory_kb / 1024 "
                 "FROM sys.dm_os_host_info AS h CROSS JOIN sys.dm_os_sys_info AS s"
             )
             row = cursor.fetchone()
-            environment["server_host"] = f"{row[0]} {row[1]} {row[2]} {row[3]}"
-            environment["server_cpus"] = row[4]
-            environment["server_memory_mb"] = row[5]
-        except Exception:  # pylint: disable=broad-exception-caught
+            environment["server_host"] = f"{row[0]} {row[1]} {row[2]}"
+            environment["server_cpus"] = row[3]
+            environment["server_memory_mb"] = row[4]
+        except Exception as error:  # pylint: disable=broad-exception-caught
             environment["server_host"] = "unavailable"
+            print(f"warning: server host metadata query failed: {error}", file=sys.stderr)
+        try:
+            # host_architecture is not in every documented sys.dm_os_host_info
+            # schema, so read it only where this server exposes it.
+            cursor.execute(
+                "SELECT 1 FROM sys.all_columns WHERE object_id = "
+                "OBJECT_ID('sys.dm_os_host_info') AND name = 'host_architecture'"
+            )
+            if cursor.fetchone():
+                cursor.execute("SELECT host_architecture FROM sys.dm_os_host_info")
+                environment["server_architecture"] = cursor.fetchone()[0]
+            else:
+                environment["server_architecture"] = "not reported"
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            environment["server_architecture"] = "unavailable"
+            print(f"warning: server architecture query failed: {error}", file=sys.stderr)
     finally:
         connection.close()
     return environment
@@ -690,6 +722,7 @@ def print_environment(environment: dict[str, Any]) -> None:
     print(f"server={environment['server']}")
     print(
         f"server_host={environment['server_host']} "
+        f"server_architecture={environment.get('server_architecture')} "
         f"server_cpus={environment.get('server_cpus')} "
         f"server_memory_mb={environment.get('server_memory_mb')}"
     )
@@ -783,7 +816,11 @@ def main() -> None:
         parser.error("shutdown-borrowed must be in (0, 1]")
     if min(args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout) <= 0:
         parser.error("timeouts must be positive")
-    bounded_waiting = args.saturation_max_waiting or args.max_size
+    if args.saturation_max_waiting is not None and args.saturation_max_waiting <= 0:
+        parser.error("saturation-max-waiting must be positive")
+    bounded_waiting = (
+        args.max_size if args.saturation_max_waiting is None else args.saturation_max_waiting
+    )
     budgets = Budgets(args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout)
 
     connection_string = os.environ.get("DB_CONNECTION_STRING")
