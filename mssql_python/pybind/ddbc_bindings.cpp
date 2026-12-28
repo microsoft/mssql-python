@@ -5260,7 +5260,7 @@ static SQLRETURN GetRowData(
                                 row.append(text ? text
                                                 : batchText
                                                       ? steal(FetchText::decode_batch_utf16_native(
-                                                            textData, textSize))
+                                                            dataBuffer.data(), numCharsInData))
                                                       : FetchText::from_utf16_native(textData,
                                                                                      textSize));
                                 LOG("SQLGetData: Appended NVARCHAR string "
