@@ -9,6 +9,13 @@ from ..helpers import _resolve_app_name, connstr_to_pycore_params
 
 def build_async_connection_context(connection_str: str, timeout: int) -> dict[str, Any]:
     """Parse and validate a public connection string for py-core."""
+    return async_connection_context_from_params(
+        parse_async_connection_string(connection_str, timeout), timeout
+    )
+
+
+def parse_async_connection_string(connection_str: str, timeout: int) -> dict[str, str]:
+    """Validate the connect arguments and parse a public connection string."""
     if not isinstance(connection_str, str):
         raise TypeError("connection_str must be a string")
     if "\x00" in connection_str:
@@ -25,7 +32,11 @@ def build_async_connection_context(connection_str: str, timeout: int) -> dict[st
     params = parser._parse(connection_str)
     if not any(params.get(key) for key in ("server", "addr", "address")):
         raise ValueError("SERVER parameter is required in connection string")
+    return params
 
+
+def async_connection_context_from_params(params: dict[str, str], timeout: int) -> dict[str, Any]:
+    """Validate parsed connection parameters and translate them for py-core."""
     authentication = params.get("authentication", "").strip()
     if authentication and authentication.lower() not in {
         "sqlpassword",

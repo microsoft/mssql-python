@@ -425,6 +425,14 @@ async def test_pooled_trusted_connection_fails_closed_off_windows_and_linux(plat
         (";Authentication=SqlPassword;UID=user;PWD=placeholder", {}, "Authentication"),
         (";Authentication=ActiveDirectoryMSI", {}, "Authentication"),
         (";Authentication=ActiveDirectoryDefault", {}, "Authentication"),
+        (";Authentication=ActiveDirectoryPassword;UID=user;PWD=pass", {}, "Authentication"),
+        (";Authentication=ActiveDirectoryIntegrated", {}, "Authentication"),
+        (";Authentication=ActiveDirectoryInteractive", {}, "Authentication"),
+        (
+            ";Authentication=ActiveDirectoryIntegrated",
+            {"token_provider": "provider"},
+            "Authentication, token_provider",
+        ),
         (
             ";Authentication=ActiveDirectoryServicePrincipal;UID=client;PWD=placeholder",
             {"entra_tenant": "test-tenant"},
@@ -452,6 +460,10 @@ async def test_pooled_trusted_connection_fails_closed_off_windows_and_linux(plat
         "sql-password-mode",
         "managed-identity",
         "default",
+        "unsupported-password-mode",
+        "unsupported-integrated-mode",
+        "unsupported-interactive-mode",
+        "unsupported-mode-with-token-provider",
         "service-principal-with-tenant",
         "token-provider",
         "entra-tenant",
@@ -479,6 +491,34 @@ async def test_pooled_trusted_connection_rejects_invalid_combinations_before_nat
                 f"Server=localhost;Trusted_Connection=Yes{options}",
                 pool=_unconnected_pool(),
                 **arguments,
+            )
+
+    native_connect.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", _SUPPORTED_INTEGRATED_PLATFORMS)
+@pytest.mark.parametrize(
+    ("options", "pooled"),
+    (
+        ("Trusted_Connection=Yes;Authentication=ActiveDirectoryPassword", False),
+        ("Trusted_Connection=Yes;Authentication=ActiveDirectoryIntegrated", False),
+        ("Trusted_Connection=No;Authentication=ActiveDirectoryIntegrated", True),
+        ("Authentication=ActiveDirectoryPassword", True),
+    ),
+    ids=("direct-trusted-password", "direct-trusted-integrated", "pooled-untrusted", "pooled"),
+)
+async def test_unsupported_authentication_modes_keep_not_supported_error_outside_pooled_trusted(
+    options, pooled, platform
+):
+    backend, native_connect = _integrated_backend()
+    loader, system = _integrated_environment(backend, platform)
+
+    with loader, system:
+        with pytest.raises(NotSupportedError, match="is not supported for async queries"):
+            await _AsyncConnection.connect(
+                f"Server=test-server.example.invalid;{options}",
+                pool=_unconnected_pool() if pooled else None,
             )
 
     native_connect.assert_not_called()

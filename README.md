@@ -281,9 +281,10 @@ authentication (`_ASYNC_POOL_INTEGRATED_VERSION`), on Windows and Linux only:
   the Windows identity, the principal or the credential cache selects a
   different pooled session and never reuses one logged in as someone else
 - a Windows thread that impersonates another identity is rejected
-- it cannot be combined with `Authentication`, `token_provider`, `entra_tenant`,
-  `managed_identity_tenant` or `managed_identity_principal_id`; `UID` and `PWD`
-  are ignored, as they are for a direct trusted connection
+- it cannot be combined with any `Authentication` value, `token_provider`,
+  `entra_tenant`, `managed_identity_tenant` or `managed_identity_principal_id`,
+  including authentication modes async connections do not support; `UID` and
+  `PWD` are ignored, as they are for a direct trusted connection
 
 Without that native capability, and on macOS or any other platform, pooled
 `Trusted_Connection=Yes` raises `InterfaceError` before any native call. Direct,

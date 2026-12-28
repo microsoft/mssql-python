@@ -21,7 +21,10 @@ if TYPE_CHECKING:
 
 from ..logging import logger
 from ._native import load_py_core
-from ._connection_context import build_async_connection_context
+from ._connection_context import (
+    async_connection_context_from_params,
+    parse_async_connection_string,
+)
 from .async_cursor import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
 from .exception_translator import (
     DataError,
@@ -105,7 +108,7 @@ def _require_pooled_integrated(
     conflicts = [
         name
         for name, supplied in (
-            ("Authentication", bool(context.get("authentication"))),
+            ("Authentication", bool(str(context.get("authentication") or "").strip())),
             ("token_provider", token_provider is not None),
             ("entra_tenant", entra_tenant is not None),
             ("managed_identity_tenant", managed_identity_tenant is not None),
@@ -228,10 +231,12 @@ class _AsyncConnection:
         Kerberos principal and credential cache at connect time; each pooled
         login is bound to that identity, so switching the cache or identity
         selects a different pooled session. A Windows thread that impersonates
-        another identity is rejected. It cannot be combined with
-        Authentication, ``token_provider``, ``entra_tenant``,
-        ``managed_identity_tenant`` or ``managed_identity_principal_id``; UID
-        and PWD are ignored, as for a direct trusted connection. Without the native capability, on macOS and on
+        another identity is rejected. It cannot be combined with any
+        Authentication value, ``token_provider``, ``entra_tenant``,
+        ``managed_identity_tenant`` or ``managed_identity_principal_id``; this
+        ``InterfaceError`` precedes the ``NotSupportedError`` that an
+        unsupported Authentication mode raises elsewhere. UID and PWD are
+        ignored, as for a direct trusted connection. Without the native capability, on macOS and on
         other platforms, pooled ``Trusted_Connection=Yes`` raises
         ``InterfaceError`` before any native call. Direct trusted connections
         are unaffected.
@@ -284,17 +289,20 @@ class _AsyncConnection:
             ),
         )
         with translate_py_core_exceptions():
-            client_context_dict = build_async_connection_context(connection_str, timeout)
-            py_core = load_py_core()
-            if pool is not None and _is_trusted_connection(client_context_dict):
+            params = parse_async_connection_string(connection_str, timeout)
+            # Pooled integrated conflicts, including Authentication modes the
+            # context builder would reject as unsupported, raise InterfaceError.
+            if pool is not None and _is_trusted_connection(params):
                 _require_pooled_integrated(
-                    py_core,
-                    client_context_dict,
+                    load_py_core(),
+                    params,
                     token_provider=token_provider,
                     entra_tenant=entra_tenant,
                     managed_identity_tenant=managed_identity_tenant,
                     managed_identity_principal_id=managed_identity_principal_id,
                 )
+            client_context_dict = async_connection_context_from_params(params, timeout)
+            py_core = load_py_core()
             pooled_system_identity = (
                 pool is not None
                 and str(client_context_dict.get("authentication", "")).casefold()

@@ -25,13 +25,13 @@ Scope:
     the login uses the calling thread's Windows identity or the default
     Kerberos principal and credential cache at connect time, and each pooled
     login is bound to that identity. A Windows thread that impersonates
-    another identity is rejected. It cannot be combined with Authentication,
-    ``token_provider``, ``entra_tenant``, ``managed_identity_tenant`` or
+    another identity is rejected. It cannot be combined with any Authentication
+    value, ``token_provider``, ``entra_tenant``, ``managed_identity_tenant`` or
     ``managed_identity_principal_id``; without the native capability, on macOS
     and on other platforms, pooled Trusted_Connection=Yes raises
-    ``InterfaceError`` before any native call. Certificate credentials, other Entra modes and raw
-    access tokens are rejected with ``InterfaceError`` before any I/O.
-    ConnectRetryCount follows the Recovery rules below.
+    ``InterfaceError`` before any native call. Certificate credentials, other
+    Entra modes and raw access tokens are rejected with ``InterfaceError``
+    before any I/O. ConnectRetryCount follows the Recovery rules below.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool
     does not change sync behavior.
 
