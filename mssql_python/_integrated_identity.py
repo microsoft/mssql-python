@@ -1,0 +1,157 @@
+"""Read the OS identity used by integrated authentication, for pool keying.
+
+Integrated logins (``Trusted_Connection=Yes``) authenticate as the calling
+thread's Windows identity or the default Kerberos credential cache, not as
+anything in the connection string. The pool key must therefore include that
+identity, or two identities using one connection string share pooled sessions.
+The returned value is a hash, so SIDs, principals and cache paths never appear
+in the pool key or in logs.
+"""
+
+import ctypes
+import ctypes.util
+import hashlib
+import sys
+from typing import Optional
+
+
+def integrated_identity_key() -> Optional[str]:
+    """Return a hashed identity for the current integrated login, or None."""
+    try:
+        identity = _windows_identity() if sys.platform == "win32" else _kerberos_identity()
+    except Exception:  # pylint: disable=broad-exception-caught
+        identity = None
+    if not identity:
+        return None
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _load_krb5() -> Optional[ctypes.CDLL]:
+    for name in (ctypes.util.find_library("krb5"), "libkrb5.so.3", "libkrb5.dylib"):
+        if not name:
+            continue
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            continue
+    return None
+
+
+def _kerberos_identity() -> Optional[str]:
+    """Default credential cache principal and full name, as GSSAPI would use them."""
+    lib = _load_krb5()
+    if lib is None:
+        return None
+    for func in (
+        "krb5_init_context",
+        "krb5_cc_default",
+        "krb5_cc_get_full_name",
+        "krb5_cc_get_principal",
+        "krb5_unparse_name",
+    ):
+        getattr(lib, func).restype = ctypes.c_int32
+
+    context = ctypes.c_void_p()
+    if lib.krb5_init_context(ctypes.byref(context)) != 0:
+        return None
+    cache = ctypes.c_void_p()
+    principal = ctypes.c_void_p()
+    try:
+        if lib.krb5_cc_default(context, ctypes.byref(cache)) != 0:
+            return None
+        full_name = ctypes.c_char_p()
+        if lib.krb5_cc_get_full_name(context, cache, ctypes.byref(full_name)) != 0:
+            return None
+        try:
+            cache_name = full_name.value
+        finally:
+            lib.krb5_free_string(context, full_name)
+        if lib.krb5_cc_get_principal(context, cache, ctypes.byref(principal)) != 0:
+            return None
+        unparsed = ctypes.c_char_p()
+        if lib.krb5_unparse_name(context, principal, ctypes.byref(unparsed)) != 0:
+            return None
+        try:
+            principal_name = unparsed.value
+        finally:
+            lib.krb5_free_unparsed_name(context, unparsed)
+        if not cache_name or not principal_name:
+            return None
+        return "krb:" + principal_name.decode("utf-8") + "\x00" + cache_name.decode("utf-8")
+    finally:
+        if principal.value:
+            lib.krb5_free_principal(context, principal)
+        if cache.value:
+            lib.krb5_cc_close(context, cache)
+        lib.krb5_free_context(context)
+
+
+def _windows_identity() -> Optional[str]:
+    """User SID and logon session of the thread token, or the process token."""
+    from ctypes import wintypes  # pylint: disable=import-outside-toplevel
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    token_query = 0x0008
+    token_user, token_statistics = 1, 10
+
+    advapi32.OpenThreadToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.BOOL,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    kernel32.GetCurrentThread.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenThreadToken(
+        kernel32.GetCurrentThread(), token_query, True, ctypes.byref(token)
+    ):
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
+        ):
+            return None
+    try:
+        size = wintypes.DWORD()
+        advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
+        if not size.value:
+            return None
+        user = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(token, token_user, user, size, ctypes.byref(size)):
+            return None
+        sid_pointer = ctypes.cast(user, ctypes.POINTER(ctypes.c_void_p))[0]
+        sid_text = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid_pointer, ctypes.byref(sid_text)):
+            return None
+        try:
+            sid = sid_text.value
+        finally:
+            kernel32.LocalFree(sid_text)
+
+        # TOKEN_STATISTICS starts with TokenId (LUID) then AuthenticationId (LUID).
+        statistics = ctypes.create_string_buffer(64)
+        if not advapi32.GetTokenInformation(
+            token, token_statistics, statistics, 64, ctypes.byref(size)
+        ):
+            return None
+        logon_session = int.from_bytes(statistics.raw[8:16], "little")
+        return f"win:{sid}\x00{logon_session:x}"
+    finally:
+        kernel32.CloseHandle(token)
