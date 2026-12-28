@@ -311,6 +311,7 @@ async def test_entra_tenant_rejects_older_native_before_raw_type_error():
 
 _NO_MARKER = object()
 _SUPPORTED_INTEGRATED_PLATFORMS = ("linux", "win32")
+_SYSTEM_PRINCIPAL_ID = "31111111-2222-3333-4444-555555555555"
 
 
 def _integrated_backend(version=1):
@@ -433,6 +434,19 @@ async def test_pooled_trusted_connection_fails_closed_off_windows_and_linux(plat
         ("", {"entra_tenant": "test-tenant"}, "entra_tenant"),
         ("", {"entra_tenant": ""}, "entra_tenant"),
         ("", {"managed_identity_tenant": "test-tenant"}, "managed_identity_tenant"),
+        (
+            "",
+            {"managed_identity_principal_id": _SYSTEM_PRINCIPAL_ID},
+            "managed_identity_principal_id",
+        ),
+        (
+            ";Authentication=ActiveDirectoryMSI",
+            {
+                "managed_identity_tenant": "test-tenant",
+                "managed_identity_principal_id": _SYSTEM_PRINCIPAL_ID,
+            },
+            "Authentication, managed_identity_tenant, managed_identity_principal_id",
+        ),
     ),
     ids=(
         "sql-password-mode",
@@ -443,6 +457,8 @@ async def test_pooled_trusted_connection_fails_closed_off_windows_and_linux(plat
         "entra-tenant",
         "empty-entra-tenant",
         "managed-identity-tenant",
+        "managed-identity-principal-id",
+        "system-assigned-identity",
     ),
 )
 async def test_pooled_trusted_connection_rejects_invalid_combinations_before_native(

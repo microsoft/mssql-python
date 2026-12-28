@@ -90,6 +90,7 @@ def _require_pooled_integrated(
     token_provider: object,
     entra_tenant: str | None,
     managed_identity_tenant: str | None,
+    managed_identity_principal_id: str | None,
 ) -> None:
     """Reject pooled Trusted_Connection=Yes before any native call when unusable."""
     version = getattr(py_core, "_ASYNC_POOL_INTEGRATED_VERSION", None)
@@ -108,6 +109,7 @@ def _require_pooled_integrated(
             ("token_provider", token_provider is not None),
             ("entra_tenant", entra_tenant is not None),
             ("managed_identity_tenant", managed_identity_tenant is not None),
+            ("managed_identity_principal_id", managed_identity_principal_id is not None),
         )
         if supplied
     ]
@@ -227,9 +229,9 @@ class _AsyncConnection:
         login is bound to that identity, so switching the cache or identity
         selects a different pooled session. A Windows thread that impersonates
         another identity is rejected. It cannot be combined with
-        Authentication, ``token_provider``, ``entra_tenant`` or
-        ``managed_identity_tenant``; UID and PWD are ignored, as for a direct
-        trusted connection. Without the native capability, on macOS and on
+        Authentication, ``token_provider``, ``entra_tenant``,
+        ``managed_identity_tenant`` or ``managed_identity_principal_id``; UID
+        and PWD are ignored, as for a direct trusted connection. Without the native capability, on macOS and on
         other platforms, pooled ``Trusted_Connection=Yes`` raises
         ``InterfaceError`` before any native call. Direct trusted connections
         are unaffected.
@@ -291,6 +293,7 @@ class _AsyncConnection:
                     token_provider=token_provider,
                     entra_tenant=entra_tenant,
                     managed_identity_tenant=managed_identity_tenant,
+                    managed_identity_principal_id=managed_identity_principal_id,
                 )
             pooled_system_identity = (
                 pool is not None
