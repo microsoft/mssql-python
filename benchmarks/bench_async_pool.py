@@ -814,8 +814,9 @@ def main() -> None:
         parser.error(f"unread rows and txn rows must be at most {ROWSET_CAPACITY}")
     if not 0 < args.shutdown_borrowed <= 1:
         parser.error("shutdown-borrowed must be in (0, 1]")
-    if min(args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout) <= 0:
-        parser.error("timeouts must be positive")
+    timeouts = (args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout)
+    if not all(math.isfinite(timeout) and timeout > 0 for timeout in timeouts):
+        parser.error("timeouts must be finite and positive")
     holds = (args.hold_ms, args.shutdown_hold_ms, args.saturation_hold_ms)
     if not all(math.isfinite(hold) and hold >= 0 for hold in holds):
         parser.error("hold durations must be finite and nonnegative")
