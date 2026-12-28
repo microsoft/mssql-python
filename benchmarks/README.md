@@ -26,7 +26,7 @@ latency. Contended samples time the pooled `connect()`, so they include queueing
 and checkout reset; the timer stops before the borrower's own return cleanup.
 
 ```bash
-DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;******;Encrypt=no" \
+DB_CONNECTION_STRING="Server=localhost;Database=master;UID=sa;PWD=YourStrongPassword123!;Encrypt=no" \
   python benchmarks/bench_async_pool.py \
   --iterations 100 --concurrency 100 --max-size 10
 ```

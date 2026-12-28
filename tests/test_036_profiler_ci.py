@@ -103,7 +103,7 @@ def report():
                 name: dict(
                     wall_ms=10 * scale,
                     work="Rows: 100",
-                    cpp={} if name == "row_to_dict" else {"ddbc::query": counter},
+                    cpp={} if name in reporting.NO_NATIVE_PHASES else {"ddbc::query": counter},
                     py={},
                 )
                 for name in reporting.CASES
@@ -874,9 +874,13 @@ def test_checkout_is_safe_and_compatible_with_python_310(tmp_path, monkeypatch, 
 def test_report_cases_match_the_executed_workload_registry():
     _, workloads = controller.load_suite()
     assert tuple(workloads.registry()) == reporting.CASES
-    assert len(reporting.CASES) == 40
+    assert len(reporting.CASES) == 41
     assert reporting.CASES[-1] == "row_to_dict"
     assert workloads.registry()["row_to_dict"] == (workloads.row_to_dict, True)
+    assert workloads.registry()["async_pool_checkout"] == (
+        workloads.async_pool_checkout,
+        False,
+    )
     assert workloads.registry()["scalar_fetchval"] == (workloads.scalar_fetchval, True)
     assert workloads.registry()["fetchmany_one_text"] == (workloads.fetchmany_one_text, True)
     assert workloads.registry()["output_converter_fetchall"] == (
@@ -1073,6 +1077,61 @@ def test_output_converter_workload_boundaries_and_report(monkeypatch, report, ba
         f"| {reporting.TASK_NAMES[name]} | 10.000 ms | 7.000 ms | "
         "-30.0% | 5/5 beyond 20% | large improvement |" in reporting.render([report], "c" * 40, 42)
     )
+
+
+def test_async_pool_checkout_times_only_warm_pool_hits(monkeypatch):
+    events = []
+    context = MagicMock()
+    context.enable.side_effect = lambda: events.append("enable")
+    context.collect.side_effect = lambda: events.append("collect") or ({}, {})
+    context.disable.side_effect = lambda: events.append("disable")
+    readings = iter((1.0, 1.25))
+
+    class Pool:
+        def __init__(self, **config):
+            events.append(("pool", config))
+
+        async def aclose(self):
+            events.append("aclose")
+
+    class Connection:
+        @classmethod
+        async def connect(cls, connection_string, *, autocommit, pool):
+            assert connection_string == "Server=test-server.example.invalid"
+            assert autocommit is True and isinstance(pool, Pool)
+            events.append("connect")
+            return cls()
+
+        async def close(self):
+            events.append("close")
+
+    def clock():
+        events.append("clock")
+        return next(readings)
+
+    monkeypatch.setenv("DB_CONNECTION_STRING", "Server=test-server.example.invalid")
+    monkeypatch.setattr("mssql_python.async_query._AsyncPool", Pool)
+    monkeypatch.setattr("mssql_python.async_query._AsyncConnection", Connection)
+    monkeypatch.setattr(benchmark_workloads.time, "perf_counter", clock)
+
+    result = benchmark_workloads.async_pool_checkout(None, context)
+
+    pool_config = dict(acquire_timeout=30, cleanup_timeout=30, shutdown_timeout=30, max_size=1)
+    assert events == [
+        ("pool", pool_config),
+        "connect",
+        "close",
+        "enable",
+        "clock",
+        *["connect", "close"] * 100,
+        "clock",
+        "collect",
+        "disable",
+        "aclose",
+    ]
+    assert result["wall_ms"] == pytest.approx(250)
+    assert result["detail"] == "Checkouts: 100; max_size: 1; mode: warm"
+    assert result["cpp"] == result["py"] == {}
 
 
 def test_row_to_dict_workload_times_only_warm_conversion(monkeypatch, report):
