@@ -73,8 +73,9 @@ The remaining scenarios are also opt-in:
   Generated rowsets do not depend on catalog size and their row counts are
   verified before timing. Each state runs `--cleanup-iterations` times and
   reports p50/p95/p99/max, the p99 and max share of `cleanup_timeout`, the
-  checkout that follows (reset after that state), how often the same physical
-  session came back, whether any of those settings or temp tables differed
+  checkout that follows each timed close (reset after that state; an untimed
+  warm-up return is excluded and a final verification-only checkout checks
+  the last timed close), how often the same physical session came back, whether any of those settings or temp tables differed
   from a fresh session's values after reset, and any `close()` errors (a
   cleanup that overruns `cleanup_timeout` raises and discards the session).
 - `--shutdown-matrix` times `aclose()` with K pooled connections
@@ -86,11 +87,13 @@ The remaining scenarios are also opt-in:
   `ShutdownTimeout` (after which the scenario calls `aclose()` again).
 - `--saturation` borrows all `--max-size` slots, then starts
   `--saturation-levels` waiters per slot. Holders and waiters keep their
-  connection for `--saturation-hold-ms`, so the last wave waits about
-  `level * hold`. Rows report completions, `AcquireTimeout` and `WaitQueueFull`
-  counts, waits at or above 50% and 80% of `acquire_timeout`, and the wait
-  distribution, with unlimited `max_waiting` and then bounded at
-  `--saturation-max-waiting` (default `--max-size`).
+  connection for `--saturation-hold-ms`, so the last admitted wave waits about
+  `waves * hold`, where `waves` is `level` with unlimited `max_waiting` and
+  covers only the admitted waiters when it is bounded. Rows report
+  completions, `AcquireTimeout` and `WaitQueueFull` counts, waits at or above
+  50% and 80% of `acquire_timeout`, the wait distribution and the expected
+  last-wave wait, with unlimited `max_waiting` and then bounded at
+  `--saturation-max-waiting` (a positive integer; default `--max-size`).
 
 ```bash
 python benchmarks/bench_async_pool.py --iterations 200 --max-size 10 \
@@ -99,6 +102,10 @@ python benchmarks/bench_async_pool.py --iterations 200 --max-size 10 \
   --saturation --saturation-levels 1,2,4 --saturation-hold-ms 500 \
   --json async-pool.json
 ```
+
+The environment banner includes the server host OS, CPU count and memory; if
+that metadata query fails (for example without server state permission) the
+benchmark prints a warning and records the host as `unavailable`.
 
 `--json PATH` writes the environment banner fields, the command line, all
 arguments and every scenario's summary to one file. Recorded runs live in
