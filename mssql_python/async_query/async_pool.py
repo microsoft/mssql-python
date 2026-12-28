@@ -6,26 +6,57 @@ cleanup and the canonical pool key; this module only binds that pool to the
 Python connection-string API.
 
 Scope:
-    SQL-password authentication, explicit user-assigned managed identity and
-    client-secret service principal authentication are pooled. Entra modes need
-    a trusted concrete tenant passed as ``entra_tenant``; the server's authority
-    must match it before credential construction. ``managed_identity_tenant``
-    remains a managed-identity-only compatibility alias. Each physical login
-    acquires its own token. A caller-owned async ``token_provider`` is pooled
-    when the native runtime advertises ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``:
-    it is awaited once per connect, including on reuse, and its exact token keys
-    the pool; the driver never closes it. A raw token in
-    ``attrs_before[SQL_COPT_SS_ACCESS_TOKEN]`` is pooled when the native
-    runtime advertises ``_ASYNC_POOL_RAW_TOKEN_VERSION``: its exact token keys
-    the pool with unknown expiry and is never refreshed. Exact tokens with the
-    same options share one rotation family, so admitting a different token
-    retires the idle sessions of earlier tokens. Certificate credentials,
-    Trusted_Connection=Yes, other Entra modes (including system-assigned managed
-    identity) and a nonzero ConnectRetryCount are rejected with
-    ``InterfaceError`` before any I/O. Pooled connections have transparent
-    session recovery disabled; an omitted ConnectRetryCount is treated as zero.
+    SQL-password authentication, managed identity and client-secret service
+    principal authentication are pooled. Entra modes need a trusted concrete
+    tenant passed as ``entra_tenant``; ``managed_identity_tenant`` remains a
+    managed-identity-only compatibility alias. Managed identity needs
+    ``Authentication=ActiveDirectoryMSI``. Omit ``UID`` for system-assigned
+    identity and pass its trusted current ARM ``principalId`` as
+    ``managed_identity_principal_id``; set ``UID`` to the client ID for
+    user-assigned identity. Pooled system-assigned identity is qualified only
+    on Linux so far and fails closed with ``InterfaceError`` elsewhere. The
+    server's authority must match the tenant before credential construction,
+    and each physical login acquires its own token. A caller-owned async
+    ``token_provider`` is pooled when the native runtime advertises
+    ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``: it is awaited once per connect,
+    including on reuse, and its exact token keys the pool; the driver never
+    closes it. A raw token in ``attrs_before[SQL_COPT_SS_ACCESS_TOKEN]`` is
+    pooled when the native runtime advertises ``_ASYNC_POOL_RAW_TOKEN_VERSION``:
+    its exact token keys the pool with unknown expiry and is never refreshed.
+    Exact tokens with the same options share one rotation family, so admitting
+    a different token retires the idle sessions of earlier tokens. Certificate
+    credentials, Trusted_Connection=Yes and other Entra modes are rejected with
+    ``InterfaceError`` before any I/O. ConnectRetryCount follows the Recovery
+    rules below.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
     not change sync behavior.
+
+Recovery:
+    With a native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION``, a borrowed
+    connection recovers transparently from a broken session, like a direct async
+    connection. ConnectRetryCount (0-255, default 1; zero disables recovery) is
+    the total number of reconnection attempts, ConnectRetryInterval (1-60
+    seconds, default 10) the wait between them. Connection-string parsing
+    rejects other values with ``ValueError`` before the native runtime or any
+    I/O, as for direct connections. Recovery happens only before a request is
+    sent, and never inside an open transaction or with unread results. It keeps
+    the connection's pool slot, may change the server session (and SPID) and
+    prepares statements again. A request that may have reached the server is
+    never replayed: its error is raised instead. When recovery fails, is refused
+    or is interrupted, the connection becomes unusable (``InterfaceError``) and
+    ``close()`` discards it, releasing its slot. The query timeout covers
+    recovery and execution together, and cancellation stops recovery and raises
+    ``CancelledError``. Managed identity and service principal recovery acquire
+    their token through a new credential on the caller's event loop, so a
+    service principal's client secret is retained for the borrow while recovery
+    is enabled; ConnectRetryCount=0 keeps it only for the connect call. A pooled
+    ``token_provider`` connection is not recovered: an omitted ConnectRetryCount
+    is treated as zero and a nonzero one is rejected with ``InterfaceError``
+    before the provider is awaited or any I/O. A pooled raw token is not
+    recovered either: a nonzero ConnectRetryCount is rejected with
+    ``InterfaceError`` before any I/O. Pooling runtimes without
+    ``_ASYNC_POOL_RECOVERY_VERSION`` reject a nonzero ConnectRetryCount and
+    treat an omitted one as zero.
 
 Ownership:
     Create the pool inside a running event loop. It is bound to that loop and to
@@ -46,13 +77,13 @@ Configuration:
 
 Keys:
     Connections are reused only between requests whose effective settings
-    match: endpoint, database, SQL login and password, Entra tenant, auth mode,
-    normalized client ID and credential fingerprint, or exact provider or raw
-    token, application name and intent, TLS and certificate settings, packet
-    size, keep-alive, IP preference, login timeout and recovery settings.
-    Rotating a client secret, provider token or raw token selects a different
-    physical session. Autocommit and ``isolation_level`` are reapplied to each
-    checkout and do not partition.
+    match: endpoint, database, SQL login and password or Entra tenant, auth
+    mode, normalized client ID, system-assigned principal ID and credential
+    fingerprint, or exact provider or raw token, application name and intent,
+    TLS and certificate settings, packet size, keep-alive, IP preference, login
+    timeout and recovery settings. Rotating a client secret, provider token or
+    raw token selects a different physical session. Autocommit and
+    ``isolation_level`` are reapplied to each checkout and do not partition.
 
 Connect:
     ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for
