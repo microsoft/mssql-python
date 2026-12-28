@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 import gc
 import itertools
+import logging
 import os
 import re
 import socket
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 import pytest
 
+import mssql_python.logging as driver_logging
 from mssql_python import (
     DatabaseError,
     Error,
@@ -2401,6 +2403,46 @@ def _token_struct(token):
     return len(payload).to_bytes(4, "little") + payload
 
 
+# Mirrors test_008's helper; importing that module would apply its module-level skips here.
+def _rendered_chain(error):
+    """Renders every exception reachable from `error`, including suppressed contexts."""
+    rendered, pending, seen = [], [error], set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        rendered.extend(traceback.format_exception(current))
+        rendered.append(repr(current))
+        rendered.extend(map(repr, current.args))
+        rendered.extend(getattr(current, "__notes__", ()))
+        pending.extend((current.__cause__, current.__context__))
+    return "".join(rendered)
+
+
+def _supplied_token_forms(structure):
+    """Every rendering of the supplied token or its encoded structure a leak could carry."""
+    forms = {_RAW_TOKEN, repr(_RAW_TOKEN)}
+    data = bytes(structure)
+    if data:
+        forms.update((repr(data), repr(bytearray(data)), data.decode("latin-1")))
+    # Short hex strings ("0200") could match unrelated text such as line numbers.
+    if len(data) >= 8:
+        forms.add(data.hex())
+    return forms
+
+
+@pytest.fixture
+def driver_log(caplog, monkeypatch):
+    monkeypatch.setattr(driver_logging.logger, "_cached_level", logging.DEBUG)
+    with caplog.at_level(logging.DEBUG, logger="mssql_python"):
+        driver_logging.logger.addHandler(caplog.handler)
+        try:
+            yield caplog
+        finally:
+            driver_logging.logger.removeHandler(caplog.handler)
+
+
 def _native_pools_raw_token():
     try:
         version = getattr(load_py_core(), "_ASYNC_POOL_RAW_TOKEN_VERSION", None)
@@ -2481,7 +2523,9 @@ async def test_connect_forwards_only_the_decoded_token():
     ),
 )
 @pytest.mark.asyncio
-async def test_malformed_access_token_structure_is_operational_error_before_io(structure):
+async def test_malformed_access_token_structure_is_operational_error_before_io(
+    structure, driver_log
+):
     native_connect, backend = _capturing_backend()
     with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
         with pytest.raises(OperationalError) as caught:
@@ -2491,7 +2535,11 @@ async def test_malformed_access_token_structure_is_operational_error_before_io(s
     native_connect.assert_not_called()
     assert "SQL_COPT_SS_ACCESS_TOKEN" in str(caught.value)
     assert caught.value.__context__ is None and caught.value.__cause__ is None
-    assert _RAW_TOKEN not in "".join(traceback.format_exception(caught.value))
+    rendered = _rendered_chain(caught.value)
+    assert "AsyncConnection.connect: starting" in driver_log.text
+    for form in _supplied_token_forms(structure):
+        assert form not in rendered
+        assert form not in driver_log.text
 
 
 @pytest.mark.parametrize(
