@@ -101,7 +101,7 @@ def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
         }
     ]
     consumers = [job for job in jobs if job is not selector]
-    assert len(consumers) == 14
+    assert len(consumers) == 15
     for job in consumers:
         assert job["dependsOn"] == "SelectRsRuntime", job["job"]
         assert job["variables"][VERSION_ENV] == (
@@ -160,11 +160,11 @@ def test_official_entry_points_keep_stable_defaults_without_nightly_resolution()
 
 def test_arm64_pr_runtime_matches_the_selected_abi_floor():
     pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
-    job = next(job for job in _pr_jobs(pipeline) if job["job"] == "PytestOnLinux_ARM64")
-    image = job["strategy"]["matrix"]["Ubuntu_ARM64"]["dockerImage"]
+    job = next(job for job in _pr_jobs(pipeline) if job["job"] == "PytestOnLinux_ARM64_Native")
+    scripts = "\n".join(step.get("script", "") for step in job["steps"])
+    image = re.search(r"--name \$\(nativeTestName\) .* (ubuntu:[\d.]+) ", scripts).group(1)
     distribution, version = image.split(":")
     assert distribution == "ubuntu" and tuple(map(int, version.split("."))) >= (24, 4)
-    scripts = "\n".join(step.get("script", "") for step in job["steps"])
     assert f"config/ubuntu/{version}/packages-microsoft-prod.deb" in scripts
     environment = next(
         step["script"]

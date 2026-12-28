@@ -2362,7 +2362,23 @@ def test_with_options_replaces_existing_synonyms():
     }
 
 
+_AZURE_SQL_DATABASE = {}
+
+
 def _skip_on_azure_sql_database(connection_string, reason):
     # Same detection as tests/conftest.py::is_azure_sql_connection.
-    if re.search(r"server\s*=\s*[^;]*database\.windows\.net", connection_string.lower()):
+    if connection_string not in _AZURE_SQL_DATABASE:
+        azure = bool(
+            re.search(r"server\s*=\s*[^;]*database\.windows\.net", connection_string.lower())
+        )
+        if not azure:
+            try:
+                with connect(connection_string) as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT CAST(SERVERPROPERTY('EngineEdition') AS INT)")
+                    azure = cursor.fetchone()[0] == 5
+            except Exception:  # pylint: disable=broad-exception-caught
+                azure = False
+        _AZURE_SQL_DATABASE[connection_string] = azure
+    if _AZURE_SQL_DATABASE[connection_string]:
         pytest.skip(f"Azure SQL Database: {reason}")
