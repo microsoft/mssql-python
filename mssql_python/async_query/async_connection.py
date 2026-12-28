@@ -159,12 +159,12 @@ class _AsyncConnection:
         malformed structure raises ``OperationalError``, both before any I/O.
         The structure is decoded once here into the plain token py-core sends.
         The raw token must be the only authentication source (no Authentication,
-        UID, PWD, Trusted_Connection=Yes, ``token_provider``, ``entra_tenant`` or
-        ``managed_identity_tenant``). It works without a pool; with ``pool`` and a
-        native runtime advertising ``_ASYNC_POOL_RAW_TOKEN_VERSION``, its exact
-        token keys the pool with unknown expiry and no refresh promise. Runtimes
-        without that capability reject a pooled raw token with ``InterfaceError``
-        before I/O.
+        UID, PWD, Trusted_Connection=Yes, ``token_provider``, ``entra_tenant``,
+        ``managed_identity_tenant`` or ``managed_identity_principal_id``). It
+        works without a pool; with ``pool`` and a native runtime advertising
+        ``_ASYNC_POOL_RAW_TOKEN_VERSION``, its exact token keys the pool with
+        unknown expiry and no refresh promise. Runtimes without that capability
+        reject a pooled raw token with ``InterfaceError`` before I/O.
 
         ``pool`` borrows a reset session from an internal ``_AsyncPool``. A
         native runtime exposing the managed identity connect arguments accepts
@@ -249,6 +249,7 @@ class _AsyncConnection:
                     token_provider=token_provider,
                     entra_tenant=entra_tenant,
                     managed_identity_tenant=managed_identity_tenant,
+                    managed_identity_principal_id=managed_identity_principal_id,
                 )
                 client_context_dict["access_token"] = access_token
             py_core = load_py_core()

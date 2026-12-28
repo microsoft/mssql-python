@@ -292,7 +292,8 @@ connection = await _AsyncConnection.connect(
   errors or logs
 - the raw token must be the only authentication source: it cannot be combined
   with `Authentication`, `UID`, `PWD`, `Trusted_Connection=Yes`,
-  `token_provider`, `entra_tenant` or `managed_identity_tenant`
+  `token_provider`, `entra_tenant`, `managed_identity_tenant` or
+  `managed_identity_principal_id`
 - it works for direct connections; with `pool`, the native runtime must advertise
   pooled raw-token support (`_ASYNC_POOL_RAW_TOKEN_VERSION`). On a runtime
   without it the pooled combination is rejected with `InterfaceError` before

@@ -144,6 +144,7 @@ def reject_access_token_conflicts(
     token_provider: object,
     entra_tenant: Optional[str],
     managed_identity_tenant: Optional[str],
+    managed_identity_principal_id: Optional[str],
 ) -> None:
     """Reject the sync raw-token conflicts before any native call or socket."""
     if token_provider is not None:
@@ -169,6 +170,8 @@ def reject_access_token_conflicts(
         conflicts.append("entra_tenant")
     if managed_identity_tenant is not None:
         conflicts.append("managed_identity_tenant")
+    if managed_identity_principal_id is not None:
+        conflicts.append("managed_identity_principal_id")
     if conflicts:
         raise _access_token_conflict(conflicts)
 
