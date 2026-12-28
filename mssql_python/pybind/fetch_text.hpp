@@ -5,6 +5,11 @@
 
 #include <Python.h>
 
+#ifdef _WIN32
+#include <Windows.h>
+#endif
+#include <sqltypes.h>
+
 #include "py_ref.hpp"
 
 namespace FetchText {
@@ -23,16 +28,16 @@ inline py::object from_utf16_native(const char* data, Py_ssize_t size) {
 }
 
 // Preserve the established batch decoder, which differs from strict fetchone.
-inline PyObject* decode_batch_utf16_native(const char* data, Py_ssize_t size) {
+inline PyObject* decode_batch_utf16_native(const SQLWCHAR* data, Py_ssize_t length) {
 #if defined(__APPLE__) || defined(__linux__)
-    PyObject* result = decode_utf16_native(data, size);
+    PyObject* result = decode_utf16_native(reinterpret_cast<const char*>(data),
+                                           length * sizeof(SQLWCHAR));
     if (result)
         return result;
     PyErr_Clear();
     result = PyUnicode_FromStringAndSize("", 0);
 #else
-    PyObject* result = PyUnicode_FromWideChar(
-        reinterpret_cast<const wchar_t*>(data), size / sizeof(wchar_t));
+    PyObject* result = PyUnicode_FromWideChar(data, length);
 #endif
     return result ? result : Py_NewRef(Py_None);
 }
