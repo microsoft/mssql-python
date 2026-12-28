@@ -1377,7 +1377,7 @@ async def test_pooled_default_inside_refresh_margin_fails_closed(
         with pytest.raises(OperationalError) as caught:
             await _pooled_default_connect(connection_string, pool)
     assert caught.value.pool_reason == "TokenExpired"
-    assert DEFAULT_TOKEN not in "".join(traceback.format_exception(caught.value))
+    assert DEFAULT_TOKEN not in _rendered_chain(caught.value)
     assert pooled_default.connection_count() == 0
     _assert_each_default_credential_closed_once(credentials)
 
@@ -1402,7 +1402,7 @@ async def test_pooled_default_redacts_credential_failures_without_fallback(
             await _pooled_default_connect(
                 connection_string, pool, python_logger=driver_logging.logger
             )
-        rendered = "".join(traceback.format_exception(caught.value))
+        rendered = _rendered_chain(caught.value)
         for sentinel in (
             "private-pooled-default-inner-diagnostic",
             "private-pooled-default-outer-diagnostic",
