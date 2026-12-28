@@ -1,0 +1,222 @@
+{
+  "recorded_at": "2026-12-28T07:39:14.005128+00:00",
+  "command": [
+    "python",
+    "benchmarks/bench_async_pool.py",
+    "--iterations",
+    "20",
+    "--concurrency",
+    "20",
+    "--max-size",
+    "10",
+    "--cleanup-timeout",
+    "1",
+    "--cleanup-matrix",
+    "--cleanup-iterations",
+    "5",
+    "--unread-rows",
+    "3000000",
+    "--json",
+    "benchmarks/results/async-pool-2026-12-28-local-macos-run-d.json"
+  ],
+  "arguments": {
+    "iterations": 20,
+    "concurrency": 20,
+    "max_size": 10,
+    "acquire_timeout": 30.0,
+    "cleanup_timeout": 1.0,
+    "shutdown_timeout": 30.0,
+    "queue_matrix": false,
+    "depths": "1,2,5,10",
+    "cancel_rates": "0,0.1,0.25",
+    "hold_ms": 5.0,
+    "seed": 1,
+    "cleanup_matrix": true,
+    "cleanup_iterations": 5,
+    "unread_rows": "3000000",
+    "txn_rows": 1000,
+    "shutdown_matrix": false,
+    "shutdown_connections": "1,10,50,100",
+    "shutdown_borrowed": 0.5,
+    "shutdown_hold_ms": 100.0,
+    "shutdown_repeats": 3,
+    "saturation": false,
+    "saturation_levels": "1,2,4",
+    "saturation_hold_ms": 500.0,
+    "saturation_max_waiting": null,
+    "json": "benchmarks/results/async-pool-2026-12-28-local-macos-run-d.json"
+  },
+  "budgets_s": {
+    "acquire": 30.0,
+    "cleanup": 1.0,
+    "shutdown": 30.0
+  },
+  "environment": {
+    "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_count": 12,
+    "python": "3.13.16",
+    "mssql_python": "not installed",
+    "mssql_python_rs": "0.6.0",
+    "source_commit": "54afa790f23b",
+    "server": "Microsoft SQL Server 2022 (RTM-CU18) (KB5050771) - 16.0.4185.3 (X64) ",
+    "server_host": "Linux Ubuntu 22.04",
+    "server_cpus": 12,
+    "server_memory_mb": 6270,
+    "server_architecture": "X64"
+  },
+  "results": {
+    "sync_pooled_connect_close": {
+      "count": 20,
+      "median_ms": 1.364208499921915,
+      "p95_ms": 2.197708000039711,
+      "p99_ms": 2.630540999916775,
+      "max_ms": 2.630540999916775,
+      "mean_ms": 1.5018478999877516
+    },
+    "direct_connect_close": {
+      "count": 20,
+      "median_ms": 11.43933350010684,
+      "p95_ms": 14.068457999883321,
+      "p99_ms": 17.95162500002334,
+      "max_ms": 17.95162500002334,
+      "mean_ms": 11.880327200015017
+    },
+    "pooled_hit_reset_return": {
+      "count": 20,
+      "median_ms": 1.284250000026077,
+      "p95_ms": 1.9754999998440326,
+      "p99_ms": 2.0093340001494653,
+      "max_ms": 2.0093340001494653,
+      "mean_ms": 1.3335042499875271
+    },
+    "pooled_checkout_reset": {
+      "count": 20,
+      "median_ms": 1.1751875000527434,
+      "p95_ms": 1.9006669999726,
+      "p99_ms": 1.907875000142667,
+      "max_ms": 1.907875000142667,
+      "mean_ms": 1.254758450022564
+    },
+    "pooled_return_cleanup": {
+      "count": 20,
+      "median_ms": 0.07512449997193471,
+      "p95_ms": 0.10620800003380282,
+      "p99_ms": 0.11549999999260763,
+      "max_ms": 0.11549999999260763,
+      "mean_ms": 0.07874579996496323
+    },
+    "contended_acquire": {
+      "count": 20,
+      "median_ms": 21.60250050008017,
+      "p95_ms": 30.31825000016397,
+      "p99_ms": 31.002917000023444,
+      "max_ms": 31.002917000023444,
+      "mean_ms": 19.38831455000809
+    },
+    "cleanup_matrix": [
+      {
+        "state": "clean",
+        "autocommit": true,
+        "close": {
+          "count": 5,
+          "median_ms": 0.09645799991631065,
+          "p95_ms": 0.12233300003572367,
+          "p99_ms": 0.12233300003572367,
+          "max_ms": 0.12233300003572367,
+          "mean_ms": 0.09678319997874496
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 1.5652090000912722,
+          "p95_ms": 2.13416699989466,
+          "p99_ms": 2.13416699989466,
+          "max_ms": 2.13416699989466,
+          "mean_ms": 1.679991599985442
+        },
+        "p99_budget_share": 0.00012233300003572367,
+        "max_budget_share": 0.00012233300003572367,
+        "reused": 5,
+        "reset_leaks": 0,
+        "close_errors": {}
+      },
+      {
+        "state": "open txn (1000 rows)",
+        "autocommit": false,
+        "close": {
+          "count": 5,
+          "median_ms": 1.1046249999253632,
+          "p95_ms": 1.67983300002561,
+          "p99_ms": 1.67983300002561,
+          "max_ms": 1.67983300002561,
+          "mean_ms": 1.254158199981248
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 1.6136250001181907,
+          "p95_ms": 1.797958999986804,
+          "p99_ms": 1.797958999986804,
+          "max_ms": 1.797958999986804,
+          "mean_ms": 1.532958400048301
+        },
+        "p99_budget_share": 0.00167983300002561,
+        "max_budget_share": 0.00167983300002561,
+        "reused": 5,
+        "reset_leaks": 0,
+        "close_errors": {}
+      },
+      {
+        "state": "unread 3000000 rows",
+        "autocommit": true,
+        "close": {
+          "count": 5,
+          "median_ms": 1001.1188749999747,
+          "p95_ms": 1001.204916000006,
+          "p99_ms": 1001.204916000006,
+          "max_ms": 1001.204916000006,
+          "mean_ms": 1000.9483250000358
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 13.82662499986509,
+          "p95_ms": 24.84579199995096,
+          "p99_ms": 24.84579199995096,
+          "max_ms": 24.84579199995096,
+          "mean_ms": 16.111033400011365
+        },
+        "p99_budget_share": 1.001204916000006,
+        "max_budget_share": 1.001204916000006,
+        "reused": 0,
+        "reset_leaks": 0,
+        "close_errors": {
+          "OperationalError: Connection cleanup timed out; connection discarded": 5
+        }
+      },
+      {
+        "state": "session state",
+        "autocommit": true,
+        "close": {
+          "count": 5,
+          "median_ms": 0.07299999992937956,
+          "p95_ms": 0.08566699989387416,
+          "p99_ms": 0.08566699989387416,
+          "max_ms": 0.08566699989387416,
+          "mean_ms": 0.07462499997927807
+        },
+        "checkout_after": {
+          "count": 5,
+          "median_ms": 1.7008340000757016,
+          "p95_ms": 2.300000000104774,
+          "p99_ms": 2.300000000104774,
+          "max_ms": 2.300000000104774,
+          "mean_ms": 1.8146418000469566
+        },
+        "p99_budget_share": 8.566699989387416e-05,
+        "max_budget_share": 8.566699989387416e-05,
+        "reused": 5,
+        "reset_leaks": 0,
+        "close_errors": {}
+      }
+    ]
+  }
+}
