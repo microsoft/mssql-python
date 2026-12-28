@@ -1669,6 +1669,27 @@ async def test_pool_configuration_rejects_invalid_values(field, value):
         _AsyncPool(**config)
 
 
+def test_pool_timeouts_default_to_30_5_30():
+    with patch(
+        "mssql_python.async_query.async_pool.load_py_core",
+        return_value=SimpleNamespace(_AsyncPool=FakeNativePool),
+    ):
+        pool = _AsyncPool()
+    config = pool._native_pool.config
+    assert (config["acquire_timeout"], config["cleanup_timeout"], config["shutdown_timeout"]) == (
+        30,
+        5,
+        30,
+    )
+    assert pool._acquire_timeout == 30.0
+
+
+@pytest.mark.asyncio
+@requires_native_pool
+async def test_native_pool_accepts_default_timeouts():
+    await _AsyncPool().aclose()
+
+
 @pytest.mark.asyncio
 @requires_native_pool
 async def test_gather_above_max_size_respects_capacity_and_keeps_loop_responsive(

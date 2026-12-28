@@ -68,8 +68,8 @@ Ownership:
     connections in the child process instead.
 
 Configuration:
-    ``acquire_timeout``, ``cleanup_timeout`` and ``shutdown_timeout`` are
-    required finite positive seconds; their defaults are not yet agreed.
+    ``acquire_timeout`` (default 30), ``cleanup_timeout`` (default 5) and
+    ``shutdown_timeout`` (default 30) are finite positive seconds.
     ``max_size`` (default 100) limits physical connections per pool key, not
     per manager, so two keys can hold up to twice that many. ``max_waiting``
     (default None, unlimited) limits queued callers per key; a full queue raises
@@ -140,9 +140,9 @@ class _AsyncPool:
     def __init__(
         self,
         *,
-        acquire_timeout: int | float,
-        cleanup_timeout: int | float,
-        shutdown_timeout: int | float,
+        acquire_timeout: int | float = 30,
+        cleanup_timeout: int | float = 5,
+        shutdown_timeout: int | float = 30,
         max_size: int = 100,
         max_waiting: int | None = None,
         idle_timeout: int | float = 600,
