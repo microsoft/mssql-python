@@ -168,9 +168,10 @@ def test_binding_wheel_excludes_core_and_requires_source_rs_version(tmp_path, mo
         metadata = next(name for name in wheel.namelist() if name.endswith(".dist-info/METADATA"))
         rs_version = sources["eng/versions/mssql-python-rs.version"].strip()
         distribution = archive.parse_distribution_metadata(wheel.read(metadata))
-        assert (
-            contracts.exact_dependency_pin(distribution["requires_dist"], "mssql-python-rs")
-            == rs_version
+        # A free-threaded wheel leaves it out: mssql-python-rs has no such build.
+        free_threaded = sysconfig.get_config_var("Py_GIL_DISABLED")
+        assert contracts.exact_dependency_pin(distribution["requires_dist"], "mssql-python-rs") == (
+            None if free_threaded else rs_version
         )
 
 

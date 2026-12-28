@@ -128,9 +128,9 @@ if(APPLE)
     message(STATUS "Setting universal2 build for macOS (arm64 + x86_64)")
 endif()
 
-# Get Python version and platform info
+# Get Python version (with a trailing "t" on a free-threaded build, e.g. 314t) and platform info
 execute_process(
-    COMMAND python -c "import sys; print(f'{sys.version_info.major}{sys.version_info.minor}')"
+    COMMAND python -c "import sys, sysconfig; print(f'{sys.version_info.major}{sys.version_info.minor}' + ('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''))"
     OUTPUT_VARIABLE PYTHON_VERSION
     OUTPUT_STRIP_TRAILING_WHITESPACE
 )
@@ -387,6 +387,12 @@ target_compile_definitions(ddbc_bindings PRIVATE
     PYBIND11_COMPILER_TYPE="_MSC_VER"
     NOMINMAX
 )
+
+# Windows shares one pyconfig.h between both builds of CPython, so an extension has to
+# say that it targets the free-threaded one. Elsewhere pyconfig.h defines this itself.
+if(WIN32 AND PYTHON_VERSION MATCHES "t$")
+    target_compile_definitions(ddbc_bindings PRIVATE Py_GIL_DISABLED=1)
+endif()
 
 # Emit ENABLE_PROFILING to the compiler only when the option is on.
 if(ENABLE_PROFILING)

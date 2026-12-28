@@ -225,8 +225,21 @@ def _get_platform_name() -> str:
     return platform.system().lower()
 
 
+def get_python_tag() -> str:
+    """
+    Get the Python version tag used in the compiled ddbc_bindings filename.
+
+    Returns:
+        str: 'cp314' for example, or 'cp314t' on a free-threaded interpreter,
+        whose ABI differs from the regular build of the same version
+    """
+    # sys.version rather than sysconfig, whose first lookup adds about 5 ms to the import
+    free_threaded = "t" if "free-threading" in sys.version else ""
+    return f"cp{sys.version_info.major}{sys.version_info.minor}{free_threaded}"
+
+
 # Get current Python version and architecture
-python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
+python_version = get_python_tag()
 platform_name = _get_platform_name()
 architecture = get_module_architecture(platform_name)
 

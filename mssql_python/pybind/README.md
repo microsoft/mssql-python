@@ -201,6 +201,7 @@ Examples:
 - macOS Universal: `ddbc_bindings.cp311-universal2.so`
 - Linux x86_64: `ddbc_bindings.cp311-x86_64.so`
 - Linux ARM64: `ddbc_bindings.cp311-arm64.so`
+- Free-threaded CPython, Windows x64: `ddbc_bindings.cp314t-amd64.pyd`
 
 # String Handling for Unicode Data
 

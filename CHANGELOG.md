@@ -41,6 +41,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   connection disconnect, including partially rebound batches.
 
 ### Added
+- The extension builds and loads on free-threaded CPython 3.14 (`cp314t`). It does not
+  declare itself GIL-free yet, so importing it enables the GIL. Such a wheel does not
+  require `mssql-python-rs`, which has no free-threaded build: bulk copy, async and
+  the Rust ODBC provider are unavailable there.
 - Preview JSON OUTPUT and INPUT/OUTPUT parameters for synchronous `callproc()`,
   using explicit UTF-16 output capacities and the execution's `json_output`
   setting. SQL NULL and wrapper reuse are supported; oversized initial values
