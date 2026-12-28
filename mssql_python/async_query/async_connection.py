@@ -146,43 +146,37 @@ class _AsyncConnection:
         reject the combination with ``InterfaceError`` before calling the
         provider.
 
-        ``pool`` borrows a reset session from an internal ``_AsyncPool``;
-        ``None`` keeps the direct path. A pool disabled at admission opens a
-        direct connection owned by the caller; after admission there is no
-        direct fallback. A native runtime exposing the managed identity connect
-        arguments accepts managed identity when
-        ``Authentication=ActiveDirectoryMSI`` and ``managed_identity_tenant`` or
-        ``entra_tenant`` is the trusted tenant. Set ``UID`` to the client ID for
-        user-assigned identity. Omit ``UID`` for system-assigned identity and
-        pass its trusted current ARM ``principalId`` in
-        ``managed_identity_principal_id``; this requires a native runtime that
-        implements async pool auth contract v2 (``_ASYNC_POOL_AUTH_VERSION`` 2
-        or later). Pooled system-assigned identity is only qualified on Linux so
-        far; other platforms fail closed with ``InterfaceError`` before any
+        ``pool`` borrows a reset session from an internal ``_AsyncPool``. A
+        native runtime exposing the managed identity connect arguments accepts
+        managed identity when ``Authentication=ActiveDirectoryMSI`` and
+        ``managed_identity_tenant`` or ``entra_tenant`` is the trusted tenant.
+        Set ``UID`` to the client ID for user-assigned identity. Omit ``UID``
+        for system-assigned identity and pass its trusted current ARM
+        ``principalId`` in ``managed_identity_principal_id``; this requires the
+        native async pool auth contract v2, which the committed ``0.6.0`` native
+        pin exposes. Pooled system-assigned identity is only qualified on Linux
+        so far; other platforms fail closed with ``InterfaceError`` before any
         native call until their live qualification exists. Direct
         system-assigned connections and pooled user-assigned identity are
         unaffected. A native runtime exposing ``entra_tenant`` also accepts
-        client-secret service principal authentication; a runtime whose native
-        connect does not accept ``entra_tenant`` raises ``NotSupportedError``
-        for it. ``managed_identity_tenant`` remains a managed-identity-only
-        compatibility alias. Tenant inputs cannot be combined. The tenant and
-        principal arguments apply only to pooled connections; direct managed
-        identity connections need neither. Other Entra modes remain unpooled and
-        are rejected when a pool is supplied. A native runtime exposing
-        ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a borrowed session like a
-        direct one, under ConnectRetryCount and ConnectRetryInterval, except
-        with a pooled ``token_provider``, which still rejects a nonzero
-        ConnectRetryCount; older pooling runtimes reject a nonzero
-        ConnectRetryCount. Pooled modes other than SQL password are accepted but
-        not yet supported.
+        client-secret service principal authentication; the committed ``0.6.0``
+        native pin predates it. ``managed_identity_tenant`` remains a
+        managed-identity-only compatibility alias. Tenant inputs cannot be
+        combined. The tenant and principal arguments apply only to pooled
+        connections; direct managed identity connections need neither. Other
+        Entra modes remain unpooled and are rejected when a pool is supplied.
+        A native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a
+        borrowed session like a direct one, under ConnectRetryCount and
+        ConnectRetryInterval, except with a pooled ``token_provider``, which
+        still rejects a nonzero ConnectRetryCount; older pooling runtimes reject
+        a nonzero ConnectRetryCount.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
         adds a total budget on top of the login timeout. ``isolation_level``
         (READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, SERIALIZABLE or
         SNAPSHOT) is applied to the new or borrowed session; pooled checkouts
-        default to READ COMMITTED, and direct connects without it keep their
-        existing initialization. See ``async_pool`` for pool semantics.
+        default to READ COMMITTED. See ``async_pool`` for pool semantics.
         """
         started = _monotonic()
         if pool is not None:
