@@ -816,6 +816,9 @@ def main() -> None:
         parser.error("shutdown-borrowed must be in (0, 1]")
     if min(args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout) <= 0:
         parser.error("timeouts must be positive")
+    holds = (args.hold_ms, args.shutdown_hold_ms, args.saturation_hold_ms)
+    if not all(math.isfinite(hold) and hold >= 0 for hold in holds):
+        parser.error("hold durations must be finite and nonnegative")
     if args.saturation_max_waiting is not None and args.saturation_max_waiting <= 0:
         parser.error("saturation-max-waiting must be positive")
     bounded_waiting = (
