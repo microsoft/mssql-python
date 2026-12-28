@@ -179,9 +179,10 @@ The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
 connections. The pooling exceptions are managed identity, user-assigned or
 system-assigned, client-secret service principal authentication and a caller-owned
-`token_provider`, described below. This does not change synchronous authentication, synchronous query
-execution, or synchronous connection pooling. The async API remains under development
-and is not intended for production use.
+`token_provider`, described below, along with integrated authentication where the
+native runtime supports it. This does not change synchronous authentication,
+synchronous query execution, or synchronous connection pooling. The async API
+remains under development and is not intended for production use.
 
 Install the optional async Azure Identity dependencies:
 
@@ -270,10 +271,29 @@ is called. With support:
 The pooled provider connection string follows the custom-provider rules below
 and must not be combined with `entra_tenant` or `managed_identity_tenant`.
 
-Certificate credentials, other Entra modes, raw access tokens and
-`Trusted_Connection=Yes` remain unsupported with the async pool and fail before
-network I/O. Pooled user-assigned managed identity also rejects a password.
-Direct, unpooled Entra connections keep the behavior described above.
+Integrated authentication (`Trusted_Connection=Yes`) can opt into the internal
+`_AsyncPool` when the installed native runtime advertises pooled integrated
+authentication (`_ASYNC_POOL_INTEGRATED_VERSION`), on Windows and Linux only:
+
+- the login uses the calling thread's Windows identity, or the default Kerberos
+  principal and credential cache, as they are at connect time
+- each pooled login is bound to that identity, which keys the pool: switching
+  the Windows identity, the principal or the credential cache selects a
+  different pooled session and never reuses one logged in as someone else
+- a Windows thread that impersonates another identity is rejected
+- it cannot be combined with any `Authentication` value, `token_provider`,
+  `entra_tenant`, `managed_identity_tenant` or `managed_identity_principal_id`,
+  including authentication modes async connections do not support; `UID` and
+  `PWD` are ignored, as they are for a direct trusted connection
+
+Without that native capability, and on macOS or any other platform, pooled
+`Trusted_Connection=Yes` raises `InterfaceError` before any native call. Direct,
+unpooled trusted connections are unchanged.
+
+Certificate credentials, other Entra modes and raw access tokens remain
+unsupported with the async pool and fail before network I/O. Pooled
+user-assigned managed identity also rejects a password. Direct, unpooled Entra
+connections keep the behavior described above.
 
 A native runtime exposing `_ASYNC_POOL_RECOVERY_VERSION` also recovers borrowed
 pooled connections, SQL password, managed identity and service principal alike,

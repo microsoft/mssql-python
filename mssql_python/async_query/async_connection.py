@@ -10,18 +10,21 @@ import asyncio
 import math
 import sys
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from contextlib import suppress
 from types import TracebackType
 from typing import Any, Optional, Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .._pycore_types import AsyncCoreConnection
+    from .._pycore_types import AsyncCoreConnection, PyCoreModule
     from .async_pool import _AsyncPool
 
 from ..logging import logger
 from ._native import load_py_core
-from ._connection_context import build_async_connection_context
+from ._connection_context import (
+    async_connection_context_from_params,
+    parse_async_connection_string,
+)
 from .async_cursor import _AsyncCursor  # pyright: ignore[reportPrivateUsage]
 from .exception_translator import (
     DataError,
@@ -74,6 +77,56 @@ def _acquire_timeout_error(message: str) -> OperationalError:
     error = OperationalError("Async operation failed", message)
     setattr(error, "pool_reason", "AcquireTimeout")
     return error
+
+
+def _is_trusted_connection(context: Mapping[str, Any]) -> bool:
+    # Matches py-core, which enables integrated authentication only for an
+    # ASCII, case-insensitive "Yes".
+    value = context.get("trusted_connection")
+    return isinstance(value, str) and value.isascii() and value.lower() == "yes"
+
+
+def _require_pooled_integrated(
+    py_core: "PyCoreModule",
+    context: Mapping[str, Any],
+    *,
+    token_provider: object,
+    entra_tenant: str | None,
+    managed_identity_tenant: str | None,
+    managed_identity_principal_id: str | None,
+) -> None:
+    """Reject pooled Trusted_Connection=Yes before any native call when unusable."""
+    version = getattr(py_core, "_ASYNC_POOL_INTEGRATED_VERSION", None)
+    if type(version) is not int or version < 1:
+        raise InterfaceError(
+            "Async operation failed",
+            "pooled Trusted_Connection=Yes requires an mssql-python-rs runtime "
+            "supporting pooled integrated authentication",
+        )
+    # The native pool keys integrated logins by the OS identity alone, so it
+    # rejects these inputs; UID and PWD are ignored there, as ODBC ignores them.
+    conflicts = [
+        name
+        for name, supplied in (
+            ("Authentication", bool(str(context.get("authentication") or "").strip())),
+            ("token_provider", token_provider is not None),
+            ("entra_tenant", entra_tenant is not None),
+            ("managed_identity_tenant", managed_identity_tenant is not None),
+            ("managed_identity_principal_id", managed_identity_principal_id is not None),
+        )
+        if supplied
+    ]
+    if conflicts:
+        raise InterfaceError(
+            "Async operation failed",
+            "pooled Trusted_Connection=Yes cannot be combined with " + ", ".join(conflicts),
+        )
+    if sys.platform != "win32" and not sys.platform.startswith("linux"):
+        raise InterfaceError(
+            "Async operation failed",
+            "pooled integrated authentication is supported only on Windows and Linux; "
+            "use a direct connection on this platform",
+        )
 
 
 class _AccessToken(Protocol):
@@ -171,6 +224,23 @@ class _AsyncConnection:
         still rejects a nonzero ConnectRetryCount; older pooling runtimes reject
         a nonzero ConnectRetryCount.
 
+        ``Trusted_Connection=Yes`` is pooled only when the native runtime
+        advertises pooled integrated authentication
+        (``_ASYNC_POOL_INTEGRATED_VERSION``), and only on Windows and Linux. The
+        login uses the calling thread's Windows identity or the default
+        Kerberos principal and credential cache at connect time; each pooled
+        login is bound to that identity, so switching the cache or identity
+        selects a different pooled session. A Windows thread that impersonates
+        another identity is rejected. It cannot be combined with any
+        Authentication value, ``token_provider``, ``entra_tenant``,
+        ``managed_identity_tenant`` or ``managed_identity_principal_id``; this
+        ``InterfaceError`` precedes the ``NotSupportedError`` that an
+        unsupported Authentication mode raises elsewhere. UID and PWD are
+        ignored, as for a direct trusted connection. Without the native capability, on macOS and on
+        other platforms, pooled ``Trusted_Connection=Yes`` raises
+        ``InterfaceError`` before any native call. Direct trusted connections
+        are unaffected.
+
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
         adds a total budget on top of the login timeout. ``isolation_level``
@@ -219,7 +289,19 @@ class _AsyncConnection:
             ),
         )
         with translate_py_core_exceptions():
-            client_context_dict = build_async_connection_context(connection_str, timeout)
+            params = parse_async_connection_string(connection_str, timeout)
+            # Pooled integrated conflicts, including Authentication modes the
+            # context builder would reject as unsupported, raise InterfaceError.
+            if pool is not None and _is_trusted_connection(params):
+                _require_pooled_integrated(
+                    load_py_core(),
+                    params,
+                    token_provider=token_provider,
+                    entra_tenant=entra_tenant,
+                    managed_identity_tenant=managed_identity_tenant,
+                    managed_identity_principal_id=managed_identity_principal_id,
+                )
+            client_context_dict = async_connection_context_from_params(params, timeout)
             py_core = load_py_core()
             pooled_system_identity = (
                 pool is not None
