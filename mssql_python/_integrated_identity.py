@@ -11,7 +11,7 @@ in the pool key or in logs.
 
 import ctypes
 import ctypes.util
-import hashlib
+import functools
 import sys
 from typing import Optional
 
@@ -24,33 +24,45 @@ def integrated_identity_key() -> Optional[str]:
         identity = None
     if not identity:
         return None
+    import hashlib  # pylint: disable=import-outside-toplevel
+
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+@functools.lru_cache(maxsize=None)
 def _load_krb5() -> Optional[ctypes.CDLL]:
+    """Load libkrb5 once; find_library can spawn ldconfig, too slow per connect."""
     for name in (ctypes.util.find_library("krb5"), "libkrb5.so.3", "libkrb5.dylib"):
         if not name:
             continue
         try:
-            return ctypes.CDLL(name)
-        except OSError:
+            lib = ctypes.CDLL(name)
+            for func in (
+                "krb5_init_context",
+                "krb5_cc_default",
+                "krb5_cc_get_full_name",
+                "krb5_cc_get_principal",
+                "krb5_unparse_name",
+            ):
+                getattr(lib, func).restype = ctypes.c_int32
+            lib.krb5_cc_get_type.restype = ctypes.c_char_p
+            lib.krb5_cc_support_switch.restype = ctypes.c_uint
+        except (OSError, AttributeError):
             continue
+        return lib
     return None
 
 
 def _kerberos_identity() -> Optional[str]:
-    """Default credential cache principal and full name, as GSSAPI would use them."""
+    """Default credential cache principal and full name, as GSSAPI would use them.
+
+    Collection caches (DIR:, KCM:, KEYRING:, API:) are refused: GSSAPI can pick
+    another cache in the collection for the target service, so the default
+    cache would not identify the credentials the driver actually uses.
+    """
     lib = _load_krb5()
     if lib is None:
         return None
-    for func in (
-        "krb5_init_context",
-        "krb5_cc_default",
-        "krb5_cc_get_full_name",
-        "krb5_cc_get_principal",
-        "krb5_unparse_name",
-    ):
-        getattr(lib, func).restype = ctypes.c_int32
 
     context = ctypes.c_void_p()
     if lib.krb5_init_context(ctypes.byref(context)) != 0:
@@ -59,6 +71,9 @@ def _kerberos_identity() -> Optional[str]:
     principal = ctypes.c_void_p()
     try:
         if lib.krb5_cc_default(context, ctypes.byref(cache)) != 0:
+            return None
+        cache_type = lib.krb5_cc_get_type(context, cache)
+        if not cache_type or lib.krb5_cc_support_switch(context, cache_type):
             return None
         full_name = ctypes.c_char_p()
         if lib.krb5_cc_get_full_name(context, cache, ctypes.byref(full_name)) != 0:
@@ -91,8 +106,11 @@ def _windows_identity() -> Optional[str]:
     """User SID and logon session of the thread token, or the process token."""
     from ctypes import wintypes  # pylint: disable=import-outside-toplevel
 
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Windows-only ctypes APIs, looked up at call time so type checks pass elsewhere.
+    win_dll = getattr(ctypes, "WinDLL")
+    get_last_error = getattr(ctypes, "get_last_error")
+    advapi32 = win_dll("advapi32", use_last_error=True)
+    kernel32 = win_dll("kernel32", use_last_error=True)
     token_query = 0x0008
     token_user, token_statistics = 1, 10
     error_no_token = 1008
@@ -128,7 +146,7 @@ def _windows_identity() -> Optional[str]:
     ):
         # Only ERROR_NO_TOKEN proves the thread is not impersonating; any other
         # failure could hide an impersonation token SSPI would still use.
-        if ctypes.get_last_error() != error_no_token:
+        if get_last_error() != error_no_token:
             return None
         if not advapi32.OpenProcessToken(
             kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
