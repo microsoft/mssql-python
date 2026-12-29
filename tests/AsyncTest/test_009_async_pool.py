@@ -2642,6 +2642,47 @@ async def test_connect_forwards_only_the_decoded_token():
     assert attrs_before == {1256: bytearray(_token_struct(_RAW_TOKEN))}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "marker",
+    (None, 0, True, "1", 1.0),
+    ids=("missing", "zero", "bool", "string", "float"),
+)
+async def test_pooled_raw_token_needs_the_native_capability_before_connect(marker):
+    native_connect, backend = _capturing_backend()
+    if marker is not None:
+        backend._ASYNC_POOL_RAW_TOKEN_VERSION = marker
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = FakeNativePool()
+    pool._acquire_timeout = 10.0
+    with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
+        with pytest.raises(InterfaceError, match="_ASYNC_POOL_RAW_TOKEN_VERSION") as raised:
+            await _AsyncConnection.connect(
+                "Server=test-server.example.invalid;Database=example",
+                attrs_before={1256: _token_struct(_RAW_TOKEN)},
+                pool=pool,
+            )
+    native_connect.assert_not_called()
+    assert _RAW_TOKEN not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_pooled_raw_token_with_the_native_capability_reaches_connect():
+    native_connect, backend = _capturing_backend()
+    backend._ASYNC_POOL_RAW_TOKEN_VERSION = 1
+    pool = object.__new__(_AsyncPool)
+    pool._native_pool = FakeNativePool()
+    pool._acquire_timeout = 10.0
+    with patch("mssql_python.async_query.async_connection.load_py_core", return_value=backend):
+        await _AsyncConnection.connect(
+            "Server=test-server.example.invalid;Database=example",
+            attrs_before={1256: _token_struct(_RAW_TOKEN)},
+            pool=pool,
+        )
+    assert native_connect.await_args.args[0]["access_token"] == _RAW_TOKEN
+    assert native_connect.await_args.kwargs["pool"] is pool._native_pool
+
+
 @pytest.mark.parametrize(
     "structure",
     (

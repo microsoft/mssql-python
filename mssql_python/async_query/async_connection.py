@@ -274,6 +274,14 @@ class _AsyncConnection:
                 )
                 client_context_dict["access_token"] = access_token
             py_core = load_py_core()
+            if pool is not None and access_token is not None:
+                raw_token_version = getattr(py_core, "_ASYNC_POOL_RAW_TOKEN_VERSION", None)
+                if type(raw_token_version) is not int or raw_token_version < 1:
+                    raise InterfaceError(
+                        "Async operation failed",
+                        "pooled raw access tokens require a native runtime advertising "
+                        "_ASYNC_POOL_RAW_TOKEN_VERSION",
+                    )
             pooled_system_identity = (
                 pool is not None
                 and str(client_context_dict.get("authentication", "")).casefold()
