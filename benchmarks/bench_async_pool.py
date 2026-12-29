@@ -18,7 +18,7 @@ import sys
 import time
 import warnings
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -506,10 +506,53 @@ async def run_cleanup_matrix(
     return rows
 
 
+async def settle(tasks: Iterable[asyncio.Task[Any]], cancel_on_interrupt: bool = False) -> None:
+    """Wait until every task is done, even if this task is cancelled meanwhile.
+
+    ``return_exceptions=True`` does not stop a cancelled ``gather()`` from
+    abandoning its children, so teardown waits with ``asyncio.wait()``, which
+    leaves them running. A cancellation that arrives while waiting is re-raised
+    once everything has settled; with ``cancel_on_interrupt`` it also cancels
+    the tasks still running (waiters), otherwise they run to completion
+    (closes).
+    """
+    interrupted: asyncio.CancelledError | None = None
+    pending = {task for task in tasks if not task.done()}
+    while pending:
+        try:
+            await asyncio.wait(pending)
+        except asyncio.CancelledError as error:
+            interrupted = error
+            if cancel_on_interrupt:
+                for task in pending:
+                    task.cancel()
+        pending = {task for task in pending if not task.done()}
+    if interrupted is not None:
+        raise interrupted
+
+
+def task_failures(tasks: Iterable[asyncio.Task[Any]]) -> list[BaseException]:
+    """Return the exception of each finished task that failed or was cancelled."""
+    failures: list[BaseException] = []
+    for task in tasks:
+        if task.cancelled():
+            failures.append(asyncio.CancelledError())
+        else:
+            error = task.exception()
+            if error is not None:
+                failures.append(error)
+    return failures
+
+
 async def close_all(connections: list[_AsyncConnection]) -> list[BaseException]:
-    """Close every connection, even if some closes fail, and return the failures."""
-    results = await asyncio.gather(*(c.close() for c in connections), return_exceptions=True)
-    return [result for result in results if isinstance(result, BaseException)]
+    """Close every connection and return the failures.
+
+    Every close runs to completion even if this is cancelled, which is then
+    re-raised.
+    """
+    tasks = [asyncio.create_task(connection.close()) for connection in connections]
+    await settle(tasks)
+    return task_failures(tasks)
 
 
 async def connect_all(
@@ -527,8 +570,11 @@ async def connect_all(
         # for every borrow to settle and return the ones that succeeded.
         for task in tasks:
             task.cancel()
-        settled = await asyncio.gather(*tasks, return_exceptions=True)
-        await close_all([result for result in settled if isinstance(result, _AsyncConnection)])
+        with contextlib.suppress(asyncio.CancelledError):
+            await settle(tasks)
+        borrowed = [task.result() for task in tasks if not task_failures([task])]
+        with contextlib.suppress(asyncio.CancelledError):
+            await close_all(borrowed)
         raise
     connections = [result for result in results if isinstance(result, _AsyncConnection)]
     for result in results:
@@ -539,12 +585,14 @@ async def connect_all(
 
 
 async def close_pool(pool: _AsyncPool) -> list[BaseException]:
-    """Close the pool and return the failure instead of raising it."""
-    try:
-        await pool.aclose()
-    except Exception as error:  # pylint: disable=broad-exception-caught
-        return [error]
-    return []
+    """Close the pool and return the failure instead of raising it.
+
+    ``aclose()`` runs to completion even if this is cancelled, which is then
+    re-raised.
+    """
+    task = asyncio.create_task(pool.aclose())
+    await settle([task])
+    return task_failures([task])
 
 
 async def timed_aclose(pool: _AsyncPool) -> tuple[float, str | None]:
@@ -592,6 +640,7 @@ async def run_shutdown_matrix(
                 held: list[_AsyncConnection] = []
                 closing: asyncio.Task[tuple[float, str | None]] | None = None
                 pool_closed = False
+                teardown: list[BaseException] = []
                 try:
                     connections = await connect_all(connection_string, pool, count)
                     held = connections[:borrowed]
@@ -617,11 +666,16 @@ async def run_shutdown_matrix(
                     if borrowed:
                         tails.append((finished - returned) * 1000)
                 finally:
-                    teardown = await close_all(held)
-                    if closing is not None:
-                        await asyncio.gather(closing, return_exceptions=True)
-                    if not pool_closed:
-                        teardown += await close_pool(pool)
+                    # Nested so an interruption at any step still reaches pool closure.
+                    try:
+                        try:
+                            teardown += await close_all(held)
+                        finally:
+                            if closing is not None:
+                                await settle([closing])
+                    finally:
+                        if not pool_closed:
+                            teardown += await close_pool(pool)
                 if teardown:
                     raise teardown[0]
             row = {
@@ -718,6 +772,7 @@ async def run_saturation(
             modeled_admitted = waiters if max_waiting is None else min(waiters, max_waiting)
             waves = math.ceil(modeled_admitted / max_size)
             completed = False
+            teardown: list[BaseException] = []
             try:
                 holders = await connect_all(connection_string, pool, max_size)
                 tasks = [asyncio.create_task(waiter()) for _ in range(waiters)]
@@ -726,15 +781,25 @@ async def run_saturation(
                 await asyncio.sleep(hold_ms / 1000)
                 completed = True
             finally:
-                if not completed:
-                    for task in tasks:
-                        task.cancel()
-                teardown = await close_all(holders)
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                teardown += await close_pool(pool)
+                # Nested so an interruption while holders return or waiters
+                # run still cancels and joins the waiters and closes the pool.
+                try:
+                    try:
+                        if not completed:
+                            for task in tasks:
+                                task.cancel()
+                        teardown += await close_all(holders)
+                    except BaseException:
+                        for task in tasks:
+                            task.cancel()
+                        raise
+                    finally:
+                        await settle(tasks, cancel_on_interrupt=True)
+                finally:
+                    teardown += await close_pool(pool)
             if teardown:
                 raise teardown[0]
-            outcomes["other"] += sum(isinstance(r, BaseException) for r in results)
+            outcomes["other"] += len(task_failures(tasks))
 
             near_half = sum(w >= 0.5 * budget_ms for w in waits)
             near_80 = sum(w >= 0.8 * budget_ms for w in waits)

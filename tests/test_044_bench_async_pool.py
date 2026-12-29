@@ -155,6 +155,8 @@ class FakeConnection:
     async def close(self):
         world = self.world
         world.close_calls += 1
+        if world.close_delay and self.pool is not None:
+            await asyncio.sleep(world.close_delay)  # a return cleanup that takes time
         if not self.closed:
             self.closed = True
             if self.pool is not None:
@@ -172,6 +174,7 @@ class World:
         self.fail_connect_at = None
         self.fail_close_at = None
         self.fail_aclose = False
+        self.close_delay = 0
         self.slow_after_first = False
         self.identity_available = True
         self.leak_on_reset = None
@@ -241,6 +244,26 @@ async def cancel_after_first_borrow(coroutine, world):
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def cancel_when(coroutine, condition):
+    """Cancel a scenario once ``condition()`` holds; return tasks it left running."""
+    task = asyncio.create_task(coroutine)
+    while not condition():
+        assert not task.done(), "scenario finished before the cancellation point"
+        await asyncio.sleep(0.001)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    pending = [
+        other
+        for other in asyncio.all_tasks()
+        if other is not asyncio.current_task() and not other.done()
+    ]
+    for other in pending:
+        other.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    return pending
 
 
 # connect_all
@@ -314,6 +337,23 @@ def test_shutdown_cancel_during_connect_closes_borrow_and_pool(world):
     assert world.all_pools_closed()
 
 
+def test_shutdown_cancel_while_borrowers_return_closes_them_and_pool(world):
+    world.close_delay = 0.05
+
+    async def scenario():
+        # Calls 1-2 are the idle returns before aclose(); 3-4 are the borrowers.
+        pending = await cancel_when(
+            bench.run_shutdown_matrix("cs", [4], 0.5, 10, 1, BUDGETS),
+            lambda: world.close_calls >= 3,
+        )
+        assert not pending
+
+    run(scenario())
+    assert len(world.opened) == 4
+    assert not world.leaked()
+    assert world.all_pools_closed()
+
+
 def test_shutdown_return_start_metric_applies_only_to_borrowed_rows(world):
     rows = run(bench.run_shutdown_matrix("cs", [2], 0.5, 1, 2, BUDGETS))
     by_mode = {row["mode"]: row for row in rows}
@@ -359,6 +399,34 @@ def test_saturation_cancel_during_connect_closes_borrow_and_pool(world):
     world.slow_after_first = True
     run(cancel_after_first_borrow(bench.run_saturation("cs", 4, [1], 1, 4, BUDGETS), world))
     assert len(world.opened) == 1
+    assert not world.leaked()
+    assert world.all_pools_closed()
+
+
+def test_saturation_cancel_while_holders_return_joins_waiters_and_closes_pool(world):
+    world.close_delay = 0.05
+
+    async def scenario():
+        pending = await cancel_when(
+            bench.run_saturation("cs", 2, [2], 10, 2, BUDGETS), lambda: world.close_calls >= 1
+        )
+        assert not pending
+
+    run(scenario())
+    assert not world.leaked()
+    assert world.all_pools_closed()
+
+
+def test_saturation_cancel_while_waiters_run_joins_them_and_closes_pool(world):
+    async def scenario():
+        # Two holders, then a waiter has borrowed and is holding its connection.
+        pending = await cancel_when(
+            bench.run_saturation("cs", 2, [2], 50, 2, BUDGETS), lambda: len(world.opened) > 2
+        )
+        assert not pending
+
+    run(scenario())
+    assert len(world.opened) > 2
     assert not world.leaked()
     assert world.all_pools_closed()
 
