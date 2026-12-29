@@ -311,23 +311,23 @@ network I/O. Pooled user-assigned managed identity also rejects a password.
 Direct, unpooled Entra connections keep the behavior described above.
 
 A native runtime exposing `_ASYNC_POOL_RECOVERY_VERSION` also recovers borrowed
-pooled connections, SQL password, managed identity and service principal alike,
-after a broken session. Recovery is on by default: an omitted
-`ConnectRetryCount` means 1, as on direct async connections, so existing pools
-start recovering when the runtime is upgraded. `ConnectRetryCount` (0-255,
-default 1; `0` disables recovery) and `ConnectRetryInterval` (1-60 seconds,
-default 10) behave as on direct async connections and partition pooled reuse.
-Recovery runs only before a request is sent and never inside an open transaction
-or with unread results; a request that may have reached the server is not
-replayed. Failed, refused or cancelled recovery makes the connection unusable,
-and `close()` discards it. Entra recovery acquires a new token on the caller's
-event loop, so by default a pooled service principal's client secret is retained
-for the whole borrow, not just the connect call. Set `ConnectRetryCount=0` to
-opt out of recovery and keep the secret only for the connect call. A pooled
-`token_provider` connection is not recovered: an omitted `ConnectRetryCount`
-means 0 and a nonzero value is rejected with `InterfaceError` before the
-provider is called. Pooling runtimes without `_ASYNC_POOL_RECOVERY_VERSION`
-reject a nonzero `ConnectRetryCount`.
+pooled SQL password connections after a broken session. For these, an omitted
+`ConnectRetryCount` means 1, as on direct async connections, so existing SQL
+password pools start recovering when the runtime is upgraded. `ConnectRetryCount`
+(0-255, default 1; `0` disables recovery) and `ConnectRetryInterval` (1-60
+seconds, default 10) behave as on direct async connections and partition pooled
+reuse; they also retry a transient failure while the pool opens a new physical
+connection, as on a direct connect. Recovery runs only before a request is sent
+and never inside an open transaction or with unread results; a request that may
+have reached the server is not replayed. As on direct connections, recovery time
+counts against the timeout of the request that triggers it. Failed, refused or
+cancelled recovery makes the connection unusable, and `close()` discards it.
+Pooled Entra connections (managed identity, service principal and
+`ActiveDirectoryDefault`) and pooled `token_provider` connections are not
+recovered: an omitted `ConnectRetryCount` means 0 and a nonzero value is
+rejected with `InterfaceError` before any credential or provider is called and
+before any I/O. Pooling runtimes without `_ASYNC_POOL_RECOVERY_VERSION` reject a
+nonzero `ConnectRetryCount`.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based

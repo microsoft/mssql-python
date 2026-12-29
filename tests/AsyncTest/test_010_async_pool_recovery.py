@@ -1,4 +1,7 @@
-"""Transparent session recovery for connections borrowed from ``_AsyncPool``.
+"""Transparent session recovery for SQL password connections borrowed from ``_AsyncPool``.
+
+Pooled Entra and ``token_provider`` connections are not recovered; their
+ConnectRetryCount handling is covered in test_008_async_entra_fedauth.py.
 
 Live cases break a borrowed session with ``KILL`` from a separate admin session,
 the standard way to exercise ODBC connection resiliency. They check the login's
@@ -593,7 +596,7 @@ async def test_cancelled_recovery_preserves_cancelled_error(recovery_string, log
 
 
 @pytest.mark.parametrize("autocommit", (True, False))
-async def test_recovery_and_execution_share_the_query_timeout(
+async def test_recovery_counts_against_the_request_timeout(
     recovery_string, login_admin, autocommit
 ):
     with _temporary_login(login_admin, recovery_string) as (name, login_string):
@@ -608,16 +611,13 @@ async def test_recovery_and_execution_share_the_query_timeout(
             connection.timeout = 2
             cursor = connection.cursor()
             started = time.monotonic()
-            # The deadline expires during the slowed recovery login, so the diagnostic is
-            # a timeout rather than a login, I/O or exhausted-retry failure. Whether the
-            # reconnect loop or the statement deadline notices first decides which one.
+            # The first request after the KILL recovers: the statement itself, or the
+            # implicit BEGIN without autocommit. Its timeout expires during the slowed
+            # recovery login, so the diagnostic is a timeout rather than a login, I/O
+            # or exhausted-retry failure.
             with (
                 _close_timing_note(),
-                pytest.raises(
-                    OperationalError,
-                    match="Timeout Error: (Insufficient time to complete session recovery"
-                    "|Query timeout expired)",
-                ),
+                pytest.raises(OperationalError, match="Timeout Error"),
             ):
                 await cursor.execute("SELECT 1", use_prepare=False)
             assert time.monotonic() - started < 4
@@ -626,29 +626,52 @@ async def test_recovery_and_execution_share_the_query_timeout(
             await asyncio.wait_for(connection.close(), 10)
 
 
-@pytest.mark.parametrize("autocommit", (True, False))
-async def test_recovery_consumes_the_statement_timeout(recovery_string, login_admin, autocommit):
+async def test_recovery_consumes_the_statement_timeout(recovery_string, login_admin):
     with _temporary_login(login_admin, recovery_string) as (name, login_string):
         async with _borrowing() as borrow:
-            connection = await borrow(login_string, autocommit=autocommit)
+            connection = await borrow(login_string, autocommit=True)
             identity = await _identity(connection)
-            if not autocommit:
-                await connection.commit()
             _slow_later_logins(login_admin, name, 2)
             _kill(login_admin, identity)
             await _let_client_observe_close(login_admin, identity)
             connection.timeout = 4
             cursor = connection.cursor()
             started = time.monotonic()
-            # Recovery, before the statement or during the implicit BEGIN, leaves under
-            # two seconds of the four second budget for the three second statement.
+            # Recovery before the statement leaves under two seconds of its four second
+            # timeout for the three second statement.
             with (
                 _close_timing_note(),
-                pytest.raises(OperationalError, match="Query timeout expired"),
+                pytest.raises(OperationalError, match="Timeout Error"),
             ):
                 await cursor.execute("WAITFOR DELAY '00:00:03'", use_prepare=False)
             assert time.monotonic() - started < 5.5
             await cursor.close()
+            await asyncio.wait_for(connection.close(), 10)
+
+
+async def test_recovery_during_implicit_begin_leaves_the_statement_its_own_timeout(
+    recovery_string, login_admin
+):
+    with _temporary_login(login_admin, recovery_string) as (name, login_string):
+        async with _borrowing() as borrow:
+            connection = await borrow(login_string, autocommit=False)
+            identity = await _identity(connection)
+            await connection.commit()
+            _slow_later_logins(login_admin, name, 2)
+            _kill(login_admin, identity)
+            await _let_client_observe_close(login_admin, identity)
+            connection.timeout = 4
+            cursor = connection.cursor()
+            started = time.monotonic()
+            # As on a direct connection, recovery is charged to the implicit BEGIN that
+            # triggers it, not to the statement, so the three second statement still
+            # has its full four seconds.
+            with _close_timing_note():
+                await cursor.execute("WAITFOR DELAY '00:00:03'; SELECT 1", use_prepare=False)
+            assert (await cursor.fetchone())[0] == 1
+            assert time.monotonic() - started >= 4.5
+            await cursor.close()
+            await connection.commit()
             await asyncio.wait_for(connection.close(), 10)
 
 
