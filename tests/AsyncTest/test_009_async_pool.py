@@ -66,6 +66,14 @@ def _native_pools_token_provider():
     return type(version) is int and version >= 1
 
 
+def _native_pools_default():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_DEFAULT_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
 def _native_pool_recovers():
     try:
         version = getattr(load_py_core(), "_ASYNC_POOL_RECOVERY_VERSION", None)
@@ -89,6 +97,12 @@ requires_pooled_identity = pytest.mark.skipif(
 requires_pooled_token_provider = pytest.mark.skipif(
     not _native_pools_token_provider(),
     reason="installed mssql-python-rs predates pooled token providers",
+)
+# The entra_tenant signature predates pooled ActiveDirectoryDefault, so its support
+# is advertised by a module attribute.
+requires_pooled_default = pytest.mark.skipif(
+    not _native_pools_default(),
+    reason="installed mssql-python-rs predates pooled ActiveDirectoryDefault",
 )
 
 
@@ -1814,6 +1828,139 @@ async def test_pooled_token_provider_rejects_invalid_combinations_before_io(
     finally:
         listener.close()
         await pool.aclose()
+
+
+@pytest.mark.asyncio
+@requires_pooled_default
+@pytest.mark.parametrize("disabled", (False, True), ids=("enabled", "disabled"))
+@pytest.mark.parametrize(
+    ("options", "arguments"),
+    (
+        ("", {}),
+        ("", {"entra_tenant": ""}),
+        ("", {"entra_tenant": "common"}),
+        ("", {"entra_tenant": "Organizations"}),
+        ("", {"entra_tenant": "consumers"}),
+        ("", {"entra_tenant": "tenant/other"}),
+        ("", {"managed_identity_tenant": "test-tenant"}),
+        ("", {"entra_tenant": "test-tenant", "managed_identity_tenant": "test-tenant"}),
+        (
+            "",
+            {
+                "entra_tenant": "test-tenant",
+                "managed_identity_principal_id": "31111111-2222-3333-4444-555555555555",
+            },
+        ),
+        (";UID=11111111-2222-3333-4444-555555555555", {"entra_tenant": "test-tenant"}),
+        (";PWD=default-password", {"entra_tenant": "test-tenant"}),
+        (";ConnectRetryCount=1", {"entra_tenant": "test-tenant"}),
+        ("", {"entra_tenant": "test-tenant", "token_provider": True}),
+        ("", {"token_provider": True}),
+        ("", {"entra_tenant": "test-tenant", "pool": None}),
+    ),
+    ids=(
+        "missing-tenant",
+        "empty-tenant",
+        "common",
+        "organizations",
+        "consumers",
+        "path-tenant",
+        "managed-identity-alias",
+        "both-tenants",
+        "principal-id",
+        "uid",
+        "pwd",
+        "retry-count",
+        "provider-and-tenant",
+        "provider",
+        "without-pool",
+    ),
+)
+async def test_pooled_default_rejects_invalid_combinations_before_io(
+    monkeypatch, options, arguments, disabled
+):
+    constructed = Mock(side_effect=AssertionError("credential construction reached"))
+    aio = ModuleType("azure.identity.aio")
+    for name in (
+        "DefaultAzureCredential",
+        "ManagedIdentityCredential",
+        "ClientSecretCredential",
+    ):
+        setattr(aio, name, constructed)
+    monkeypatch.setitem(sys.modules, "azure.identity.aio", aio)
+
+    loopback = "127.0.0.1"  # DevSkim: ignore DS162092 - loopback-only preflight probe
+    listener = socket.socket()
+    listener.setblocking(False)
+    listener.bind((loopback, 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    pool = _AsyncPool(acquire_timeout=1, cleanup_timeout=1, shutdown_timeout=1)
+    if disabled:
+        pool.disable()
+
+    class ForbiddenProvider:
+        def get_token(self, _scope):
+            pytest.fail("token provider reached")
+
+    arguments = dict(arguments)
+    if arguments.pop("token_provider", False):
+        arguments["token_provider"] = ForbiddenProvider()
+    arguments.setdefault("pool", pool)
+    try:
+        with pytest.raises(InterfaceError):
+            await _AsyncConnection.connect(
+                f"Server={loopback},{port};Database=master;"
+                f"Authentication=ActiveDirectoryDefault{options}",
+                **arguments,
+            )
+        try:
+            connected, _ = await asyncio.wait_for(
+                asyncio.get_running_loop().sock_accept(listener),
+                timeout=0.25,
+            )
+        except asyncio.TimeoutError:
+            pass
+        else:
+            connected.close()
+            pytest.fail("invalid pooled Default configuration opened a socket")
+        constructed.assert_not_called()
+    finally:
+        listener.close()
+        await pool.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pooled", (True, False), ids=("pooled", "direct"))
+@pytest.mark.parametrize(
+    "authentication",
+    ("ActiveDirectoryDefault", "activedirectorydefault"),
+    ids=("exact", "casefold"),
+)
+async def test_default_rejects_managed_identity_principal_id_before_native(
+    monkeypatch, pooled, authentication
+):
+    constructed = Mock(side_effect=AssertionError("credential construction reached"))
+    aio = ModuleType("azure.identity.aio")
+    setattr(aio, "DefaultAzureCredential", constructed)
+    monkeypatch.setitem(sys.modules, "azure.identity.aio", aio)
+    load = Mock(side_effect=AssertionError("native runtime loaded"))
+    arguments = {"managed_identity_principal_id": "31111111-2222-3333-4444-555555555555"}
+    if pooled:
+        pool = object.__new__(_AsyncPool)
+        pool._native_pool = FakeNativePool()
+        pool._acquire_timeout = 10.0
+        arguments.update(pool=pool, entra_tenant="test-tenant")
+
+    with patch("mssql_python.async_query.async_connection.load_py_core", load):
+        with pytest.raises(InterfaceError, match="managed_identity_principal_id"):
+            await _AsyncConnection.connect(
+                f"Server=test-server.example.invalid;Authentication={authentication}",
+                **arguments,
+            )
+
+    load.assert_not_called()
+    constructed.assert_not_called()
 
 
 @pytest.mark.asyncio

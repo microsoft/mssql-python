@@ -178,11 +178,11 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
 connections. The pooling exceptions are managed identity, user-assigned or
-system-assigned, client-secret service principal authentication, a caller-owned
-`token_provider` and a raw access token, described below. This does not change
-synchronous authentication, synchronous query execution, or synchronous connection
-pooling. The async API remains under development and is not intended for
-production use.
+system-assigned, client-secret service principal authentication,
+`ActiveDirectoryDefault`, a caller-owned `token_provider` and a raw access token,
+described below. This does not change synchronous authentication, synchronous
+query execution, or synchronous connection pooling. The async API remains under
+development and is not intended for production use.
 
 Install the optional async Azure Identity dependencies:
 
@@ -307,6 +307,40 @@ connection = await _AsyncConnection.connect(
   application's responsibility
 - a pooled raw token is not recovered: a nonzero `ConnectRetryCount` is
   rejected with `InterfaceError` before I/O
+
+`Authentication=ActiveDirectoryDefault` can opt into the internal `_AsyncPool`
+when the installed native runtime advertises pooled Default support
+(`_ASYNC_POOL_DEFAULT_VERSION`); on a runtime without it pooled Default fails
+before any I/O. Supply the trusted concrete Azure Public tenant in
+`entra_tenant` and no `UID`, `PWD`, `token_provider`, `managed_identity_tenant`
+or `managed_identity_principal_id`; a missing, empty or multi-tenant (`common`,
+`organizations`, `consumers`) tenant is rejected with `InterfaceError` before
+any credential is created or socket is opened. With support:
+
+- each pooled connect creates one driver-owned `DefaultAzureCredential` on the
+  caller's event loop and requests one token for
+  `https://database.windows.net/.default` and the configured tenant, before pool
+  lookup and including when an idle session is reused
+- `DefaultAzureCredential` can resolve to a different identity over time, so the
+  returned token is the pool key: the same token reuses an idle session, while a
+  different token opens a new session and never reuses one logged in with
+  another token
+- the credential is closed exactly once after its work settles, including on
+  failure, cancellation and timeout; `_AsyncPool.aclose()` waits for pending
+  closes within its shutdown budget, and idle pooled sessions keep no reference
+  to the credential, its event loop or its contextvars
+- the token's `expires_on` is honored with the pool's refresh margin, and a
+  token already inside that margin fails
+- credential failures raise `OperationalError` with a sanitized cause,
+  cancellation raises `asyncio.CancelledError`, and an acquisition timeout raises
+  `OperationalError` with `pool_reason="AcquireTimeout"`; a token returned after
+  cancellation or timeout is discarded, and no other identity or unpooled
+  connection is tried
+- a pooled Default connection is not recovered: a nonzero `ConnectRetryCount`
+  is rejected with `InterfaceError` before any credential is created
+
+Without `pool`, `ActiveDirectoryDefault` keeps its direct behavior and requests
+the tenant from the server's validated authority.
 
 Certificate credentials, other Entra modes and `Trusted_Connection=Yes` remain
 unsupported with the async pool and fail before network I/O. Pooled
