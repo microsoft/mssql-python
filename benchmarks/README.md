@@ -75,17 +75,20 @@ The remaining scenarios are also opt-in:
   reports p50/p95/p99/max, the p99 and max share of `cleanup_timeout`, the
   checkout that follows each timed close (reset after that state; an untimed
   warm-up return is excluded and a final verification-only checkout checks
-  the last timed close), how often the same physical connection came back
-  (`sys.dm_exec_connections.connection_id` with `parent_connection_id IS
-  NULL`; without `VIEW SERVER STATE` the ID is unavailable and those checkouts
-  are counted as `reuse_unverified`, not reused), whether any of those
-  settings or temp tables differed from a fresh session's values after a
-  verified reuse (a state whose checked reset leaves anything behind records
-  it and stops at that cycle, reported as `stopped_early`, releasing that
-  connection untimed so the next setup cannot fail on a leftover temp table),
-  and any `close()` errors (a cleanup that overruns
+  the last timed close), how each checked checkout's physical connection
+  compares with the previous one (`sys.dm_exec_connections.connection_id`
+  with `parent_connection_id IS NULL`): `reused` (same ID), `replaced`
+  (different ID) or `reuse_unverified` (without `VIEW SERVER STATE` the ID is
+  unavailable), and any `close()` errors (a cleanup that overruns
   `cleanup_timeout` raises and discards the session; the close timer stops
-  before the error is recorded).
+  before the error is recorded). If any checked setting or temp table differs
+  from a fresh session's values at a checked checkout, whatever the identity
+  outcome, the state stops at that cycle and records why in `stopped_early`
+  (`reset leak`, `identity unknown` or `replacement differs from baseline`),
+  releasing that connection untimed so the next setup cannot fail on a
+  leftover temp table. `reset_leaks` counts only the verified-reuse case, so
+  check `stopped_early` as well as `reset_leaks`: a clean state has both
+  `reset_leaks` 0 and `stopped_early` null.
 - `--shutdown-matrix` times `aclose()` with K pooled connections
   (`--shutdown-connections`, `max_size` equals K), once all idle and once with
   a `--shutdown-borrowed` share still checked out and returned
@@ -125,7 +128,9 @@ that metadata query fails (for example without server state permission) the
 benchmark prints a warning and records the host as `unavailable`.
 
 `--json PATH` writes the environment banner fields, the command line, all
-arguments and every scenario's summary to one file.
+arguments and every scenario's summary to one file. The path is checked for
+writing before any database work, so a bad path fails at once with a usage
+error instead of after the run.
 
 ## Why Benchmarks?
 - To measure the efficiency of `pyodbc` and `mssql_python` in handling database operations.

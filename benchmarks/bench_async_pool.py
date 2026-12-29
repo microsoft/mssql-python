@@ -346,15 +346,19 @@ async def run_cleanup_matrix(
     table checked by ``SESSION_SQL`` differs from the fresh session's baseline.
     An untimed warm-up cycle comes first and its return is not checked; a
     final verification-only checkout checks the last timed close, so every
-    timed close has exactly one timed, checked checkout. If a checked checkout
-    differs from the baseline the cell records it, releases that connection
-    untimed and stops, so the row still reports the completed samples.
+    timed close has exactly one timed, checked checkout. Each checked checkout
+    counts as reused, replaced or identity unknown. If its settings differ from
+    the baseline the cell records why in ``stopped_early`` (reset leak,
+    identity unknown or replacement differs from baseline), releases that
+    connection untimed and stops, so the row still reports the completed
+    samples; ``reset_leaks`` counts only the verified-reuse case.
     Setup failures release the connection untimed and re-raise.
     """
     rows: list[dict[str, Any]] = []
     print(
         f"{'state':>22} {'count':>5} {'close p50':>9} {'p95':>8} {'p99':>8} {'max':>8} "
-        f"{'p99/bdg':>7} {'max/bdg':>7} {'reused':>6} {'unver':>5} {'leaks':>5} {'errors':>6} "
+        f"{'p99/bdg':>7} {'max/bdg':>7} {'reused':>6} {'unver':>5} {'repl':>4} {'leaks':>5} "
+        f"{'errors':>6} "
         f"{'chk p50':>8} {'chk p99':>8}"
     )
     identity_sql = CONNECTION_ID_SQL
@@ -381,7 +385,7 @@ async def run_cleanup_matrix(
         pool = make_pool(budgets, max_size=1)
         close_samples: list[float] = []
         checkout_samples: list[float] = []
-        reused = unverified = leaks = 0
+        reused = unverified = replaced = leaks = 0
         errors: Counter[str] = Counter()
         previous: str | None = None
         baseline: tuple[Any, ...] | None = None
@@ -408,25 +412,23 @@ async def run_cleanup_matrix(
                         baseline = settings
                     if iteration > 1:
                         checkout_samples.append(checkout_ms)
-                        verified_reuse = identity is not None and identity == previous
                         if identity is None or previous is None:
                             unverified += 1
-                        elif verified_reuse:
+                            outcome = "identity unknown"
+                        elif identity == previous:
                             reused += 1
+                            outcome = "reset leak"
+                        else:
+                            replaced += 1
+                            outcome = "replacement differs from baseline"
                         if settings != baseline:
                             # A leaked setting or temp table would make the
                             # next setup fail (CREATE TABLE) before the row is
                             # reported, so record it and stop this cell.
-                            if verified_reuse:
+                            # reset_leaks counts only a verified reuse.
+                            if outcome == "reset leak":
                                 leaks += 1
-                            stopped = {
-                                "cycle": iteration,
-                                "reason": (
-                                    "reset leak"
-                                    if verified_reuse
-                                    else "settings differ from a fresh session, reuse unverified"
-                                ),
-                            }
+                            stopped = {"cycle": iteration, "reason": outcome}
                     previous = identity
                     # The verification-only cycle leaves the session clean.
                     setup = statements if iteration <= iterations and stopped is None else []
@@ -483,6 +485,7 @@ async def run_cleanup_matrix(
             "max_budget_share": budget_share(summary["max_ms"], budgets.cleanup),
             "reused": reused,
             "reuse_unverified": unverified,
+            "replaced": replaced,
             "reset_leaks": leaks,
             "stopped_early": stopped,
             "close_errors": dict(errors),
@@ -491,7 +494,7 @@ async def run_cleanup_matrix(
         print(
             f"{name:>22} {len(close_samples):5d} {stats_text(close_samples)} "
             f"{row['p99_budget_share']:7.4f} {row['max_budget_share']:7.4f} "
-            f"{reused:6d} {unverified:5d} {leaks:5d} {sum(errors.values()):6d} "
+            f"{reused:6d} {unverified:5d} {replaced:4d} {leaks:5d} {sum(errors.values()):6d} "
             f"{statistics.median(checkout_samples):8.3f} {percentile(checkout_samples, 0.99):8.3f}"
         )
         if unverified:
@@ -863,7 +866,19 @@ def run_sync(connection_string: str, iterations: int) -> dict[str, Any]:
 
 
 def int_list(value: str) -> list[int]:
-    return [int(item) for item in value.split(",")]
+    """Parse a comma-separated integer list for argparse ``type=``."""
+    try:
+        return [int(item) for item in value.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected comma-separated integers: {value!r}") from None
+
+
+def float_list(value: str) -> list[float]:
+    """Parse a comma-separated number list for argparse ``type=``."""
+    try:
+        return [float(item) for item in value.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected comma-separated numbers: {value!r}") from None
 
 
 def run_scenario(scenario: Awaitable[Any]) -> Any:
@@ -885,8 +900,10 @@ def main() -> None:
         action="store_true",
         help="also run the queue depth x cancellation rate matrix",
     )
-    parser.add_argument("--depths", default="1,2,5,10", help="callers per max_size slot")
-    parser.add_argument("--cancel-rates", default="0,0.1,0.25")
+    parser.add_argument(
+        "--depths", type=int_list, default="1,2,5,10", help="callers per max_size slot"
+    )
+    parser.add_argument("--cancel-rates", type=float_list, default="0,0.1,0.25")
     parser.add_argument("--hold-ms", type=float, default=5.0)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument(
@@ -895,14 +912,14 @@ def main() -> None:
         help="also time return cleanup by borrowed session state",
     )
     parser.add_argument("--cleanup-iterations", type=int, default=20)
-    parser.add_argument("--unread-rows", default="10000,100000")
+    parser.add_argument("--unread-rows", type=int_list, default="10000,100000")
     parser.add_argument("--txn-rows", type=int, default=1000)
     parser.add_argument(
         "--shutdown-matrix",
         action="store_true",
         help="also time pool aclose() with idle and borrowed connections",
     )
-    parser.add_argument("--shutdown-connections", default="1,10,50,100")
+    parser.add_argument("--shutdown-connections", type=int_list, default="1,10,50,100")
     parser.add_argument("--shutdown-borrowed", type=float, default=0.5)
     parser.add_argument("--shutdown-hold-ms", type=float, default=100.0)
     parser.add_argument("--shutdown-repeats", type=int, default=3)
@@ -911,7 +928,9 @@ def main() -> None:
         action="store_true",
         help="also measure waiters while all max_size slots are borrowed",
     )
-    parser.add_argument("--saturation-levels", default="1,2,4", help="waiters per pool slot")
+    parser.add_argument(
+        "--saturation-levels", type=int_list, default="1,2,4", help="waiters per pool slot"
+    )
     parser.add_argument("--saturation-hold-ms", type=float, default=500.0)
     parser.add_argument(
         "--saturation-max-waiting",
@@ -923,13 +942,13 @@ def main() -> None:
     args = parser.parse_args()
     if min(args.iterations, args.concurrency, args.max_size) <= 0:
         parser.error("iterations, concurrency and max-size must be positive")
-    depths = int_list(args.depths)
-    cancel_rates = [float(value) for value in args.cancel_rates.split(",")]
+    depths: list[int] = args.depths
+    cancel_rates: list[float] = args.cancel_rates
     if min(depths) <= 0 or not all(0 <= rate <= 1 for rate in cancel_rates):
         parser.error("depths must be positive and cancel rates between 0 and 1")
-    unread_rows = int_list(args.unread_rows)
-    shutdown_connections = int_list(args.shutdown_connections)
-    saturation_levels = int_list(args.saturation_levels)
+    unread_rows: list[int] = args.unread_rows
+    shutdown_connections: list[int] = args.shutdown_connections
+    saturation_levels: list[int] = args.saturation_levels
     if min(*unread_rows, *shutdown_connections, *saturation_levels) <= 0:
         parser.error("unread rows, shutdown connections and saturation levels must be positive")
     if min(args.cleanup_iterations, args.txn_rows, args.shutdown_repeats) <= 0:
@@ -950,6 +969,16 @@ def main() -> None:
         args.max_size if args.saturation_max_waiting is None else args.saturation_max_waiting
     )
     budgets = Budgets(args.acquire_timeout, args.cleanup_timeout, args.shutdown_timeout)
+    if args.json:
+        # Fail before any database work rather than after the whole run.
+        existed = os.path.exists(args.json)
+        try:
+            with open(args.json, "a", encoding="utf-8"):
+                pass
+        except OSError as error:
+            parser.error(f"cannot write --json {args.json}: {error}")
+        if not existed:
+            os.remove(args.json)
 
     connection_string = os.environ.get("DB_CONNECTION_STRING")
     if not connection_string:
