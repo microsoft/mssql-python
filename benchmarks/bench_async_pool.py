@@ -36,14 +36,20 @@ ROWSET_SQL = (
         f"(VALUES (0),(0),(0),(0),(0),(0),(0),(0),(0),(0)) AS d{level}(x)" for level in range(1, 10)
     )
 )
-# Physical session identity, then every setting the session-state workload
+# Physical connection identity: the connection_id of the session's physical
+# (non-MARS) connection. A replacement session can reuse a SPID, so SPID-based
+# identity can count a replacement as reuse. Needs VIEW SERVER STATE; without
+# it the identity is NULL and reuse is reported as unverified.
+CONNECTION_ID_SQL = (
+    "(SELECT TOP (1) CONVERT(VARCHAR(36), connection_id) FROM sys.dm_exec_connections "
+    "WHERE session_id = @@SPID AND parent_connection_id IS NULL)"
+)
+# Physical connection identity, then every setting the session-state workload
 # changes (LOCK_TIMEOUT, TEXTSIZE, ANSI_WARNINGS) and the temp tables the
 # workloads create. Checkout reset must return all of these to a fresh
 # session's values.
 SESSION_SQL = (
-    "SELECT @@SPID, CONVERT(VARCHAR(30), (SELECT TOP (1) connect_time "
-    "FROM sys.dm_exec_connections WHERE session_id = @@SPID), 126), "
-    "@@LOCK_TIMEOUT, @@TEXTSIZE, @@OPTIONS & 8, "
+    "SELECT {identity}, @@LOCK_TIMEOUT, @@TEXTSIZE, @@OPTIONS & 8, "
     "OBJECT_ID('tempdb..#bench_state'), OBJECT_ID('tempdb..#bench_pending')"
 )
 SESSION_STATE_SQL = (
@@ -335,32 +341,47 @@ async def run_cleanup_matrix(
     A single-slot pool keeps one physical session. Each sample borrows it,
     records its identity, leaves it in the given state and times ``close()``.
     The following checkout is timed too, so it includes reset after that state,
-    and reports whether the same physical session came back and whether any
-    setting or temp table checked by ``SESSION_SQL`` differs from the fresh
-    session's baseline. An untimed warm-up cycle comes first and its return is
-    not checked; a final verification-only checkout checks the last timed
-    close, so every timed close has exactly one timed, checked checkout.
+    and reports whether the same physical connection (``connection_id``) came
+    back, or that it could not be verified, and whether any setting or temp
+    table checked by ``SESSION_SQL`` differs from the fresh session's baseline.
+    An untimed warm-up cycle comes first and its return is not checked; a
+    final verification-only checkout checks the last timed close, so every
+    timed close has exactly one timed, checked checkout.
     Setup failures release the connection untimed and re-raise.
     """
     rows: list[dict[str, Any]] = []
     print(
         f"{'state':>22} {'count':>5} {'close p50':>9} {'p95':>8} {'p99':>8} {'max':>8} "
-        f"{'p99/bdg':>7} {'max/bdg':>7} {'reused':>6} {'leaks':>5} {'errors':>6} "
+        f"{'p99/bdg':>7} {'max/bdg':>7} {'reused':>6} {'unver':>5} {'leaks':>5} {'errors':>6} "
         f"{'chk p50':>8} {'chk p99':>8}"
     )
+    identity_sql = CONNECTION_ID_SQL
     connection = await _AsyncConnection.connect(connection_string, autocommit=True)
     try:
         for count in sorted({*unread_rows, txn_rows, 1000}):
             await verify_rowset(connection, count)
+        cursor = connection.cursor()
+        try:
+            await cursor.execute(f"SELECT {CONNECTION_ID_SQL}")
+            await cursor.fetchall()
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            identity_sql = "NULL"
+            print(
+                f"warning: connection_id unavailable ({error}); reuse is reported as unverified",
+                file=sys.stderr,
+            )
+        finally:
+            await cursor.close()
     finally:
         await connection.close()
+    session_sql = SESSION_SQL.format(identity=identity_sql)
     for name, autocommit, statements in cleanup_states(unread_rows, txn_rows):
         pool = make_pool(budgets, max_size=1)
         close_samples: list[float] = []
         checkout_samples: list[float] = []
-        reused = leaks = 0
+        reused = unverified = leaks = 0
         errors: Counter[str] = Counter()
-        previous: tuple[Any, ...] | None = None
+        previous: str | None = None
         baseline: tuple[Any, ...] | None = None
         try:
             # Cycle 0 is an untimed warm-up whose fresh session supplies the
@@ -377,14 +398,16 @@ async def run_cleanup_matrix(
                 checkout_ms = (time.perf_counter() - started) * 1000
                 try:
                     cursor = connection.cursor()
-                    await cursor.execute(SESSION_SQL)
+                    await cursor.execute(session_sql)
                     session = tuple((await cursor.fetchall())[0])
-                    identity, settings = session[:2], session[2:]
+                    identity, settings = session[0], session[1:]
                     if baseline is None:
                         baseline = settings
                     if iteration > 1:
                         checkout_samples.append(checkout_ms)
-                        if identity == previous:
+                        if identity is None or previous is None:
+                            unverified += 1
+                        elif identity == previous:
                             reused += 1
                             if settings != baseline:
                                 leaks += 1
@@ -398,8 +421,8 @@ async def run_cleanup_matrix(
                     if iteration == 0 and name == "session state":
                         # The leak check is only meaningful if the workload
                         # changes every checked setting and creates its table.
-                        await cursor.execute(SESSION_SQL)
-                        applied = tuple((await cursor.fetchall())[0])[2:]
+                        await cursor.execute(session_sql)
+                        applied = tuple((await cursor.fetchall())[0])[1:]
                         changed = [new != old for new, old in zip(applied, baseline)]
                         # LOCK_TIMEOUT, TEXTSIZE, ANSI_WARNINGS, #bench_state; not #bench_pending
                         if changed != [True, True, True, True, False]:
@@ -411,16 +434,21 @@ async def run_cleanup_matrix(
                     with contextlib.suppress(Exception):
                         await connection.close()
                     raise
+                close_error: Exception | None = None
                 started = time.perf_counter()
                 try:
                     await connection.close()
                 except Exception as error:  # pylint: disable=broad-exception-caught
-                    if measured_close:
-                        errors[
-                            f"{type(error).__name__}: {str(error).split('DDBC Error: ')[-1]}"
-                        ] += 1
+                    close_error = error
+                # Stop the timer before any error handling.
+                close_ms = (time.perf_counter() - started) * 1000
                 if measured_close:
-                    close_samples.append((time.perf_counter() - started) * 1000)
+                    close_samples.append(close_ms)
+                    if close_error is not None:
+                        errors[
+                            f"{type(close_error).__name__}: "
+                            f"{str(close_error).split('DDBC Error: ')[-1]}"
+                        ] += 1
         finally:
             await pool.aclose()
         summary = summarize(close_samples)
@@ -432,6 +460,7 @@ async def run_cleanup_matrix(
             "p99_budget_share": budget_share(summary["p99_ms"], budgets.cleanup),
             "max_budget_share": budget_share(summary["max_ms"], budgets.cleanup),
             "reused": reused,
+            "reuse_unverified": unverified,
             "reset_leaks": leaks,
             "close_errors": dict(errors),
         }
@@ -439,12 +468,48 @@ async def run_cleanup_matrix(
         print(
             f"{name:>22} {len(close_samples):5d} {stats_text(close_samples)} "
             f"{row['p99_budget_share']:7.4f} {row['max_budget_share']:7.4f} "
-            f"{reused:6d} {leaks:5d} {sum(errors.values()):6d} "
+            f"{reused:6d} {unverified:5d} {leaks:5d} {sum(errors.values()):6d} "
             f"{statistics.median(checkout_samples):8.3f} {percentile(checkout_samples, 0.99):8.3f}"
         )
+        if unverified:
+            print(f"{'':>22} reuse unverified x{unverified}: physical connection_id unavailable")
         for message, count in errors.items():
             print(f"{'':>22} close error x{count}: {message}")
     return rows
+
+
+async def close_all(connections: list[_AsyncConnection]) -> list[BaseException]:
+    """Close every connection, even if some closes fail, and return the failures."""
+    results = await asyncio.gather(*(c.close() for c in connections), return_exceptions=True)
+    return [result for result in results if isinstance(result, BaseException)]
+
+
+async def connect_all(
+    connection_string: str, pool: _AsyncPool, count: int
+) -> list[_AsyncConnection]:
+    """Borrow ``count`` connections; if any fails, close the rest and re-raise."""
+    results = await asyncio.gather(
+        *(
+            _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
+            for _ in range(count)
+        ),
+        return_exceptions=True,
+    )
+    connections = [result for result in results if isinstance(result, _AsyncConnection)]
+    for result in results:
+        if isinstance(result, BaseException):
+            await close_all(connections)
+            raise result
+    return connections
+
+
+async def close_pool(pool: _AsyncPool) -> list[BaseException]:
+    """Close the pool and return the failure instead of raising it."""
+    try:
+        await pool.aclose()
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        return [error]
+    return []
 
 
 async def timed_aclose(pool: _AsyncPool) -> tuple[float, str | None]:
@@ -469,14 +534,17 @@ async def run_shutdown_matrix(
     ``max_size`` equals K. In the borrowed mode a share of the K connections is
     still checked out when ``aclose()`` starts and is returned after
     ``hold_ms``, so the elapsed time includes that wait and the return cleanup.
-    ``after_ret`` is the time from the borrowers starting to return to
-    ``aclose()`` finishing, so it covers their return cleanup; it is negative
-    when ``aclose()`` gave up first (ShutdownTimeout).
+    ``from_ret`` (``return_start_to_aclose_end``) is the time from the
+    borrowers starting to return to ``aclose()`` finishing, so it covers their
+    return cleanup; it is negative when ``aclose()`` gave up first
+    (ShutdownTimeout) and does not apply to idle rows. Teardown (closing any
+    still-borrowed connections, joining ``aclose()`` and closing the pool)
+    runs even if a step fails, and the original error is re-raised.
     """
     rows: list[dict[str, Any]] = []
     print(
         f"{'conns':>5} {'mode':>8} {'borrowed':>8} {'runs':>4} {'p50 ms':>9} {'max ms':>9} "
-        f"{'max/bdg':>7} {'after_ret':>9} {'errors':>6}"
+        f"{'max/bdg':>7} {'from_ret':>9} {'errors':>6}"
     )
     for count in connection_counts:
         for mode in ("idle", "borrowed"):
@@ -486,46 +554,58 @@ async def run_shutdown_matrix(
             errors: Counter[str] = Counter()
             for _ in range(repeats):
                 pool = make_pool(budgets, max_size=count)
-                connections = await asyncio.gather(
-                    *(
-                        _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
-                        for _ in range(count)
-                    )
-                )
-                await asyncio.gather(*(c.close() for c in connections[borrowed:]))
-                started = time.perf_counter()
-                closing = asyncio.create_task(timed_aclose(pool))
-                if borrowed:
-                    await asyncio.sleep(hold_ms / 1000)
-                returned = time.perf_counter()
-                if borrowed:
-                    results = await asyncio.gather(
-                        *(c.close() for c in connections[:borrowed]), return_exceptions=True
-                    )
-                    failed = sum(isinstance(r, BaseException) for r in results)
-                    if failed:
-                        errors["return"] += failed
-                finished, reason = await closing
-                if reason:
-                    errors[reason] += 1
-                    await pool.aclose()  # a later aclose() finishes a timed-out shutdown
-                samples.append((finished - started) * 1000)
-                tails.append((finished - returned) * 1000)
+                held: list[_AsyncConnection] = []
+                closing: asyncio.Task[tuple[float, str | None]] | None = None
+                pool_closed = False
+                try:
+                    connections = await connect_all(connection_string, pool, count)
+                    held = connections[:borrowed]
+                    failures = await close_all(connections[borrowed:])
+                    if failures:
+                        raise failures[0]
+                    started = time.perf_counter()
+                    closing = asyncio.create_task(timed_aclose(pool))
+                    if borrowed:
+                        await asyncio.sleep(hold_ms / 1000)
+                    returned = time.perf_counter()
+                    if borrowed:
+                        returning, held = held, []
+                        failed = len(await close_all(returning))
+                        if failed:
+                            errors["return"] += failed
+                    finished, reason = await closing
+                    if reason:
+                        errors[reason] += 1
+                        await pool.aclose()  # a later aclose() finishes a timed-out shutdown
+                    pool_closed = True
+                    samples.append((finished - started) * 1000)
+                    if borrowed:
+                        tails.append((finished - returned) * 1000)
+                finally:
+                    teardown = await close_all(held)
+                    if closing is not None:
+                        await asyncio.gather(closing, return_exceptions=True)
+                    if not pool_closed:
+                        teardown += await close_pool(pool)
+                if teardown:
+                    raise teardown[0]
             row = {
                 "connections": count,
                 "mode": mode,
                 "borrowed": borrowed,
                 "hold_ms": hold_ms if borrowed else 0,
                 "aclose": summarize(samples),
-                "after_last_return": summarize(tails),
+                # Signed: negative when aclose() timed out before the returns.
+                "return_start_to_aclose_end": summarize(tails) if borrowed else None,
                 "max_budget_share": budget_share(max(samples), budgets.shutdown),
                 "errors": dict(errors),
             }
             rows.append(row)
+            tail_text = f"{statistics.median(tails):9.3f}" if tails else f"{'-':>9}"
             print(
                 f"{count:5d} {mode:>8} {borrowed:8d} {repeats:4d} "
                 f"{statistics.median(samples):9.3f} {max(samples):9.3f} "
-                f"{row['max_budget_share']:7.4f} {statistics.median(tails):9.3f} "
+                f"{row['max_budget_share']:7.4f} {tail_text} "
                 f"{sum(errors.values()):6d}"
             )
             for reason, failures in errors.items():
@@ -548,8 +628,13 @@ async def run_saturation(
     ``hold_ms``. With unlimited ``max_waiting`` waiters are served in
     ``level`` waves; with ``max_waiting=bounded_waiting`` callers beyond that
     limit get WaitQueueFull at once, so only the admitted waiters form waves.
-    The last admitted wave waits roughly ``waves * hold_ms``. Each level runs
-    with unlimited ``max_waiting`` and with ``max_waiting=bounded_waiting``.
+    The admitted count is modeled as ``min(waiters, max_waiting)``, assuming
+    every caller reaches admission while all slots are held; it is not the
+    observed count. The last admitted wave waits roughly ``waves * hold_ms``.
+    Each level runs with unlimited ``max_waiting`` and with
+    ``max_waiting=bounded_waiting``. Teardown (closing holders, joining
+    waiters and closing the pool) runs even if a step fails, and the original
+    error is re-raised; waiters are cancelled first if the run itself failed.
     """
     rows: list[dict[str, Any]] = []
     budget_ms = budgets.acquire * 1000
@@ -562,12 +647,8 @@ async def run_saturation(
     for max_waiting in (None, bounded_waiting):
         for level in levels:
             pool = make_pool(budgets, max_size, max_waiting)
-            holders = await asyncio.gather(
-                *(
-                    _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
-                    for _ in range(max_size)
-                )
-            )
+            holders: list[_AsyncConnection] = []
+            tasks: list[asyncio.Task[None]] = []
             outcomes: Counter[str] = Counter()
             waits: list[float] = []
             rejections: list[float] = []
@@ -599,16 +680,26 @@ async def run_saturation(
                 outcomes["done"] += 1
 
             waiters = level * max_size
-            admitted = waiters if max_waiting is None else min(waiters, max_waiting)
-            waves = math.ceil(admitted / max_size)
-            tasks = [asyncio.create_task(waiter()) for _ in range(waiters)]
-            await asyncio.sleep(0)
-            ready.set()
-            await asyncio.sleep(hold_ms / 1000)
-            await asyncio.gather(*(c.close() for c in holders))
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            modeled_admitted = waiters if max_waiting is None else min(waiters, max_waiting)
+            waves = math.ceil(modeled_admitted / max_size)
+            completed = False
+            try:
+                holders = await connect_all(connection_string, pool, max_size)
+                tasks = [asyncio.create_task(waiter()) for _ in range(waiters)]
+                await asyncio.sleep(0)
+                ready.set()
+                await asyncio.sleep(hold_ms / 1000)
+                completed = True
+            finally:
+                if not completed:
+                    for task in tasks:
+                        task.cancel()
+                teardown = await close_all(holders)
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                teardown += await close_pool(pool)
+            if teardown:
+                raise teardown[0]
             outcomes["other"] += sum(isinstance(r, BaseException) for r in results)
-            await pool.aclose()
 
             near_half = sum(w >= 0.5 * budget_ms for w in waits)
             near_80 = sum(w >= 0.8 * budget_ms for w in waits)
@@ -623,7 +714,8 @@ async def run_saturation(
                 "max_budget_share": budget_share(max(waits), budgets.acquire) if waits else None,
                 "queue_full_rejection": summarize(rejections),
                 "acquire_timeout_raised": summarize(timeouts),
-                "admitted_waiters": admitted,
+                # Modeled as min(waiters, max_waiting), not observed admissions.
+                "modeled_admitted_waiters": modeled_admitted,
                 "expected_waves": waves,
                 "expected_last_wave_ms": waves * hold_ms,
             }

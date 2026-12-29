@@ -75,25 +75,39 @@ The remaining scenarios are also opt-in:
   reports p50/p95/p99/max, the p99 and max share of `cleanup_timeout`, the
   checkout that follows each timed close (reset after that state; an untimed
   warm-up return is excluded and a final verification-only checkout checks
-  the last timed close), how often the same physical session came back, whether any of those settings or temp tables differed
-  from a fresh session's values after reset, and any `close()` errors (a
-  cleanup that overruns `cleanup_timeout` raises and discards the session).
+  the last timed close), how often the same physical connection came back
+  (`sys.dm_exec_connections.connection_id` with `parent_connection_id IS
+  NULL`; without `VIEW SERVER STATE` the ID is unavailable and those checkouts
+  are counted as `reuse_unverified`, not reused), whether any of those
+  settings or temp tables differed from a fresh session's values after a
+  verified reuse, and any `close()` errors (a cleanup that overruns
+  `cleanup_timeout` raises and discards the session; the close timer stops
+  before the error is recorded).
 - `--shutdown-matrix` times `aclose()` with K pooled connections
   (`--shutdown-connections`, `max_size` equals K), once all idle and once with
   a `--shutdown-borrowed` share still checked out and returned
   `--shutdown-hold-ms` after `aclose()` starts. Each cell repeats
   `--shutdown-repeats` times and reports the share of `shutdown_timeout` used,
-  the time from the borrowers starting to return to `aclose()` finishing, and any
-  `ShutdownTimeout` (after which the scenario calls `aclose()` again).
+  the time from the borrowers starting to return to `aclose()` finishing
+  (`return_start_to_aclose_end`, signed so it is negative when `aclose()` gave
+  up first, and `null` for idle rows), and any `ShutdownTimeout` (after which
+  the scenario calls `aclose()` again).
 - `--saturation` borrows all `--max-size` slots, then starts
   `--saturation-levels` waiters per slot. Holders and waiters keep their
   connection for `--saturation-hold-ms`, so the last admitted wave waits about
   `waves * hold`, where `waves` is `level` with unlimited `max_waiting` and
-  covers only the admitted waiters when it is bounded. Rows report
+  covers only the admitted waiters when it is bounded. The admitted count
+  (`modeled_admitted_waiters`) is modeled as `min(waiters, max_waiting)`,
+  assuming every caller reaches admission while all slots are held; it is not
+  observed. Rows report
   completions, `AcquireTimeout` and `WaitQueueFull` counts, waits at or above
   50% and 80% of `acquire_timeout`, the wait distribution and the expected
   last-wave wait, with unlimited `max_waiting` and then bounded at
   `--saturation-max-waiting` (a positive integer; default `--max-size`).
+
+The shutdown and saturation scenarios always close still-borrowed connections,
+join their waiters and close the pool, even when an acquisition or close fails,
+and then re-raise the original error.
 
 ```bash
 python benchmarks/bench_async_pool.py --iterations 200 --max-size 10 \
