@@ -20,14 +20,19 @@ Scope:
     ``token_provider`` is pooled when the native runtime advertises
     ``_ASYNC_POOL_TOKEN_PROVIDER_VERSION``: it is awaited once per connect,
     including on reuse, and its exact token keys the pool; the driver never
-    closes it. ``ActiveDirectoryDefault`` is pooled when the runtime advertises
+    closes it. A raw token in ``attrs_before[SQL_COPT_SS_ACCESS_TOKEN]`` is
+    pooled when the native runtime advertises ``_ASYNC_POOL_RAW_TOKEN_VERSION``:
+    its exact token keys the pool with unknown expiry and is never refreshed.
+    Exact tokens with the same options share one rotation family, so admitting
+    a different token retires the idle sessions of earlier tokens.
+    ``ActiveDirectoryDefault`` is pooled when the runtime advertises
     ``_ASYNC_POOL_DEFAULT_VERSION``: it needs ``entra_tenant`` and no UID, PWD,
     ``managed_identity_tenant`` or ``managed_identity_principal_id``, and each
     connect creates one driver-owned ``DefaultAzureCredential`` that requests
     that tenant before lookup, is closed once its work settles, and keys the
     pool by its exact token, because Default can resolve to a different
-    identity. Certificate credentials, Trusted_Connection=Yes, other Entra modes
-    and raw access tokens are rejected with ``InterfaceError`` before any I/O.
+    identity. Certificate credentials, Trusted_Connection=Yes and other Entra
+    modes are rejected with ``InterfaceError`` before any I/O.
     ConnectRetryCount follows the Recovery rules below.
     ``mssql_python.pooling(...)`` controls only the sync pool, and this pool does
     not change sync behavior.
@@ -51,10 +56,10 @@ Recovery:
     recovery time counts against the timeout of the request that triggers it,
     and cancellation stops recovery and raises ``CancelledError``. Pooled Entra
     connections (managed identity, service principal and
-    ``ActiveDirectoryDefault``) and pooled ``token_provider`` connections are not
-    recovered: an omitted ConnectRetryCount is treated as zero and a nonzero one
-    is rejected with ``InterfaceError`` before any credential or provider is
-    called and before any I/O. Pooling runtimes without
+    ``ActiveDirectoryDefault``), pooled ``token_provider`` connections and pooled
+    raw tokens are not recovered: an omitted ConnectRetryCount is treated as
+    zero and a nonzero one is rejected with ``InterfaceError`` before any
+    credential or provider is called and before any I/O. Pooling runtimes without
     ``_ASYNC_POOL_RECOVERY_VERSION`` reject a nonzero ConnectRetryCount and
     treat an omitted one as zero.
 
@@ -79,12 +84,12 @@ Keys:
     Connections are reused only between requests whose effective settings
     match: endpoint, database, SQL login and password or Entra tenant, auth
     mode, normalized client ID, system-assigned principal ID and credential
-    fingerprint, or exact provider or Default token, application name and
+    fingerprint, or exact provider, raw or Default token, application name and
     intent, TLS and certificate settings, packet size, keep-alive, IP
     preference, login timeout and recovery settings. Rotating a client secret,
-    provider token or Default token selects a different physical session.
-    Autocommit and ``isolation_level`` are reapplied to each checkout and do not
-    partition.
+    provider token, raw token or Default token selects a different physical
+    session. Autocommit and ``isolation_level`` are reapplied to each checkout
+    and do not partition.
 
 Connect:
     ``_AsyncConnection.connect(..., pool=pool)`` waits in FIFO order for

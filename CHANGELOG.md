@@ -17,8 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   connection, as on a direct connect. A request that may have reached the
   server is never replayed, and open transactions are not recovered. Pooled
   Entra connections (managed identity, service principal and
-  `ActiveDirectoryDefault`) and pooled `token_provider` connections are not
-  recovered: an omitted `ConnectRetryCount` means 0 and a nonzero one is
+  `ActiveDirectoryDefault`), pooled `token_provider` connections and pooled
+  raw tokens are not recovered: an omitted `ConnectRetryCount` means 0 and a
+  nonzero one is
   rejected with `InterfaceError` before any I/O. Pooling runtimes without
   `_ASYNC_POOL_RECOVERY_VERSION` still treat an omitted value as 0 and reject
   a nonzero one.
