@@ -3367,6 +3367,95 @@ class TestConnectionPoolKey:
             connect("Server=test;Database=testdb;Authentication=ActiveDirectoryDefault")
 
 
+class TestIntegratedPoolKey:
+    """Trusted_Connection logins authenticate as the caller's OS identity, which
+    the connection string does not name, so the pool key carries a hash of it."""
+
+    INTEGRATED = "Server=localhost;Database=testdb;Trusted_Connection=yes"
+
+    def _connect(self, mock_ddbc_conn, identity, conn_str=INTEGRATED):
+        mock_ddbc_conn.return_value = MagicMock()
+        from mssql_python import connect
+
+        with patch(
+            "mssql_python.connection.integrated_identity_key", return_value=identity
+        ) as lookup:
+            conn = connect(conn_str)
+        args, _ = mock_ddbc_conn.call_args
+        conn.close()
+        return conn, args, lookup
+
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_identities_get_separate_pool_keys(self, mock_ddbc_conn):
+        alice, alice_args, _ = self._connect(mock_ddbc_conn, "a" * 64)
+        alice_again, _, _ = self._connect(mock_ddbc_conn, "a" * 64)
+        bob, bob_args, _ = self._connect(mock_ddbc_conn, "b" * 64)
+
+        assert alice._pool_key == alice.connection_str + "\x00int:" + "a" * 64
+        assert alice_again._pool_key == alice._pool_key
+        assert bob._pool_key != alice._pool_key
+        assert alice_args[1] is True and bob_args[1] is True
+        assert alice_args[3] == alice._pool_key and bob_args[3] == bob._pool_key
+
+    @pytest.mark.parametrize("value", ["yes", "True", " YES "])
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_trusted_connection_spellings_are_keyed(self, mock_ddbc_conn, value):
+        conn, _, lookup = self._connect(
+            mock_ddbc_conn,
+            "a" * 64,
+            f"Server=localhost;Database=testdb;Trusted_Connection={value}",
+        )
+        lookup.assert_called_once_with()
+        assert "\x00int:" in conn._pool_key
+
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_unreadable_identity_connects_without_pooling(self, mock_ddbc_conn):
+        conn, args, _ = self._connect(mock_ddbc_conn, None)
+
+        assert args[1] is False
+        assert conn._pool_key == ""
+
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_non_integrated_logins_do_not_read_the_identity(self, mock_ddbc_conn):
+        for conn_str in (
+            "Server=localhost;Database=testdb;UID=sa;PWD=secret",
+            "Server=localhost;Database=testdb;Trusted_Connection=no",
+        ):
+            conn, args, lookup = self._connect(mock_ddbc_conn, "a" * 64, conn_str)
+            lookup.assert_not_called()
+            assert conn._pool_key == ""
+            assert args[1] is True
+
+    def test_identity_key_is_a_hash_of_the_os_identity(self):
+        from mssql_python import _integrated_identity
+
+        raw = "krb:alice@EXAMPLE.COM\x00FILE:/tmp/krb5cc_1000"
+        reader = "_windows_identity" if sys.platform == "win32" else "_kerberos_identity"
+        with patch.object(_integrated_identity, reader, return_value=raw):
+            key = _integrated_identity.integrated_identity_key()
+        assert len(key) == 64 and int(key, 16) >= 0
+        assert "alice" not in key and "krb5cc" not in key
+
+    @pytest.mark.parametrize("outcome", [None, "", RuntimeError("no cache")])
+    def test_identity_lookup_failures_return_none(self, outcome):
+        from mssql_python import _integrated_identity
+
+        reader = "_windows_identity" if sys.platform == "win32" else "_kerberos_identity"
+        kwargs = (
+            {"side_effect": outcome}
+            if isinstance(outcome, Exception)
+            else {"return_value": outcome}
+        )
+        with patch.object(_integrated_identity, reader, **kwargs):
+            assert _integrated_identity.integrated_identity_key() is None
+
+    def test_identity_lookup_runs_on_this_platform(self):
+        from mssql_python._integrated_identity import integrated_identity_key
+
+        key = integrated_identity_key()
+        assert key is None or (len(key) == 64 and int(key, 16) >= 0)
+
+
 class TestTokenFactoryLazyAcquisition:
     """Part C: when the pool key is known *without* a token (MSI, whose
     identity is the client id), token acquisition is deferred to a callback the
