@@ -805,13 +805,30 @@ jobs:
 
       echo "hv_support=$(sysctl -n kern.hv_support 2>/dev/null || echo n/a) arch=$(uname -m) cpus=$(sysctl -n hw.ncpu)"
       SECONDS=0
-      missing=()
-      docker --version || missing+=(docker)
-      colima version || missing+=(colima)
-      if [ "${#missing[@]}" -gt 0 ]; then
-        brew install "${missing[@]}"
+      # EXPERIMENT D: hash-pinned upstream release binaries instead of Homebrew,
+      # which builds go, docker and lima from source on Intel Sonoma (9-13 min).
+      tools="$AGENT_TEMPDIRECTORY/container-tools"
+      mkdir -p "$tools/bin"
+      fetch() { curl -fsSL --retry 3 -o "$1" "$2"; echo "$3  $1" | shasum -a 256 -c -; }
+      if ! docker --version; then
+        fetch "$tools/docker.tgz" https://download.docker.com/mac/static/stable/x86_64/docker-29.9.3.tgz \
+          f7d8f835391cd0a8c676d9a8d2547f909da6a2d029595943b0ce8d5f169abe47
+        tar -xzf "$tools/docker.tgz" -C "$tools/bin" --strip-components=1 docker/docker
       fi
-      echo "brew phase took ${SECONDS}s"
+      if ! colima version; then
+        fetch "$tools/lima.tgz" https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz \
+          56a2c9f6a78267d333ebd48da3e254898dc5dce81eb16757e8908404de909baf
+        tar -xzf "$tools/lima.tgz" -C "$tools"
+        fetch "$tools/bin/colima" https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64 \
+          3082737fe8a98afda11cba7d9a20b6e56fe80c6153464beda04bec630758770b
+        chmod +x "$tools/bin/colima"
+      fi
+      export PATH="$tools/bin:$PATH"
+      echo "##vso[task.prependpath]$tools/bin"
+      docker --version
+      colima version
+      limactl --version
+      echo "tool phase took ${SECONDS}s"
     displayName: 'Prepare CMake, Docker and Colima'
 
   - script: |

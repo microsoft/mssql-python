@@ -38,7 +38,11 @@ jobs:
 
   - bash: |
       set -euo pipefail
-      brew install openssl@3 pkgconf
+      # EXPERIMENT D: reuse the hosted image's OpenSSL/pkg-config; brew upgrades build from source.
+      SECONDS=0
+      brew list --versions openssl@3 || brew install openssl@3
+      command -v pkg-config || brew install pkgconf
+      echo "openssl phase took ${SECONDS}s"
       echo "##vso[task.setvariable variable=OPENSSL_DIR]$(brew --prefix openssl@3)"
     condition: and(succeeded(), eq(variables['Agent.OS'], 'Darwin'))
     displayName: 'Install macOS mock-server OpenSSL dependencies'
