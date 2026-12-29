@@ -160,15 +160,25 @@ class _AsyncConnection:
         system-assigned connections and pooled user-assigned identity are
         unaffected. A native runtime exposing ``entra_tenant`` also accepts
         client-secret service principal authentication; the committed ``0.6.0``
-        native pin predates it. ``managed_identity_tenant`` remains a
-        managed-identity-only compatibility alias. Tenant inputs cannot be
-        combined. The tenant and principal arguments apply only to pooled
-        connections; direct managed identity connections need neither. Other
-        Entra modes remain unpooled and are rejected when a pool is supplied.
-        A native runtime exposing ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a
-        borrowed session like a direct one, under ConnectRetryCount and
-        ConnectRetryInterval, except with a pooled ``token_provider``, which
-        still rejects a nonzero ConnectRetryCount; older pooling runtimes reject
+        native pin predates it. A runtime advertising
+        ``_ASYNC_POOL_DEFAULT_VERSION`` also pools
+        ``Authentication=ActiveDirectoryDefault`` with ``entra_tenant`` and no
+        UID, PWD, ``token_provider`` or ``managed_identity_tenant``: each connect
+        creates and closes one driver-owned ``DefaultAzureCredential`` that
+        requests that tenant before pool lookup, and its exact token keys the
+        pool because Default can resolve to a different identity. Runtimes
+        without that capability reject pooled Default before any I/O. Default,
+        pooled or direct, rejects ``managed_identity_principal_id`` with
+        ``InterfaceError`` before the native runtime is loaded.
+        ``managed_identity_tenant`` remains a managed-identity-only
+        compatibility alias. Tenant inputs cannot be combined. The tenant and
+        principal arguments apply only to pooled connections; direct managed
+        identity connections need neither. Other Entra modes remain unpooled and
+        are rejected when a pool is supplied. A native runtime exposing
+        ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a borrowed session like a
+        direct one, under ConnectRetryCount and ConnectRetryInterval, except
+        with a pooled ``token_provider`` or ``ActiveDirectoryDefault``, which
+        still reject a nonzero ConnectRetryCount; older pooling runtimes reject
         a nonzero ConnectRetryCount.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
@@ -220,6 +230,16 @@ class _AsyncConnection:
         )
         with translate_py_core_exceptions():
             client_context_dict = build_async_connection_context(connection_str, timeout)
+            if (
+                managed_identity_principal_id is not None
+                and str(client_context_dict.get("authentication", "")).casefold()
+                == "activedirectorydefault"
+            ):
+                raise InterfaceError(
+                    "Async operation failed",
+                    "ActiveDirectoryDefault cannot be combined with "
+                    "managed_identity_principal_id",
+                )
             py_core = load_py_core()
             pooled_system_identity = (
                 pool is not None
