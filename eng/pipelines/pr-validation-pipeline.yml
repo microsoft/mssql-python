@@ -13,9 +13,11 @@ parameters:
     default: ''
 
 variables:
-  pytestRetryArgs: '--reruns 3 -rfER'
+  pytestRetryArgs: '--reruns 3 -rfER --durations=30'
   # QEMU 10.2.3, qualified against the ARM64 GCC startup crash and shutdown tests.
   arm64QemuImage: 'tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0'
+  # Multi-arch index digest of the public Azure SQL Database container; bump deliberately.
+  azureSqlDbImage: 'mcr.microsoft.com/mssql/azure-sql-db-server@sha256:a3591ad6a6b0e47e768de141cd211c0bef2bf0b739cec0ff21b777894d6b411a'
 
 jobs:
 - job: SelectRsRuntime
@@ -175,22 +177,28 @@ jobs:
   pool:
     name: Python-1ES-pool
     demands:
-    - imageOverride -equals PYTHON-1ES-MMS2022
+    - imageOverride -equals $(winImage)
   
   strategy:
     matrix:
       SQLServer2022:
+        winImage: 'WIN22-SQL22'
         sqlVersion: 'SQL2022'
         sqlMajor: '16'
+        sqlLpc: 'lpc:.\SQL2022'
         pythonVersion: '3.13'
       SQLServer2025:
+        winImage: 'PYTHON-1ES-MMS2022'
         sqlVersion: 'SQL2025'
         sqlMajor: '17'
+        sqlLpc: 'lpc:.\SQL2025'
         pythonVersion: '3.14'
       LocalDB_Python314:
+        winImage: 'PYTHON-1ES-MMS2022'
         sqlVersion: 'LocalDB'
         pythonVersion: '3.14'
       LocalDB_Python315:
+        winImage: 'PYTHON-1ES-MMS2022'
         sqlVersion: 'LocalDB'
         pythonVersion: '3.15'
 
@@ -253,6 +261,37 @@ jobs:
 
   # Install SQL Server 2022 (for SQL2022 matrix)
   - powershell: |
+      $ErrorActionPreference = 'Stop'
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      Get-Service -Name 'MSSQL*' -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Status, StartType | Out-String | Write-Host
+      $engines = @(Get-Service -Name 'MSSQLSERVER', 'MSSQL$*' -ErrorAction SilentlyContinue)
+      if ($engines.Count -eq 0) { Write-Host 'No preinstalled SQL Server engine'; exit 0 }
+      $svc = $engines[0]
+      $inst = if ($svc.Name -eq 'MSSQLSERVER') { 'MSSQLSERVER' } else { $svc.Name.Substring(6) }
+      $lpc = if ($inst -eq 'MSSQLSERVER') { 'lpc:.' } else { "lpc:.\$inst" }
+      $id = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL').$inst
+      Write-Host "Preinstalled instance: $inst ($id)"
+      $root = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$id\MSSQLServer"
+      Set-ItemProperty -Path $root -Name LoginMode -Value 2
+      Set-ItemProperty -Path "$root\SuperSocketNetLib\Tcp" -Name Enabled -Value 1
+      if ($svc.Status -ne 'Running') { Start-Service $svc.Name }
+      Restart-Service -Name $svc.Name -Force
+      $ErrorActionPreference = 'Continue'
+      for ($n = 0; $n -lt 30; $n++) { sqlcmd -S $lpc -E -C -b -l 2 -Q "SELECT 1" | Out-Null; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep 2 }
+      $env:SQLCMDPASSWORD = $env:DB_PASSWORD
+      sqlcmd -S $lpc -E -C -b -Q "SET NOCOUNT ON; SELECT @@VERSION; ALTER LOGIN sa WITH PASSWORD = N'$env:DB_PASSWORD', CHECK_POLICY = OFF; ALTER LOGIN sa ENABLE;"
+      if ($LASTEXITCODE -ne 0) { throw "Could not configure sa through Windows authentication" }
+      sqlcmd -S $lpc -U sa -C -b -Q "SELECT SERVERPROPERTY('ProductVersion')"
+      if ($LASTEXITCODE -ne 0) { throw "sa login failed after configuration" }
+      Write-Host "##vso[task.setvariable variable=sqlLpc]$lpc"
+      Write-Host "##vso[task.setvariable variable=sqlPreinstalled]true"
+      Write-Host ("Preinstalled SQL Server configured in {0:N1}s" -f $sw.Elapsed.TotalSeconds)
+    displayName: 'EXPERIMENT B: configure preinstalled SQL Server 2022'
+    condition: eq(variables['sqlVersion'], 'SQL2022')
+    continueOnError: true
+    env:
+      DB_PASSWORD: $(DB_PASSWORD)
+  - powershell: |
       # Use a version-specific instance so the two legs can share a reused agent.
       if (Get-Service -Name 'MSSQL$SQL2022' -ErrorAction SilentlyContinue) {
         Start-Service -Name 'MSSQL$SQL2022' -ErrorAction Stop
@@ -310,7 +349,7 @@ jobs:
       
       Write-Host "SQL Server 2022 installation completed"
     displayName: 'Install SQL Server 2022 Express'
-    condition: eq(variables['sqlVersion'], 'SQL2022')
+    condition: and(eq(variables['sqlVersion'], 'SQL2022'), ne(variables['sqlPreinstalled'], 'true'))
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
@@ -379,7 +418,7 @@ jobs:
   # Resolve the named instance's TCP endpoint without relying on SQL Server Browser.
   - powershell: |
       $env:SQLCMDPASSWORD = $env:DB_PASSWORD
-      $instance = "lpc:.\$(sqlVersion)"
+      $instance = "$(sqlLpc)"
       # Setup enables TCP on all IPs; exclude the dedicated admin listener on loopback.
       $query = "SET NOCOUNT ON; SELECT DISTINCT CONCAT(CAST(SERVERPROPERTY('ProductMajorVersion') AS int), ':', port) FROM sys.dm_tcp_listener_states WHERE type_desc = 'TSQL' AND state = 0 AND ip_address IN ('0.0.0.0', '::') AND port > 0;"
       # Windows PowerShell can turn native stderr into a terminating error before the retry.
@@ -459,6 +498,10 @@ jobs:
     displayName: 'Build .pyd file'
     condition: succeeded()
 
+  - powershell: |
+      $log = Join-Path $env:AGENT_TEMPDIRECTORY 'cpu.csv'
+      Start-Process -WindowStyle Hidden -FilePath typeperf -ArgumentList '"\Processor(_Total)\% Processor Time"', '-si', '5', '-o', $log, '-y'
+    displayName: 'EXPERIMENT C: start CPU sampler'
   - script: python -m eng.profiler_benchmarks.controller --check-build on
     displayName: 'Verify native configuration and recording OFF before pytest'
     condition: false
@@ -494,6 +537,16 @@ jobs:
       DB_CONNECTION_STRING: 'Server=$(sqlEndpoint);Database=TestDB;Uid=testuser;Pwd=$(DB_PASSWORD);Encrypt=yes;TrustServerCertificate=yes' # DevSkim: ignore DS114352
 
   # Download and restore AdventureWorks2022 database for benchmarking
+  - powershell: |
+      Get-Process typeperf -ErrorAction SilentlyContinue | Stop-Process -Force
+      $log = Join-Path $env:AGENT_TEMPDIRECTORY 'cpu.csv'
+      $v = Import-Csv $log | ForEach-Object { [double]($_.PSObject.Properties | Select-Object -Last 1).Value } | Where-Object { $_ -ge 0 }
+      $avg = ($v | Measure-Object -Average).Average
+      $busy = @($v | Where-Object { $_ -ge 90 }).Count
+      Write-Host ("CPU during pytest: samples={0} avg={1:N1}% samples>=90%: {2} ({3:N0}%) cores={4}" -f $v.Count, $avg, $busy, (100 * $busy / [math]::Max(1, $v.Count)), [Environment]::ProcessorCount)
+    displayName: 'EXPERIMENT C: summarize CPU sampler'
+    condition: always()
+    continueOnError: true
   - powershell: |
       $env:SQLCMDPASSWORD = $env:DB_PASSWORD
       Write-Host "Downloading AdventureWorks2022.bak..."
@@ -695,6 +748,10 @@ jobs:
     # re-downloading them on every run. Exposed to script steps as the
     # $PIP_CACHE_DIR environment variable, which pip honors automatically.
     PIP_CACHE_DIR: $(Pipeline.Workspace)/.pip-cache
+    HOMEBREW_NO_AUTO_UPDATE: '1'
+    HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    HOMEBREW_NO_ANALYTICS: '1'
+    HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
 
   strategy:
     matrix:
@@ -746,12 +803,15 @@ jobs:
       fi
       cmake --version
 
+      echo "hv_support=$(sysctl -n kern.hv_support 2>/dev/null || echo n/a) arch=$(uname -m) cpus=$(sysctl -n hw.ncpu)"
+      SECONDS=0
       missing=()
       docker --version || missing+=(docker)
       colima version || missing+=(colima)
       if [ "${#missing[@]}" -gt 0 ]; then
         brew install "${missing[@]}"
       fi
+      echo "brew phase took ${SECONDS}s"
     displayName: 'Prepare CMake, Docker and Colima'
 
   - script: |
@@ -1066,6 +1126,10 @@ jobs:
     displayName: 'Uninstall ODBC Driver before running tests in $(distroName) container'
 
   - script: |
+      nohup vmstat 5 > "$(Agent.TempDirectory)/vmstat.log" 2>&1 &
+      echo "cores=$(nproc)"
+    displayName: 'EXPERIMENT C: start CPU sampler'
+  - script: |
       # Run tests in the container against the local SQL Server container
       export SQLSERVER_IP=$(docker inspect sqlserver-$(distroName) --format='{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
       echo "SQL Server IP: $SQLSERVER_IP"
@@ -1084,6 +1148,12 @@ jobs:
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
+  - script: |
+      pkill -x vmstat || true
+      awk 'NR>3 { us+=$13; sy+=$14; id+=$15; wa+=$16; if ($15 <= 10) busy++; n++ } END { if (n) printf "CPU during pytest: samples=%d us=%.0f%% sy=%.0f%% idle=%.0f%% iowait=%.0f%% samples_idle<=10%%: %d (%.0f%%)\n", n, us/n, sy/n, id/n, wa/n, busy, 100*busy/n }' "$(Agent.TempDirectory)/vmstat.log"
+    displayName: 'EXPERIMENT C: summarize CPU sampler'
+    condition: always()
+    continueOnError: true
   - script: |
       # Download and restore AdventureWorks2022 for both Unix profiler legs.
       if [[ "$(distroName)" =~ ^Ubuntu(-SQL2025)?$ ]]; then
@@ -1202,9 +1272,9 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux ARM64'
   pool:
-    name: Python-1ES-pool
+    name: PYTHON-PUBLIC-ARM64-WUS3
     demands:
-    - imageOverride -equals PYTHON-1ES-UB2404
+    - ImageOverride -equals PYTHON-1ES-AZL3-ARM64
 
   strategy:
     matrix:
@@ -1227,22 +1297,8 @@ jobs:
   - checkout: self
     clean: true
   - script: |
-      set -euo pipefail
-      # Set up Docker buildx for multi-architecture support
-      if [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
-        docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
-      fi
-      docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
-      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
-      docker buildx rm multiarch >/dev/null 2>&1 || true
-      docker buildx create --name multiarch --driver docker-container --use
-      docker buildx inspect --bootstrap
-    displayName: 'Setup Docker buildx for ARM64 emulation'
-
-  - script: |
       # Create a Docker container for testing on ARM64
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-$(distroName)-$(archName) \
-        --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
         --network bridge \
@@ -1251,9 +1307,10 @@ jobs:
     displayName: 'Create $(distroName) ARM64 container'
 
   - script: |
+      command -v python3 >/dev/null || sudo -n tdnf install -y python3
       python3 eng/scripts/setup_sql_container.py \
         --name "sqlserver-$(distroName)-$(archName)" --owner "$(Build.BuildId).$(System.JobId)" \
-        --image "mcr.microsoft.com/mssql/server:2022-latest" --database TestDB
+        --image "$(azureSqlDbImage)" --platform linux/arm64 --database TestDB
     displayName: 'Start SQL Server container for $(distroName) ARM64'
     timeoutInMinutes: 22
     env:
@@ -1459,8 +1516,6 @@ jobs:
     nativeNetwork: 'mssql-native-$(Build.BuildId)'
     nativeSqlName: 'azuresql-native-$(Build.BuildId)'
     nativeTestName: 'test-container-native-arm64-$(Build.BuildId)'
-    # Multi-arch index digest of the public Azure SQL Database container; bump deliberately.
-    azureSqlDbImage: 'mcr.microsoft.com/mssql/azure-sql-db-server@sha256:a3591ad6a6b0e47e768de141cd211c0bef2bf0b739cec0ff21b777894d6b411a'
   displayName: 'Linux ARM64 native Ubuntu (Azure SQL Database container)'
   pool:
     name: PYTHON-PUBLIC-ARM64-WUS3
@@ -1845,31 +1900,17 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux RedHat ARM64'
   pool:
-    name: Python-1ES-pool
+    name: PYTHON-PUBLIC-ARM64-WUS3
     demands:
-    - imageOverride -equals PYTHON-1ES-UB2404
+    - ImageOverride -equals PYTHON-1ES-AZL3-ARM64
 
   steps:
   - template: steps/restore-linux-checkout-owner.yml
   - checkout: self
     clean: true
   - script: |
-      set -euo pipefail
-      # Set up Docker buildx for multi-architecture support
-      if [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
-        docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
-      fi
-      docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
-      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
-      docker buildx rm multiarch >/dev/null 2>&1 || true
-      docker buildx create --name multiarch --driver docker-container --use
-      docker buildx inspect --bootstrap
-    displayName: 'Setup Docker buildx for ARM64 emulation'
-
-  - script: |
       # Create a Docker container for testing on ARM64
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-rhel9-arm64 \
-        --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
         --network bridge \
@@ -1878,9 +1919,10 @@ jobs:
     displayName: 'Create RHEL 9 ARM64 container'
 
   - script: |
+      command -v python3 >/dev/null || sudo -n tdnf install -y python3
       python3 eng/scripts/setup_sql_container.py \
         --name "sqlserver-rhel9-arm64" --owner "$(Build.BuildId).$(System.JobId)" \
-        --image "mcr.microsoft.com/mssql/server:2022-latest" --database TestDB
+        --image "$(azureSqlDbImage)" --platform linux/arm64 --database TestDB
     displayName: 'Start SQL Server container for RHEL 9 ARM64'
     timeoutInMinutes: 22
     env:
@@ -2326,33 +2368,19 @@ jobs:
     MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
   displayName: 'Linux Alpine ARM64'
   pool:
-    name: Python-1ES-pool
+    name: PYTHON-PUBLIC-ARM64-WUS3
     demands:
-    - imageOverride -equals PYTHON-1ES-UB2404
+    - ImageOverride -equals PYTHON-1ES-AZL3-ARM64
 
   steps:
   - template: steps/restore-linux-checkout-owner.yml
   - checkout: self
     clean: true
   - script: |
-      set -euo pipefail
-      # Set up Docker buildx for multi-architecture support
-      if [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
-        docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --uninstall qemu-aarch64
-      fi
-      docker run --rm --privileged --platform linux/amd64 "$(arm64QemuImage)" --install arm64
-      # 1ES agents can be reused between jobs; drop a builder left by an earlier job.
-      docker buildx rm multiarch >/dev/null 2>&1 || true
-      docker buildx create --name multiarch --driver docker-container --use
-      docker buildx inspect --bootstrap
-    displayName: 'Setup Docker buildx for ARM64 emulation'
-
-  - script: |
       # Create a Docker container for testing on ARM64
       # TODO(AB#40901): Temporary pin to 3.22 due to msodbcsql ARM64 package arch mismatch
       # Revert to alpine:latest once ODBC team releases fixed ARM64 package
       docker run -e MSSQL_PYTHON_RS_VERSION -d --name test-container-alpine-arm64 \
-        --platform linux/arm64 \
         -v $(Build.SourcesDirectory):/workspace \
         -w /workspace \
         --network bridge \
@@ -2361,9 +2389,10 @@ jobs:
     displayName: 'Create Alpine ARM64 container'
 
   - script: |
+      command -v python3 >/dev/null || sudo -n tdnf install -y python3
       python3 eng/scripts/setup_sql_container.py \
         --name "sqlserver-alpine-arm64" --owner "$(Build.BuildId).$(System.JobId)" \
-        --image "mcr.microsoft.com/mssql/server:2022-latest" --database TestDB
+        --image "$(azureSqlDbImage)" --platform linux/arm64 --database TestDB
     displayName: 'Start SQL Server container for Alpine ARM64'
     timeoutInMinutes: 22
     env:

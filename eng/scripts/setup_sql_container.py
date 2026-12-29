@@ -626,7 +626,7 @@ class SqlSetup:
             "pull",
             "--quiet",
             "--platform",
-            "linux/amd64",
+            self.args.platform,
             self.args.image,
             timeout=600 if self.args.colima else 300,
         )
@@ -730,7 +730,7 @@ class SqlSetup:
             "--label",
             f"{OWNER_LABEL}={self.args.owner}",
             "--platform",
-            "linux/amd64",
+            self.args.platform,
             "--env",
             "ACCEPT_EULA=Y",
             "--env",
@@ -795,6 +795,7 @@ def arguments(argv):
     parser.add_argument("--name", required=True)
     parser.add_argument("--owner", required=True)
     parser.add_argument("--image")
+    parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"), default="linux/amd64")
     parser.add_argument("--database", choices=("TestDB",))
     parser.add_argument("--colima", action="store_true")
     parser.add_argument("--retry-colima", action="store_true")
@@ -808,7 +809,16 @@ def arguments(argv):
         raise SetupFailure("Invalid SQL container owner", retryable=False)
     if not args.cleanup and (
         not args.image
-        or not re.fullmatch(r"mcr\.microsoft\.com/mssql/server:[A-Za-z0-9_.-]+", args.image)
+        or not (
+            re.fullmatch(r"mcr\.microsoft\.com/mssql/server:[A-Za-z0-9_.-]+", args.image)
+            or (
+                args.platform == "linux/arm64"
+                and re.fullmatch(
+                    r"mcr\.microsoft\.com/mssql/azure-sql-db-server@sha256:[0-9a-f]{64}",
+                    args.image,
+                )
+            )
+        )
     ):
         raise SetupFailure(
             "An explicit supported SQL Server image tag is required", retryable=False
