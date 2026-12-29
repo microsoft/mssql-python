@@ -3408,6 +3408,42 @@ class TestIntegratedPoolKey:
         lookup.assert_called_once_with()
         assert "\x00int:" in conn._pool_key
 
+    @pytest.mark.parametrize(
+        "conn_str",
+        [
+            "Server=localhost;Database=testdb;Authentication=ActiveDirectoryIntegrated",
+            "Server=localhost;Database=testdb;Authentication=activedirectoryintegrated",
+        ],
+    )
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_active_directory_integrated_is_keyed(self, mock_ddbc_conn, conn_str):
+        alice, alice_args, lookup = self._connect(mock_ddbc_conn, "a" * 64, conn_str)
+        bob, _, _ = self._connect(mock_ddbc_conn, "b" * 64, conn_str)
+        unknown, unknown_args, _ = self._connect(mock_ddbc_conn, None, conn_str)
+
+        lookup.assert_called_once_with()
+        assert alice._pool_key == alice.connection_str + "\x00int:" + "a" * 64
+        assert bob._pool_key != alice._pool_key
+        assert alice_args[1] is True
+        assert unknown_args[1] is False and unknown._pool_key == ""
+
+    @pytest.mark.parametrize("error, falls_back", [(1008, True), (5, False), (6, False)])
+    def test_windows_thread_token_falls_back_only_without_impersonation(self, error, falls_back):
+        # Only ERROR_NO_TOKEN (1008) proves the thread is not impersonating; any
+        # other OpenThreadToken failure must not key on the process identity.
+        from mssql_python import _integrated_identity
+
+        advapi32, kernel32 = MagicMock(), MagicMock()
+        advapi32.OpenThreadToken.return_value = 0
+        advapi32.OpenProcessToken.return_value = 0
+        dlls = {"advapi32": advapi32, "kernel32": kernel32}
+        with (
+            patch("ctypes.WinDLL", side_effect=lambda name, **_: dlls[name], create=True),
+            patch("ctypes.get_last_error", return_value=error, create=True),
+        ):
+            assert _integrated_identity._windows_identity() is None
+        assert advapi32.OpenProcessToken.called is falls_back
+
     @patch("mssql_python.connection.ddbc_bindings.Connection")
     def test_unreadable_identity_connects_without_pooling(self, mock_ddbc_conn):
         conn, args, _ = self._connect(mock_ddbc_conn, None)

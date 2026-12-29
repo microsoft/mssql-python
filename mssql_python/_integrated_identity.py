@@ -1,6 +1,7 @@
 """Read the OS identity used by integrated authentication, for pool keying.
 
-Integrated logins (``Trusted_Connection=Yes``) authenticate as the calling
+Integrated logins (``Trusted_Connection=Yes`` or the driver-native
+``Authentication=ActiveDirectoryIntegrated``) authenticate as the calling
 thread's Windows identity or the default Kerberos credential cache, not as
 anything in the connection string. The pool key must therefore include that
 identity, or two identities using one connection string share pooled sessions.
@@ -94,6 +95,7 @@ def _windows_identity() -> Optional[str]:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     token_query = 0x0008
     token_user, token_statistics = 1, 10
+    error_no_token = 1008
 
     advapi32.OpenThreadToken.argtypes = [
         wintypes.HANDLE,
@@ -124,6 +126,10 @@ def _windows_identity() -> Optional[str]:
     if not advapi32.OpenThreadToken(
         kernel32.GetCurrentThread(), token_query, True, ctypes.byref(token)
     ):
+        # Only ERROR_NO_TOKEN proves the thread is not impersonating; any other
+        # failure could hide an impersonation token SSPI would still use.
+        if ctypes.get_last_error() != error_no_token:
+            return None
         if not advapi32.OpenProcessToken(
             kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
         ):

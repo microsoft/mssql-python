@@ -957,14 +957,17 @@ class Connection:
                 if _token_identity:
                     self._pool_key = self.connection_str + "\x00" + _token_identity
 
-        # Integrated logins authenticate as the caller's OS identity (Windows
-        # token or default Kerberos cache), which the connection string does not
-        # name. Key the pool on that identity so two identities sharing a
-        # connection string never share a session; if it cannot be read, do not
-        # pool this connection.
+        # Integrated logins (Trusted_Connection or the driver-native
+        # ActiveDirectoryIntegrated) authenticate as the caller's OS identity
+        # (Windows token or default Kerberos cache), which the connection string
+        # does not name. Key the pool on that identity so two identities sharing
+        # a connection string never share a session; if it cannot be read, do
+        # not pool this connection.
         unpooled_integrated = False
         if not self._pool_key and (
             (parsed_params.get(_KEY_TRUSTED_CONNECTION) or "").strip().lower() in ("yes", "true")
+            or (parsed_params.get(_KEY_AUTHENTICATION) or "").strip().lower()
+            == "activedirectoryintegrated"
         ):
             _integrated_identity = integrated_identity_key()
             if _integrated_identity:
