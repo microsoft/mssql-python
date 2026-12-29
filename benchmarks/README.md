@@ -80,7 +80,10 @@ The remaining scenarios are also opt-in:
   NULL`; without `VIEW SERVER STATE` the ID is unavailable and those checkouts
   are counted as `reuse_unverified`, not reused), whether any of those
   settings or temp tables differed from a fresh session's values after a
-  verified reuse, and any `close()` errors (a cleanup that overruns
+  verified reuse (a state whose checked reset leaves anything behind records
+  it and stops at that cycle, reported as `stopped_early`, releasing that
+  connection untimed so the next setup cannot fail on a leftover temp table),
+  and any `close()` errors (a cleanup that overruns
   `cleanup_timeout` raises and discards the session; the close timer stops
   before the error is recorded).
 - `--shutdown-matrix` times `aclose()` with K pooled connections

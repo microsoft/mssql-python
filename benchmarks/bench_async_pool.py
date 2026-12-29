@@ -346,7 +346,9 @@ async def run_cleanup_matrix(
     table checked by ``SESSION_SQL`` differs from the fresh session's baseline.
     An untimed warm-up cycle comes first and its return is not checked; a
     final verification-only checkout checks the last timed close, so every
-    timed close has exactly one timed, checked checkout.
+    timed close has exactly one timed, checked checkout. If a checked checkout
+    differs from the baseline the cell records it, releases that connection
+    untimed and stops, so the row still reports the completed samples.
     Setup failures release the connection untimed and re-raise.
     """
     rows: list[dict[str, Any]] = []
@@ -383,6 +385,7 @@ async def run_cleanup_matrix(
         errors: Counter[str] = Counter()
         previous: str | None = None
         baseline: tuple[Any, ...] | None = None
+        stopped: dict[str, Any] | None = None
         try:
             # Cycle 0 is an untimed warm-up whose fresh session supplies the
             # baseline settings; its return is neither timed nor checked.
@@ -405,15 +408,29 @@ async def run_cleanup_matrix(
                         baseline = settings
                     if iteration > 1:
                         checkout_samples.append(checkout_ms)
+                        verified_reuse = identity is not None and identity == previous
                         if identity is None or previous is None:
                             unverified += 1
-                        elif identity == previous:
+                        elif verified_reuse:
                             reused += 1
-                            if settings != baseline:
+                        if settings != baseline:
+                            # A leaked setting or temp table would make the
+                            # next setup fail (CREATE TABLE) before the row is
+                            # reported, so record it and stop this cell.
+                            if verified_reuse:
                                 leaks += 1
+                            stopped = {
+                                "cycle": iteration,
+                                "reason": (
+                                    "reset leak"
+                                    if verified_reuse
+                                    else "settings differ from a fresh session, reuse unverified"
+                                ),
+                            }
                     previous = identity
                     # The verification-only cycle leaves the session clean.
-                    for statement in statements if iteration <= iterations else []:
+                    setup = statements if iteration <= iterations and stopped is None else []
+                    for statement in setup:
                         # A plain batch: a prepared statement would scope SET
                         # options and temp tables to itself, leaving nothing
                         # for return cleanup or checkout reset to handle.
@@ -434,6 +451,11 @@ async def run_cleanup_matrix(
                     with contextlib.suppress(Exception):
                         await connection.close()
                     raise
+                if stopped is not None:
+                    # Released outside the timer; not a cleanup sample.
+                    with contextlib.suppress(Exception):
+                        await connection.close()
+                    break
                 close_error: Exception | None = None
                 started = time.perf_counter()
                 try:
@@ -462,6 +484,7 @@ async def run_cleanup_matrix(
             "reused": reused,
             "reuse_unverified": unverified,
             "reset_leaks": leaks,
+            "stopped_early": stopped,
             "close_errors": dict(errors),
         }
         rows.append(row)
@@ -473,6 +496,8 @@ async def run_cleanup_matrix(
         )
         if unverified:
             print(f"{'':>22} reuse unverified x{unverified}: physical connection_id unavailable")
+        if stopped is not None:
+            print(f"{'':>22} stopped at cycle {stopped['cycle']}: {stopped['reason']}")
         for message, count in errors.items():
             print(f"{'':>22} close error x{count}: {message}")
     return rows
@@ -487,14 +512,21 @@ async def close_all(connections: list[_AsyncConnection]) -> list[BaseException]:
 async def connect_all(
     connection_string: str, pool: _AsyncPool, count: int
 ) -> list[_AsyncConnection]:
-    """Borrow ``count`` connections; if any fails, close the rest and re-raise."""
-    results = await asyncio.gather(
-        *(
-            _AsyncConnection.connect(connection_string, autocommit=True, pool=pool)
-            for _ in range(count)
-        ),
-        return_exceptions=True,
-    )
+    """Borrow ``count`` connections; if any fails or this is cancelled, close the rest."""
+    tasks = [
+        asyncio.create_task(_AsyncConnection.connect(connection_string, autocommit=True, pool=pool))
+        for _ in range(count)
+    ]
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    except BaseException:
+        # return_exceptions does not cover cancelling the gather itself; wait
+        # for every borrow to settle and return the ones that succeeded.
+        for task in tasks:
+            task.cancel()
+        settled = await asyncio.gather(*tasks, return_exceptions=True)
+        await close_all([result for result in settled if isinstance(result, _AsyncConnection)])
+        raise
     connections = [result for result in results if isinstance(result, _AsyncConnection)]
     for result in results:
         if isinstance(result, BaseException):
