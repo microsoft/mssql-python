@@ -1696,3 +1696,93 @@ async def test_pooled_default_close_waits_for_credential_cleanup(
     await asyncio.wait_for(shutdown, 5)
     _assert_each_default_credential_closed_once(credentials)
     assert pooled_default.connection_count() == 0
+
+
+def _native_pool_recovers():
+    try:
+        version = getattr(load_py_core(), "_ASYNC_POOL_RECOVERY_VERSION", None)
+    except ImportError:
+        return False
+    return type(version) is int and version >= 1
+
+
+# Only pooled SQL password sessions recover. Recovering an Entra or provider session
+# would need a fresh credential, so these modes keep ConnectRetryCount at 0: an
+# omitted count must still connect, and a nonzero one fails before any I/O.
+UNRECOVERED_POOLED_MODES = (
+    pytest.param("managed-identity", marks=requires_pooled_identity, id="managed-identity"),
+    pytest.param(
+        "service-principal", marks=requires_pooled_service_principal, id="service-principal"
+    ),
+    pytest.param("default", marks=requires_pooled_default, id="default"),
+    pytest.param("token-provider", marks=requires_pooled_token_provider, id="token-provider"),
+)
+
+
+def _without_retry_count(connection_string):
+    assert connection_string.endswith(";ConnectRetryCount=0")
+    return connection_string[: -len(";ConnectRetryCount=0")]
+
+
+async def _connect_unrecovered_mode(mode, connection_string, pool, provider):
+    if mode == "managed-identity":
+        return await _AsyncConnection.connect(
+            _identity(connection_string),
+            autocommit=True,
+            pool=pool,
+            managed_identity_tenant=MI_TENANT,
+        )
+    if mode == "service-principal":
+        return await _AsyncConnection.connect(
+            _service_principal(connection_string),
+            autocommit=True,
+            pool=pool,
+            entra_tenant=ENTRA_TENANT,
+        )
+    if mode == "default":
+        return await _AsyncConnection.connect(
+            _default(connection_string), autocommit=True, pool=pool, entra_tenant=ENTRA_TENANT
+        )
+    return await _AsyncConnection.connect(
+        connection_string, autocommit=True, pool=pool, token_provider=provider
+    )
+
+
+@pytest.mark.parametrize("mode", UNRECOVERED_POOLED_MODES)
+async def test_unrecovered_pooled_modes_connect_with_an_omitted_retry_count(
+    connection_string, pooled_identity, credentials, mode
+):
+    connection_string = _without_retry_count(connection_string)
+    provider = credentials.create()
+    try:
+        async with _identity_pool() as pool:
+            connection = await asyncio.wait_for(
+                _connect_unrecovered_mode(mode, connection_string, pool, provider), 10
+            )
+            await asyncio.wait_for(assert_query(connection), 5)
+            await connection.close()
+        assert pooled_identity.connection_count() == 1
+    finally:
+        await provider.close()
+
+
+@pytest.mark.parametrize("count", (1, 255))
+@pytest.mark.parametrize("mode", UNRECOVERED_POOLED_MODES)
+async def test_unrecovered_pooled_modes_reject_a_nonzero_retry_count_before_io(
+    connection_string, pooled_identity, credentials, mode, count
+):
+    connection_string = f"{_without_retry_count(connection_string)};ConnectRetryCount={count}"
+    provider = credentials.create()
+    # Runtimes before pooled recovery reject any nonzero count with their own message.
+    match = "connect_retry_count=0" if _native_pool_recovers() else None
+    try:
+        async with _identity_pool() as pool:
+            with pytest.raises(InterfaceError, match=match):
+                await asyncio.wait_for(
+                    _connect_unrecovered_mode(mode, connection_string, pool, provider), 10
+                )
+        assert credentials.instances == [provider]
+        assert provider.scopes == []
+        assert pooled_identity.connection_count() == 0
+    finally:
+        await provider.close()
