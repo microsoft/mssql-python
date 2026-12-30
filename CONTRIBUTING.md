@@ -127,7 +127,7 @@ ctest --test-dir mssql_python/pybind/build/native-tests --output-on-failure --ti
 
 ### Install Local Formatting Hooks
 
-From the repository root, with your Python 3.10+ development virtual environment
+From the repository root, with your Python 3.11+ development virtual environment
 activated, run this once per clone (including existing clones):
 
 ```console

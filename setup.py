@@ -171,8 +171,8 @@ setup(
     packages=packages,
     package_data=package_data,
     include_package_data=True,
-    # Requires >= Python 3.10
-    python_requires=">=3.10",
+    # Requires >= Python 3.11
+    python_requires=">=3.11",
     # Add dependencies
     install_requires=[
         "azure-identity>=1.12.0",  # Azure authentication library

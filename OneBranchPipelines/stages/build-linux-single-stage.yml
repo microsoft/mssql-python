@@ -5,7 +5,7 @@
 parameters:
   - name: pythonBins
     type: string
-    default: 'cp310 cp311 cp312 cp313 cp314 cp315'
+    default: 'cp311 cp312 cp313 cp314 cp315'
   - name: buildParallelLevel
     type: string
     default: '1'
@@ -296,7 +296,7 @@ stages:
                 ls -1 "$(Build.SourcesDirectory)/odbc_wheels"/*.whl
               displayName: 'Flatten ODBC wheels for pip find-links'
           
-          # Build wheels for all Python versions (3.10-3.15) and test each one
+          # Build wheels for all Python versions (3.11-3.15) and test each one
           - script: |
               set -euo pipefail
               if [[ "$(LINUX_TAG)" == "manylinux_2_28" ]]; then SHELL_EXE=bash; else SHELL_EXE=sh; fi

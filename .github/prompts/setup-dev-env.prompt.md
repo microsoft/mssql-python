@@ -28,12 +28,12 @@ python --version
 python3 --version
 ```
 
-**Supported versions:** Refer to `pyproject.toml` or `setup.py` (`python_requires`/classifiers) for the authoritative list. Generally, Python 3.10 or later is required.
+**Supported versions:** Refer to `pyproject.toml` or `setup.py` (`python_requires`/classifiers) for the authoritative list. Generally, Python 3.11 or later is required.
 
 | Version | Status |
 |---------|--------|
-| 3.10+ (per project metadata) | ✅ Supported |
-| 3.9 and below | ❌ Not supported |
+| 3.11+ (per project metadata) | ✅ Supported |
+| 3.10 and below | ❌ Not supported |
 
 ### 1.2 Check Python Location
 
@@ -96,7 +96,7 @@ which python
 
 # Verify Python version in venv
 python --version
-# Expected: Python 3.10+ 
+# Expected: Python 3.11+ 
 ```
 
 ---
@@ -614,7 +614,7 @@ echo "========================================"
 
 ### ❌ "Python version not supported"
 
-**Cause:** Python < 3.10
+**Cause:** Python < 3.11
 
 **Fix:**
 ```bash

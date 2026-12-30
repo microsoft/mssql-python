@@ -281,9 +281,9 @@ If `az repos pr create` fails or a PAT has not been configured, provide the user
 ### STEP 6 — Wait for ADO Build Pipeline
 
 `Build-Release-Package-Pipeline` auto-triggers after the ADO release PR merges to `main`. It builds wheels for:
-- **Windows**: Python 3.10–3.14, x64 + ARM64
-- **macOS**: Python 3.10–3.14, Universal2
-- **Linux**: Python 3.10–3.14, manylinux + musllinux, x86_64 + ARM64
+- **Windows**: Python 3.11–3.14, x64 + ARM64
+- **macOS**: Python 3.11–3.14, Universal2
+- **Linux**: Python 3.11–3.14, manylinux + musllinux, x86_64 + ARM64
 
 > ⚠️ **MANUAL CHECK**: Ask user to confirm the build pipeline completed successfully.
 > If it **fails**: halt, ask the user to fix and re-trigger, wait for a new successful run before continuing.

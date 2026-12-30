@@ -194,7 +194,7 @@ class CustomBdistWheel(bdist_wheel):
 
     The package ships only pre-built ODBC driver binaries (data), not a compiled
     Python extension, so one ``py3-none-<platform>`` wheel serves every supported
-    Python version (3.10+). The wheel stays platform-specific
+    Python version (3.11+). The wheel stays platform-specific
     (``root_is_pure = False``) because the binaries differ per OS/arch/libc, but
     the interpreter/ABI tags are forced to ``py3``/``none``. Without this the
     ``BinaryDistribution`` (``has_ext_modules`` -> True) would produce a
@@ -279,7 +279,7 @@ setup(
     # platform, so SCM-based inclusion would sweep them all into every wheel. We
     # rely solely on the target-specific _LIBS_GLOBS above to ship one platform.
     include_package_data=False,
-    python_requires=">=3.10",
+    python_requires=">=3.11",
     classifiers=[
         "License :: Other/Proprietary License",
         "Operating System :: Microsoft :: Windows",

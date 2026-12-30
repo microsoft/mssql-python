@@ -15,7 +15,7 @@ must follow the setup in `CONTRIBUTING.md`.
 
 ## One-time setup per clone
 
-1. Use the project's Python 3.10+ virtual environment, or the devcontainer's
+1. Use the project's Python 3.11+ virtual environment, or the devcontainer's
    configured Python. If no development environment exists, follow
    `.github/prompts/setup-dev-env.prompt.md` for virtual environment setup first.
    Do not install into an unrelated or global Python environment.

@@ -859,7 +859,7 @@ def test_checkout_is_safe_and_compatible_with_python_310(tmp_path, monkeypatch, 
         def __exit__(self, *args):
             return None
 
-    monkeypatch.setattr(controller.sys, "version_info", (3, 10))
+    monkeypatch.setattr(controller.sys, "version_info", (3, 11))
     monkeypatch.setattr(controller.tempfile, "TemporaryFile", Archive)
     monkeypatch.setattr(controller.subprocess, "run", lambda *a, **kw: None)
     if name == "safe.txt":
