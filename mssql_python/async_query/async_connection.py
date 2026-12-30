@@ -195,12 +195,14 @@ class _AsyncConnection:
         principal arguments apply only to pooled connections; direct managed
         identity connections need neither. Other Entra modes remain unpooled and
         are rejected when a pool is supplied. A native runtime exposing
-        ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a borrowed session like a
-        direct one, under ConnectRetryCount and ConnectRetryInterval, except
-        with a pooled ``token_provider``, raw token or
-        ``ActiveDirectoryDefault``, which still reject a nonzero
-        ConnectRetryCount; older pooling runtimes reject a nonzero
-        ConnectRetryCount.
+        ``_ASYNC_POOL_RECOVERY_VERSION`` recovers a borrowed SQL password
+        session like a direct one, under ConnectRetryCount and
+        ConnectRetryInterval, which also retry a transient failure while the
+        pool opens a new physical connection. Pooled Entra (including
+        ``ActiveDirectoryDefault``), ``token_provider`` and raw token
+        connections are not recovered: an omitted ConnectRetryCount means zero
+        and a nonzero one raises ``InterfaceError`` before any I/O. Older
+        pooling runtimes reject a nonzero ConnectRetryCount.
 
         ``acquire_timeout`` is one absolute deadline in seconds for the whole
         connect; with a pool it defaults to the pool's value, and without one it
