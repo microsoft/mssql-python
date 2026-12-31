@@ -11030,6 +11030,32 @@ def test_executemany_uuid_roundtrip_fixed_value(cursor, db_connection):
         db_connection.commit()
 
 
+def test_executemany_rejects_malformed_uuid_subclass_bytes(cursor, db_connection):
+    """A later malformed UUID subclass fails the whole batch and leaves the cursor usable."""
+    malformed = uuid.UUID("ffffffff-ffff-ffff-ffff-ffffffffffff").int
+
+    class CustomUUID(uuid.UUID):
+        @property
+        def bytes_le(self):
+            return b"x" * 15 if self.int == malformed else super().bytes_le
+
+    identifier = CustomUUID("12345678-9abc-def0-1234-56789abcdef0")
+    query = "INSERT INTO #pytest_uuid_subclass (id, value) VALUES (?, ?)"
+    cursor.execute("CREATE TABLE #pytest_uuid_subclass (id INT, value UNIQUEIDENTIFIER)")
+    try:
+        with pytest.raises(RuntimeError, match="exactly 16 bytes"):
+            cursor.executemany(query, [(1, identifier), (2, CustomUUID(int=malformed))])
+        cursor.execute("SELECT COUNT(*) FROM #pytest_uuid_subclass")
+        assert cursor.fetchone()[0] == 0
+
+        cursor.executemany(query, [(3, identifier)])
+        cursor.execute("SELECT id, value FROM #pytest_uuid_subclass")
+        assert [tuple(row) for row in cursor.fetchall()] == [(3, identifier)]
+    finally:
+        cursor.execute("DROP TABLE IF EXISTS #pytest_uuid_subclass")
+        db_connection.commit()
+
+
 @pytest.mark.skipif(not os.getenv("DB_CONNECTION_STRING"), reason="Requires DB_CONNECTION_STRING")
 def test_decimal_separator_fetch_regression(cursor, db_connection):
     """

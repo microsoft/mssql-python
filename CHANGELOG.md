@@ -7,6 +7,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ## [Unreleased]
 
 ### Changed
+- Internal async pooled connections (`_AsyncPool`) that use SQL password
+  authentication recover a broken borrowed session when the installed
+  `mssql-python-rs` runtime exposes `_ASYNC_POOL_RECOVERY_VERSION`. For these
+  pools an omitted `ConnectRetryCount` now means 1 rather than 0, matching
+  direct async connections, so existing SQL password pools pick this up when
+  the runtime is upgraded; `ConnectRetryCount=0` disables recovery. The same
+  settings also retry a transient failure while the pool opens a new physical
+  connection, as on a direct connect. A request that may have reached the
+  server is never replayed, and open transactions are not recovered. Pooled
+  Entra connections (managed identity, service principal and
+  `ActiveDirectoryDefault`), pooled `token_provider` connections and pooled
+  raw tokens are not recovered: an omitted `ConnectRetryCount` means 0 and a
+  nonzero one is
+  rejected with `InterfaceError` before any I/O. Pooling runtimes without
+  `_ASYNC_POOL_RECOVERY_VERSION` still treat an omitted value as 0 and reject
+  a nonzero one.
 - `fetchall()` starts bounded-column fetching with at most 100 rows, growing
   once after a full batch to at most 1,000 rows. Batch sizing targets 8 MiB
   of native column data and length/null indicators, accounting for character
@@ -255,6 +271,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   before; users should call `cursor.setinputsizes()` to work around this.
 
 ### Fixed
+- Buffered `fetchmany()` and `fetchall()` reject successful fetches reporting zero
+  rows or more rows than the active rowset or allocated buffers before converting
+  results. Native UUID array binding also validates subclass-provided `bytes_le`
+  lengths before copying. Partially bound parameter arrays remain owned until
+  parameter reset succeeds; a failed exception-cleanup reset retires the statement
+  and retains its buffers until successful statement release or disconnect.
+  Retention storage is allocated before binding, so allocation failure while
+  registering failed-reset cleanup preserves native storage and the original error.
+  Array bindings also survive a failed native statement free after an error
+  return, including wrapper destruction, until disconnect succeeds.
+  Reentrant execution or statement cleanup during array conversion raises
+  `ProgrammingError` without releasing in-progress parameter buffers.
 - JSON decoding errors identify the failing column without its payload.
 - Async busy-connection errors retain the public `OperationalError` classification
   with both stable and nightly Rust-core exception representations.

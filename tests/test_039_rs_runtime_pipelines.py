@@ -102,7 +102,7 @@ def test_pr_validation_resolves_nightly_once_and_shares_it_across_all_jobs():
     ]
     # CoverageComment only posts the PR comment; it runs no driver code or tests.
     consumers = [job for job in jobs if job is not selector and job["job"] != "CoverageComment"]
-    assert len(consumers) == 14
+    assert len(consumers) == 15
     for job in consumers:
         assert job["dependsOn"] == "SelectRsRuntime", job["job"]
         assert job["variables"][VERSION_ENV] == (
@@ -126,7 +126,7 @@ def test_windows_express_legs_keep_instances_and_endpoints_isolated():
         assert f"'MSSQL${instance}'" in install
         assert leg["sqlMajor"] == major
         instances.add(instance)
-        tests = steps[f"Run tests with coverage on SQL Server {version}"]
+        tests = steps[f"Run tests on SQL Server {version}"]
         assert "Server=$(sqlEndpoint);" in tests["env"]["DB_CONNECTION_STRING"]
 
     assert len(instances) == 2 and "MSSQLSERVER" not in instances
@@ -157,6 +157,23 @@ def test_official_entry_points_keep_stable_defaults_without_nightly_resolution()
         "${{ if eq(parameters.rsVersionOverride, 'committed') }}": {"value": ""},
         "${{ else }}": {"value": "${{ parameters.rsVersionOverride }}"},
     }
+
+
+def test_arm64_pr_runtime_matches_the_selected_abi_floor():
+    pipeline = yaml.safe_load((ROOT / ENTRY_POINTS[0]).read_text(encoding="utf-8"))
+    job = next(job for job in _pr_jobs(pipeline) if job["job"] == "PytestOnLinux_ARM64_Native")
+    scripts = "\n".join(step.get("script", "") for step in job["steps"])
+    image = re.search(r"--name \$\(nativeTestName\) .* (ubuntu:[\d.]+) ", scripts).group(1)
+    distribution, version = image.split(":")
+    assert distribution == "ubuntu" and tuple(map(int, version.split("."))) >= (24, 4)
+    assert f"config/ubuntu/{version}/packages-microsoft-prod.deb" in scripts
+    environment = next(
+        step["script"]
+        for step in job["steps"]
+        if "python3 -m venv /opt/venv" in step.get("script", "")
+    )
+    guard = "assert sys.version_info >= (3, 11)"
+    assert environment.index(guard) < environment.index("python3 -m venv /opt/venv")
 
 
 def test_modified_pipeline_yaml_parses():

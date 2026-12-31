@@ -86,6 +86,13 @@ def test_selects_all_nine_platforms_with_hash_and_url_evidence(monkeypatch):
     assert requests == [(DEV_INDEX + "mssql-python-rs/", 120)]
 
 
+def test_selects_cp311_nightly_for_the_pr_matrix():
+    selection = resolver.select_nightly(_page(python_tag="cp311"))
+    assert selection.version == VERSION
+    assert len(selection.wheel_sha256) == 9
+    assert all("-cp311-abi3-" in name for name in selection.wheel_urls)
+
+
 @pytest.mark.parametrize(
     ("versions", "expected"),
     [

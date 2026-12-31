@@ -469,16 +469,16 @@ jobs:
 
   # Run tests for LocalDB
   - script: |
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-localdb.xml --cov=. --cov-report=xml:coverage-localdb.xml --capture=tee-sys --cache-clear
-    displayName: 'Run tests with coverage on LocalDB'
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-localdb.xml --capture=tee-sys --cache-clear
+    displayName: 'Run tests on LocalDB'
     condition: and(succeeded(), eq(variables['sqlVersion'], 'LocalDB'))
     env:
       DB_CONNECTION_STRING: 'Server=(localdb)\MSSQLLocalDB;Database=TestDB;Uid=testuser;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes'
 
   # Run tests for SQL Server 2022
   - script: |
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-sql2022.xml --cov=. --cov-report=xml:coverage-sql2022.xml --capture=tee-sys --cache-clear
-    displayName: 'Run tests with coverage on SQL Server 2022'
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-sql2022.xml --capture=tee-sys --cache-clear
+    displayName: 'Run tests on SQL Server 2022'
     condition: and(succeeded(), eq(variables['sqlVersion'], 'SQL2022'))
     env:
       # The endpoint is loopback-only and SQL Express uses a self-signed certificate.
@@ -486,8 +486,8 @@ jobs:
 
   # Run tests for SQL Server 2025
   - script: |
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-sql2025.xml --cov=. --cov-report=xml:coverage-sql2025.xml --capture=tee-sys --cache-clear
-    displayName: 'Run tests with coverage on SQL Server 2025'
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-sql2025.xml --capture=tee-sys --cache-clear
+    displayName: 'Run tests on SQL Server 2025'
     condition: and(succeeded(), eq(variables['sqlVersion'], 'SQL2025'))
     env:
       # The endpoint is loopback-only and SQL Express uses a self-signed certificate.
@@ -746,12 +746,29 @@ jobs:
       fi
       cmake --version
 
-      missing=()
-      docker --version || missing+=(docker)
-      colima version || missing+=(colima)
-      if [ "${#missing[@]}" -gt 0 ]; then
-        brew install "${missing[@]}"
+      # Homebrew builds go, docker and lima from source on Intel Sonoma (9-13 min).
+      # Use hash-pinned upstream release binaries instead; bump versions and hashes together.
+      container_tools="$AGENT_TEMPDIRECTORY/container-tools"
+      mkdir -p "$container_tools/bin"
+      fetch() { curl -fsSL --retry 3 -o "$1" "$2"; echo "$3  $1" | shasum -a 256 -c -; }
+      if ! docker --version; then
+        fetch "$container_tools/docker.tgz" https://download.docker.com/mac/static/stable/x86_64/docker-29.9.3.tgz \
+          f7d8f835391cd0a8c676d9a8d2547f909da6a2d029595943b0ce8d5f169abe47
+        tar -xzf "$container_tools/docker.tgz" -C "$container_tools/bin" --strip-components=1 docker/docker
       fi
+      if ! colima version; then
+        fetch "$container_tools/lima.tgz" https://github.com/lima-vm/lima/releases/download/v2.3.1/lima-2.3.1-Darwin-x86_64.tar.gz \
+          56a2c9f6a78267d333ebd48da3e254898dc5dce81eb16757e8908404de909baf
+        tar -xzf "$container_tools/lima.tgz" -C "$container_tools"
+        fetch "$container_tools/bin/colima" https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64 \
+          3082737fe8a98afda11cba7d9a20b6e56fe80c6153464beda04bec630758770b
+        chmod +x "$container_tools/bin/colima"
+      fi
+      export PATH="$container_tools/bin:$PATH"
+      echo "##vso[task.prependpath]$container_tools/bin"
+      docker --version
+      colima version
+      limactl --version
     displayName: 'Prepare CMake, Docker and Colima'
 
   - script: |
@@ -847,8 +864,8 @@ jobs:
 
   - script: |
       echo "Build successful, running tests now"
-      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results.xml --cov=. --cov-report=xml --capture=tee-sys --cache-clear
-    displayName: 'Run pytest with coverage'
+      python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results.xml --capture=tee-sys --cache-clear
+    displayName: 'Run pytest'
     env:
       DB_CONNECTION_STRING: 'Server=tcp:127.0.0.1,1433;Database=master;Uid=SA;Pwd=$(DB_PASSWORD);TrustServerCertificate=yes'
       DB_PASSWORD: $(DB_PASSWORD)
@@ -889,35 +906,24 @@ jobs:
         dockerImage: 'ubuntu:24.04'
         distroName: 'Ubuntu'
         sqlServerImage: 'mcr.microsoft.com/mssql/server:2022-latest'
-        useAzureSQL: 'false'
         profilerLeg: 'Linux-SQL2022'
       Ubuntu_SQL2025:
         dockerImage: 'ubuntu:24.04'
         distroName: 'Ubuntu-SQL2025'
         sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
-        useAzureSQL: 'false'
         profilerLeg: 'Linux-SQL2025'
-      ${{ if ne(variables['AZURE_CONNECTION_STRING'], '') }}:
-        Ubuntu_AzureSQL:
-          dockerImage: 'ubuntu:24.04'
-          distroName: 'Ubuntu-AzureSQL'
-          sqlServerImage: ''
-          useAzureSQL: 'true'
       Debian:
         dockerImage: 'debian:12'
         distroName: 'Debian'
         sqlServerImage: 'mcr.microsoft.com/mssql/server:2022-latest'
-        useAzureSQL: 'false'
       Debian_SQL2025:
         dockerImage: 'debian:12'
         distroName: 'Debian-SQL2025'
         sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
-        useAzureSQL: 'false'
       Debian_Python315:
         dockerImage: 'python:3.15.0rc3-bookworm'
         distroName: 'Debian-Python315'
         sqlServerImage: 'mcr.microsoft.com/mssql/server:2025-latest'
-        useAzureSQL: 'false'
 
   steps:
   - template: steps/restore-linux-checkout-owner.yml
@@ -940,7 +946,6 @@ jobs:
         --name "sqlserver-$(distroName)" --owner "$(Build.BuildId).$(System.JobId)" \
         --image "$(sqlServerImage)" --database TestDB
     displayName: 'Start SQL Server container for $(distroName)'
-    condition: and(succeeded(), eq(variables['useAzureSQL'], 'false'))
     timeoutInMinutes: 22
     env:
       DB_PASSWORD: $(DB_PASSWORD)
@@ -1078,44 +1083,27 @@ jobs:
     displayName: 'Uninstall ODBC Driver before running tests in $(distroName) container'
 
   - script: |
-      # Run tests in the container
-      if [ "$(useAzureSQL)" = "true" ]; then
-        # Azure SQL Database testing
-        echo "Testing against Azure SQL Database"
-        
-        docker exec \
-          -e DB_CONNECTION_STRING \
-          test-container-$(distroName) bash -c "
-          source /opt/venv/bin/activate
-          echo 'Build successful, running tests now on $(distroName) with Azure SQL'
-          echo 'Using Azure SQL connection string'
-          python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName).xml --cov=. --cov-report=xml:coverage-$(distroName).xml --capture=tee-sys --cache-clear
-        "
-      else
-        # Local SQL Server testing
-        export SQLSERVER_IP=$(docker inspect sqlserver-$(distroName) --format='{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
-        echo "SQL Server IP: $SQLSERVER_IP"
-        export DB_CONNECTION_STRING="Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=$DB_PASSWORD;TrustServerCertificate=yes"
-        
-        docker exec \
-          -e DB_CONNECTION_STRING \
-          -e DB_PASSWORD \
-          test-container-$(distroName) bash -c "
-          source /opt/venv/bin/activate
-          echo 'Build successful, running tests now on $(distroName)'
-          echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
-          python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName).xml --cov=. --cov-report=xml:coverage-$(distroName).xml --capture=tee-sys --cache-clear
-        "
-      fi
-    displayName: 'Run pytest with coverage in $(distroName) container'
-    condition: and(succeeded(), or(eq(variables['useAzureSQL'], 'false'), and(eq(variables['useAzureSQL'], 'true'), ne(variables['AZURE_CONNECTION_STRING'], ''))))
+      # Run tests in the container against the local SQL Server container
+      export SQLSERVER_IP=$(docker inspect sqlserver-$(distroName) --format='{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+      echo "SQL Server IP: $SQLSERVER_IP"
+      export DB_CONNECTION_STRING="Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=$DB_PASSWORD;TrustServerCertificate=yes" # DevSkim: ignore DS114352 - CI-local SQL container
+      
+      docker exec \
+        -e DB_CONNECTION_STRING \
+        -e DB_PASSWORD \
+        test-container-$(distroName) bash -c "
+        source /opt/venv/bin/activate
+        echo 'Build successful, running tests now on $(distroName)'
+        echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes' # DevSkim: ignore DS114352 - CI-local SQL container
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName).xml --capture=tee-sys --cache-clear
+      "
+    displayName: 'Run pytest in $(distroName) container'
     env:
       DB_PASSWORD: $(DB_PASSWORD)
-      DB_CONNECTION_STRING: $(AZURE_CONNECTION_STRING)
 
   - script: |
       # Download and restore AdventureWorks2022 for both Unix profiler legs.
-      if [[ "$(distroName)" =~ ^Ubuntu(-SQL2025)?$ ]] && [ "$(useAzureSQL)" = "false" ]; then
+      if [[ "$(distroName)" =~ ^Ubuntu(-SQL2025)?$ ]]; then
         echo "Downloading AdventureWorks2022.bak..."
         wget -q https://github.com/Microsoft/sql-server-samples/releases/download/adventureworks/AdventureWorks2022.bak -O /tmp/AdventureWorks2022.bak
         
@@ -1140,7 +1128,7 @@ jobs:
         docker exec sqlserver-$(distroName) rm -f /tmp/AdventureWorks2022.bak || true
       fi
     displayName: 'Download and restore AdventureWorks2022 database in $(distroName)'
-    condition: and(succeeded(), eq(variables['useAzureSQL'], 'false'), or(eq(variables['distroName'], 'Ubuntu'), eq(variables['distroName'], 'Ubuntu-SQL2025')))
+    condition: and(succeeded(), or(eq(variables['distroName'], 'Ubuntu'), eq(variables['distroName'], 'Ubuntu-SQL2025')))
     continueOnError: true
     env:
       DB_PASSWORD: $(DB_PASSWORD)
@@ -1150,7 +1138,7 @@ jobs:
   # producing stable paired measurements on hosted agents.
   - script: |
       # Run Unix performance benchmarks on Ubuntu with SQL Server 2022 and 2025.
-      if [[ "$(distroName)" =~ ^Ubuntu(-SQL2025)?$ ]] && [ "$(useAzureSQL)" = "false" ]; then
+      if [[ "$(distroName)" =~ ^Ubuntu(-SQL2025)?$ ]]; then
         export SQLSERVER_IP=$(docker inspect sqlserver-$(distroName) --format='{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
         echo "Running performance benchmarks on Ubuntu with SQL Server IP: $SQLSERVER_IP"
         export DB_CONNECTION_STRING="Server=$SQLSERVER_IP;Database=AdventureWorks2022;Uid=SA;Pwd=$DB_PASSWORD;TrustServerCertificate=yes"
@@ -1178,7 +1166,7 @@ jobs:
         echo "Skipping performance benchmarks on $(distroName) (only runs on Ubuntu with local SQL Server)"
       fi
     displayName: 'Compare profiling builds on Unix in $(distroName) container'
-    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), eq(variables['useAzureSQL'], 'false'), or(eq(variables['distroName'], 'Ubuntu'), eq(variables['distroName'], 'Ubuntu-SQL2025')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), or(eq(variables['distroName'], 'Ubuntu'), eq(variables['distroName'], 'Ubuntu-SQL2025')))
     continueOnError: true
     timeoutInMinutes: 100
     env:
@@ -1191,13 +1179,12 @@ jobs:
       targetPath: profiler-results
       artifact: profiler-$(profilerLeg)
     displayName: 'Publish paired profiler measurements'
-    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), eq(variables['useAzureSQL'], 'false'), or(eq(variables['distroName'], 'Ubuntu'), eq(variables['distroName'], 'Ubuntu-SQL2025')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), or(eq(variables['distroName'], 'Ubuntu'), eq(variables['distroName'], 'Ubuntu-SQL2025')))
     continueOnError: true
 
   - script: |
       # Copy test results from container to host
       docker cp test-container-$(distroName):/workspace/test-results-$(distroName).xml $(Build.SourcesDirectory)/
-      docker cp test-container-$(distroName):/workspace/coverage-$(distroName).xml $(Build.SourcesDirectory)/
     displayName: 'Copy test results from $(distroName) container'
     condition: always()
 
@@ -1205,7 +1192,7 @@ jobs:
       python3 eng/scripts/setup_sql_container.py --cleanup \
         --name "sqlserver-$(distroName)" --owner "$(Build.BuildId).$(System.JobId)"
     displayName: 'Clean up sqlserver-$(distroName) SQL container'
-    condition: and(always(), eq(variables['useAzureSQL'], 'false'))
+    condition: always()
     timeoutInMinutes: 3
     env:
       DB_PASSWORD: $(DB_PASSWORD)
@@ -1238,12 +1225,7 @@ jobs:
 
   strategy:
     matrix:
-      Ubuntu_ARM64:
-        # Ubuntu 24.04 ships Python 3.12; 22.04's Python 3.10 cannot install
-        # mssql-python-rs nightlies, which are built as cp311-abi3.
-        dockerImage: 'ubuntu:24.04'
-        distroName: 'Ubuntu'
-        archName: 'arm64'
+      # Ubuntu ARM64 runs natively in PytestOnLinux_ARM64_Native.
       Debian_ARM64:
         # Python 3.11 is preinstalled (byte-compiled natively at image-build
         # time) so we never run the apt python3 post-install byte-compilation
@@ -1373,6 +1355,7 @@ jobs:
       docker exec test-container-$(distroName)-$(archName) bash -c "
         set -euo pipefail
         # Create a virtual environment
+        python3 -c 'import sys; assert sys.version_info >= (3, 11), \"PR nightly runtime requires Python 3.11+\"'
         python3 -m venv /opt/venv
         source /opt/venv/bin/activate
 
@@ -1447,16 +1430,15 @@ jobs:
         echo 'Architecture:' \$(uname -m)
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
         python main.py
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName)-$(archName).xml --cov=. --cov-report=xml:coverage-$(distroName)-$(archName).xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-$(distroName)-$(archName).xml --capture=tee-sys --cache-clear
       "
-    displayName: 'Run pytest with coverage in $(distroName) ARM64 container'
+    displayName: 'Run pytest in $(distroName) ARM64 container'
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
   - script: |
       # Copy test results from container to host
       docker cp test-container-$(distroName)-$(archName):/workspace/test-results-$(distroName)-$(archName).xml $(Build.SourcesDirectory)/
-      docker cp test-container-$(distroName)-$(archName):/workspace/coverage-$(distroName)-$(archName).xml $(Build.SourcesDirectory)/
     displayName: 'Copy test results from $(distroName) ARM64 container'
     condition: always()
 
@@ -1483,6 +1465,185 @@ jobs:
     inputs:
       testResultsFiles: '**/test-results-$(distroName)-$(archName).xml'
       testRunTitle: 'Publish pytest results on $(distroName) ARM64'
+
+- job: PytestOnLinux_ARM64_Native
+  # Native ARM64 (no QEMU) against the Azure SQL Database container on the same
+  # agent. Replaces the QEMU-emulated Ubuntu ARM64 leg.
+  timeoutInMinutes: 90
+  dependsOn: SelectRsRuntime
+  variables:
+    MSSQL_PYTHON_RS_VERSION: $[ dependencies.SelectRsRuntime.outputs['select.version'] ]
+    nativeNetwork: 'mssql-native-$(Build.BuildId)'
+    nativeSqlName: 'azuresql-native-$(Build.BuildId)'
+    nativeTestName: 'test-container-native-arm64-$(Build.BuildId)'
+    # Multi-arch index digest of the public Azure SQL Database container; bump deliberately.
+    azureSqlDbImage: 'mcr.microsoft.com/mssql/azure-sql-db-server@sha256:a3591ad6a6b0e47e768de141cd211c0bef2bf0b739cec0ff21b777894d6b411a'
+  displayName: 'Linux ARM64 native Ubuntu (Azure SQL Database container)'
+  pool:
+    name: PYTHON-PUBLIC-ARM64-WUS3
+    demands:
+    - ImageOverride -equals PYTHON-1ES-AZL3-ARM64
+
+  steps:
+  - template: steps/restore-linux-checkout-owner.yml
+  - checkout: self
+    clean: true
+  - bash: |
+      set -euo pipefail
+      uname -a
+      if ! docker info >/dev/null 2>&1; then
+        echo 'docker is not usable by the agent user; granting only this user access to the daemon socket'
+        sudo -n systemctl start docker || true
+        if ! sudo -n setfacl -m "u:$(id -un):rw" /var/run/docker.sock || ! docker info >/dev/null 2>&1; then
+          echo '##vso[task.logissue type=error]The agent user cannot reach Docker; fix the PYTHON-1ES-AZL3-ARM64 image instead of widening the socket mode.'
+          exit 1
+        fi
+      fi
+      docker version --format 'client {{.Client.Arch}} / server {{.Server.Arch}}'
+      # Per-job SA password: fork PRs need no pipeline secret.
+      password="Aa1!$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      echo "##vso[task.setvariable variable=nativeSqlPassword;issecret=true]$password"
+    displayName: 'Check native ARM64 Docker host and generate SQL password'
+
+  - bash: |
+      set -euo pipefail
+      docker network create "$(nativeNetwork)" >/dev/null
+      docker run -d --name "$(nativeSqlName)" --network "$(nativeNetwork)" \
+        -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD -e SQLCMDPASSWORD \
+        "$(azureSqlDbImage)" >/dev/null
+      sqlcmd=$(docker exec "$(nativeSqlName)" sh -c 'for p in /opt/mssql-tools18/bin/sqlcmd /opt/mssql-tools/bin/sqlcmd /usr/bin/sqlcmd /usr/local/bin/sqlcmd; do [ -x "$p" ] && echo "$p" && exit 0; done; command -v sqlcmd')
+      echo "sqlcmd: $sqlcmd"
+      q() { docker exec "$(nativeSqlName)" "$sqlcmd" -S localhost -U sa -C -b -h -1 -W "$@"; } # DevSkim: ignore DS162092 - CI-local SQL container
+      for i in $(seq 1 60); do
+        if q -Q 'SET NOCOUNT ON; SELECT 1' >/dev/null 2>&1; then echo "engine ready after ~$((i*3))s"; break; fi
+        if [ "$(docker inspect -f '{{.State.Running}}' "$(nativeSqlName)")" != true ]; then docker logs --tail 200 "$(nativeSqlName)"; exit 1; fi
+        if [ "$i" = 60 ]; then docker logs --tail 200 "$(nativeSqlName)"; exit 1; fi
+        sleep 3
+      done
+      q -d master -Q 'SET NOCOUNT ON; CREATE DATABASE TestDB'
+      for i in $(seq 1 60); do
+        state=$(q -d master -Q "SET NOCOUNT ON; SELECT state_desc FROM sys.databases WHERE name = 'TestDB'" | tr -d '[:space:]')
+        [ "$state" = ONLINE ] && break
+        [ "$i" = 60 ] && { echo "TestDB state: $state"; exit 1; }
+        sleep 2
+      done
+      edition=$(q -d TestDB -Q "SET NOCOUNT ON; SELECT CAST(SERVERPROPERTY('EngineEdition') AS INT)" | tr -d '[:space:]')
+      q -d TestDB -Q "SET NOCOUNT ON; SELECT @@VERSION"
+      echo "EngineEdition=$edition"
+      [ "$edition" = 5 ]
+    displayName: 'Start Azure SQL Database container and create TestDB'
+    timeoutInMinutes: 15
+    env:
+      MSSQL_SA_PASSWORD: $(nativeSqlPassword)
+      SQLCMDPASSWORD: $(nativeSqlPassword)
+
+  - script: |
+      docker run -e MSSQL_PYTHON_RS_VERSION -d --name $(nativeTestName) -v $(Build.SourcesDirectory):/workspace -w /workspace --network $(nativeNetwork) ubuntu:24.04 tail -f /dev/null
+    displayName: 'Create native Ubuntu ARM64 test container'
+
+  - script: |
+      docker exec $(nativeTestName) bash -c "
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        export TZ=UTC
+        ln -snf /usr/share/zoneinfo/\$TZ /etc/localtime && echo \$TZ > /etc/timezone
+        apt-get update
+        apt-get install -y python3 python3-pip python3-venv python3-full cmake curl wget gnupg software-properties-common build-essential python3-dev pybind11-dev
+        uname -m
+        dpkg --print-architecture
+        python3 --version
+        cmake --version
+      "
+    displayName: 'Install basic dependencies in native ARM64 container'
+
+  - script: |
+      docker exec $(nativeTestName) bash -c "
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        curl -sSL -O https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
+        dpkg -i packages-microsoft-prod.deb
+        rm packages-microsoft-prod.deb
+        apt-get update
+        ACCEPT_EULA=Y apt-get install -y msodbcsql18 mssql-tools18 unixodbc-dev
+      "
+    displayName: 'Install ODBC Driver in native ARM64 container'
+
+  - script: |
+      docker exec $(nativeTestName) bash -c "
+        set -euo pipefail
+        python3 -c 'import sys; assert sys.version_info >= (3, 11), \"PR nightly runtime requires Python 3.11+\"'
+        python3 -m venv /opt/venv
+        source /opt/venv/bin/activate
+        python -m pip install --upgrade pip
+        python -m pip install -r requirements.txt
+        echo 'source /opt/venv/bin/activate' >> ~/.bashrc
+      "
+    displayName: 'Install Python dependencies in native ARM64 container'
+
+  - script: |
+      docker exec $(nativeTestName) bash -c "
+        set -euo pipefail
+        source /opt/venv/bin/activate
+        cd mssql_python/pybind
+        chmod +x build.sh
+        ./build.sh
+      "
+    displayName: 'Build pybind bindings (.so) in native ARM64 container'
+
+  - template: steps/install-mssql-py-core.yml
+    parameters:
+      platform: container
+      containerName: $(nativeTestName)
+      venvActivate: 'source /opt/venv/bin/activate'
+
+  - script: |
+      DRIVER_VERSION=$(awk -F= '/^__version__/ {gsub(/[[:space:]"]/, "", $2); print $2; exit}' mssql_python_odbc/__init__.py)
+      DRIVER_MAJOR_MINOR=$(echo "$DRIVER_VERSION" | cut -d. -f1,2)
+      if [ -z "$DRIVER_MAJOR_MINOR" ]; then echo 'Error: failed to parse mssql_python_odbc.__version__'; exit 1; fi
+      docker exec $(nativeTestName) bash -c "
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get remove --purge -y msodbcsql18 mssql-tools18 unixodbc-dev
+        rm -f /usr/bin/sqlcmd /usr/bin/bcp
+        rm -rf /opt/microsoft/msodbcsql
+        rm -f /lib/aarch64-linux-gnu/libodbcinst.so.2
+        ldd mssql_python_odbc/libs/linux/debian_ubuntu/arm64/lib/libmsodbcsql-${DRIVER_MAJOR_MINOR}.so.2.1
+      "
+    displayName: 'Uninstall ODBC Driver before running tests in native ARM64 container'
+
+  - script: |
+      # DB_PASSWORD is also a definition variable; export the job's password explicitly.
+      export DB_PASSWORD="$NATIVE_SQL_PASSWORD"
+      export DB_CONNECTION_STRING="Server=$(nativeSqlName),1433;Database=TestDB;Uid=sa;Pwd=$DB_PASSWORD;TrustServerCertificate=yes" # DevSkim: ignore DS114352 - CI-local SQL container
+      docker exec -e DB_CONNECTION_STRING -e DB_PASSWORD $(nativeTestName) bash -c "
+        source /opt/venv/bin/activate
+        echo 'Architecture:' \$(uname -m)
+        python main.py
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-native-arm64.xml --capture=tee-sys --cache-clear
+      "
+    displayName: 'Run pytest in native ARM64 container against Azure SQL Database'
+    env:
+      NATIVE_SQL_PASSWORD: $(nativeSqlPassword)
+
+  - script: |
+      docker cp $(nativeTestName):/workspace/test-results-native-arm64.xml $(Build.SourcesDirectory)/
+    displayName: 'Copy test results from native ARM64 container'
+    condition: always()
+
+  - script: |
+      docker logs --tail 100 $(nativeSqlName) || true
+      docker rm -f $(nativeTestName) $(nativeSqlName) || true
+      docker network rm $(nativeNetwork) || true
+    displayName: 'Clean up native ARM64 containers'
+    condition: always()
+  - template: steps/restore-linux-checkout-owner.yml
+    parameters:
+      cleanup: true
+
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFiles: '**/test-results-native-arm64.xml'
+      testRunTitle: 'Publish pytest results on native ARM64 (Azure SQL Database container)'
 
 - job: PytestOnLinux_RHEL9
   timeoutInMinutes: 90
@@ -1661,16 +1822,15 @@ jobs:
         echo 'Build successful, running tests now on RHEL 9'
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
         python main.py
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9.xml --cov=. --cov-report=xml:coverage-rhel9.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9.xml --capture=tee-sys --cache-clear
       "
-    displayName: 'Run pytest with coverage in RHEL 9 container'
+    displayName: 'Run pytest in RHEL 9 container'
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
   - script: |
       # Copy test results from container to host
       docker cp test-container-rhel9:/workspace/test-results-rhel9.xml $(Build.SourcesDirectory)/
-      docker cp test-container-rhel9:/workspace/coverage-rhel9.xml $(Build.SourcesDirectory)/
     displayName: 'Copy test results from RHEL 9 container'
     condition: always()
 
@@ -1892,16 +2052,15 @@ jobs:
         echo 'Build successful, running tests now on RHEL 9 ARM64'
         echo 'Architecture:' \$(uname -m)
         echo 'Using connection string: Server=$SQLSERVER_IP;Database=TestDB;Uid=SA;Pwd=***;TrustServerCertificate=yes'
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9-arm64.xml --cov=. --cov-report=xml:coverage-rhel9-arm64.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-rhel9-arm64.xml --capture=tee-sys --cache-clear
       "
-    displayName: 'Run pytest with coverage in RHEL 9 ARM64 container'
+    displayName: 'Run pytest in RHEL 9 ARM64 container'
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
   - script: |
       # Copy test results from container to host
       docker cp test-container-rhel9-arm64:/workspace/test-results-rhel9-arm64.xml $(Build.SourcesDirectory)/
-      docker cp test-container-rhel9-arm64:/workspace/coverage-rhel9-arm64.xml $(Build.SourcesDirectory)/
     displayName: 'Copy test results from RHEL 9 ARM64 container'
     condition: always()
 
@@ -2144,16 +2303,15 @@ jobs:
         fi
         
         # Run pytest
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine.xml --cov=. --cov-report=xml:coverage-alpine.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine.xml --capture=tee-sys --cache-clear
       "
-    displayName: 'Run pytest with coverage in Alpine x86_64 container'
+    displayName: 'Run pytest in Alpine x86_64 container'
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
   - script: |
       # Copy test results from container to host
       docker cp test-container-alpine:/workspace/test-results-alpine.xml $(Build.SourcesDirectory)/ || echo 'Failed to copy test results'
-      docker cp test-container-alpine:/workspace/coverage-alpine.xml $(Build.SourcesDirectory)/ || echo 'Failed to copy coverage results'
     displayName: 'Copy test results from Alpine x86_64 container'
     condition: always()
 
@@ -2402,16 +2560,15 @@ jobs:
         fi
         
         # Run pytest
-        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine-arm64.xml --cov=. --cov-report=xml:coverage-alpine-arm64.xml --capture=tee-sys --cache-clear
+        python eng/scripts/mssql_python_rs.py --verify && python -m pytest -v $(pytestRetryArgs) --junitxml=test-results-alpine-arm64.xml --capture=tee-sys --cache-clear
       "
-    displayName: 'Run pytest with coverage in Alpine ARM64 container'
+    displayName: 'Run pytest in Alpine ARM64 container'
     env:
       DB_PASSWORD: $(DB_PASSWORD)
 
   - script: |
       # Copy test results from container to host
       docker cp test-container-alpine-arm64:/workspace/test-results-alpine-arm64.xml $(Build.SourcesDirectory)/ || echo 'Failed to copy test results'
-      docker cp test-container-alpine-arm64:/workspace/coverage-alpine-arm64.xml $(Build.SourcesDirectory)/ || echo 'Failed to copy coverage results'
     displayName: 'Copy test results from Alpine ARM64 container'
     condition: always()
 
@@ -2438,232 +2595,6 @@ jobs:
     inputs:
       testResultsFiles: '**/test-results-alpine-arm64.xml'
       testRunTitle: 'Publish pytest results on Alpine ARM64'
-
-# ===========================================================================================
-# ===========================================================================================
-# TEMPORARILY DISABLED: Azure SQL Database Testing Jobs
-# To re-enable: Uncomment all jobs below
-# ===========================================================================================
-# # Azure SQL Database Testing Jobs
-# # Gated on the AZURE_CONNECTION_STRING pipeline variable being set.
-# # No local SQL Server install needed — tests run directly against the cloud database.
-# # Runs every 16 days (on days divisible by 16) or when ENABLE_AZURE_SQL is set to true
-# # ===========================================================================================
-# 
-# - job: CheckAzureSQLSchedule
-#   displayName: 'Check if Azure SQL tests should run'
-#   pool:
-#     vmImage: 'ubuntu-latest'
-#   steps:
-#   - bash: |
-#       day=$(date +%d)
-#       remainder=$((10#$day % 15))
-#       if [ "$remainder" -eq 0 ] || [ "$(ENABLE_AZURE_SQL)" = "true" ]; then
-#         echo "##vso[task.setvariable variable=shouldRunAzureSQL;isOutput=true]true"
-#         echo "Azure SQL tests will run (day: $day, ENABLE_AZURE_SQL: $(ENABLE_AZURE_SQL))"
-#       else
-#         echo "##vso[task.setvariable variable=shouldRunAzureSQL;isOutput=true]false"
-#         echo "Azure SQL tests will be skipped (day: $day, ENABLE_AZURE_SQL: $(ENABLE_AZURE_SQL))"
-#       fi
-#     displayName: 'Determine if Azure SQL tests should run'
-#     name: checkSchedule
-# 
-# - job: PytestOnWindows_AzureSQL
-#   displayName: 'Windows x64 AzureSQL'
-#   dependsOn: CheckAzureSQLSchedule
-#   condition: eq(dependencies.CheckAzureSQLSchedule.outputs['checkSchedule.shouldRunAzureSQL'], 'true')
-#   pool:
-#     vmImage: 'windows-latest'
-# 
-#   steps:
-#   - task: UsePythonVersion@0
-#     inputs:
-#       versionSpec: '3.13'
-#       addToPath: true
-#       githubToken: $(GITHUB_TOKEN)
-#     displayName: 'Use Python 3.13'
-# 
-#   - script: |
-#       python -m pip install --upgrade pip
-#       pip install -r requirements.txt
-#     displayName: 'Install dependencies'
-# 
-#   - script: |
-#       cd mssql_python\pybind
-#       build.bat x64
-#     displayName: 'Build .pyd file'
-# 
-#   - template: steps/install-mssql-py-core.yml
-#     parameters:
-#       platform: windows
-# 
-#   - script: |
-#       python -m pytest -v --junitxml=test-results-azuresql.xml --cov=. --cov-report=xml:coverage-azuresql.xml --capture=tee-sys --cache-clear
-#     displayName: 'Run tests on Azure SQL Database'
-#     env:
-#       DB_CONNECTION_STRING: $(AZURE_CONNECTION_STRING)
-# 
-#   - task: PublishTestResults@2
-#     condition: succeededOrFailed()
-#     inputs:
-#       testResultsFiles: '**/test-results-azuresql.xml'
-#       testRunTitle: 'Publish test results for Windows AzureSQL'
-# 
-# - job: PytestOnMacOS_AzureSQL
-#   displayName: 'macOS x86_64 AzureSQL'
-#   dependsOn: CheckAzureSQLSchedule
-#   condition: eq(dependencies.CheckAzureSQLSchedule.outputs['checkSchedule.shouldRunAzureSQL'], 'true')
-#   pool:
-#     vmImage: 'macos-latest'
-# 
-#   steps:
-#   - task: UsePythonVersion@0
-#     inputs:
-#       versionSpec: '3.13'
-#       addToPath: true
-#     displayName: 'Use Python 3.13'
-# 
-#   - script: |
-#       brew update
-#       brew uninstall cmake --ignore-dependencies || echo "CMake not installed or already removed"
-#       brew install cmake
-#     displayName: 'Install CMake'
-# 
-#   - script: |
-#       python -m pip install --upgrade pip
-#       pip install -r requirements.txt
-#     displayName: 'Install Python dependencies'
-# 
-#   - script: |
-#       cd mssql_python/pybind
-#       ./build.sh
-#     displayName: 'Build pybind bindings (.so)'
-# 
-#   - template: steps/install-mssql-py-core.yml
-#     parameters:
-#       platform: unix
-# 
-#   - script: |
-#       python -m pytest -v --junitxml=test-results-azuresql.xml --cov=. --cov-report=xml:coverage-azuresql.xml --capture=tee-sys --cache-clear
-#     displayName: 'Run tests on Azure SQL Database'
-#     env:
-#       DB_CONNECTION_STRING: $(AZURE_CONNECTION_STRING)
-# 
-#   - task: PublishTestResults@2
-#     condition: succeededOrFailed()
-#     inputs:
-#       testResultsFiles: '**/test-results-azuresql.xml'
-#       testRunTitle: 'Publish pytest results on macOS AzureSQL'
-# 
-# - job: PytestOnLinux_AzureSQL
-#   displayName: 'Linux x86_64 AzureSQL'
-#   dependsOn: CheckAzureSQLSchedule
-#   condition: eq(dependencies.CheckAzureSQLSchedule.outputs['checkSchedule.shouldRunAzureSQL'], 'true')
-#   pool:
-#     vmImage: 'ubuntu-latest'
-# 
-#   steps:
-#   - script: |
-#       docker run -d --name test-container-ubuntu-azuresql \
-#         -v $(Build.SourcesDirectory):/workspace \
-#         -w /workspace \
-#         --network bridge \
-#         ubuntu:22.04 \
-#         tail -f /dev/null
-#     displayName: 'Create Ubuntu container'
-# 
-#   - script: |
-#       docker exec test-container-ubuntu-azuresql bash -c "
-#         export DEBIAN_FRONTEND=noninteractive
-#         export TZ=UTC
-#         ln -snf /usr/share/zoneinfo/\$TZ /etc/localtime && echo \$TZ > /etc/timezone
-#         apt-get update && 
-#         apt-get install -y python3 python3-pip python3-venv python3-full cmake curl wget gnupg software-properties-common build-essential python3-dev pybind11-dev
-#       "
-#     displayName: 'Install basic dependencies in Ubuntu container'
-# 
-#   - script: |
-#       docker exec test-container-ubuntu-azuresql bash -c "
-#         export DEBIAN_FRONTEND=noninteractive
-#         curl -sSL -O https://packages.microsoft.com/config/ubuntu/22.04/packages-microsoft-prod.deb
-#         dpkg -i packages-microsoft-prod.deb || true
-#         rm packages-microsoft-prod.deb
-#         apt-get update
-#         ACCEPT_EULA=Y apt-get install -y msodbcsql18
-#         ACCEPT_EULA=Y apt-get install -y mssql-tools18
-#         apt-get install -y unixodbc-dev
-#       "
-#     displayName: 'Install ODBC Driver in Ubuntu container'
-# 
-#   - script: |
-#       docker exec test-container-ubuntu-azuresql bash -c "
-#         python3 -m venv /opt/venv
-#         source /opt/venv/bin/activate
-#         python -m pip install --upgrade pip
-#         python -m pip install -r requirements.txt
-#         echo 'source /opt/venv/bin/activate' >> ~/.bashrc
-#       "
-#     displayName: 'Install Python dependencies in Ubuntu container'
-# 
-#   - script: |
-#       docker exec test-container-ubuntu-azuresql bash -c "
-#         source /opt/venv/bin/activate
-#         cd mssql_python/pybind
-#         chmod +x build.sh
-#         ./build.sh
-#       "
-#     displayName: 'Build pybind bindings (.so) in Ubuntu container'
-# 
-#   - template: steps/install-mssql-py-core.yml
-#     parameters:
-#       platform: container
-#       containerName: test-container-ubuntu-azuresql
-#       venvActivate: 'source /opt/venv/bin/activate'
-# 
-#   - script: |
-#       docker exec test-container-ubuntu-azuresql bash -c "
-#         export DEBIAN_FRONTEND=noninteractive
-#         apt-get remove --purge -y msodbcsql18 mssql-tools18 unixodbc-dev
-#         rm -f /usr/bin/sqlcmd
-#         rm -f /usr/bin/bcp
-#         rm -rf /opt/microsoft/msodbcsql
-#         rm -f /lib/x86_64-linux-gnu/libodbcinst.so.2
-#         odbcinst -u -d -n 'ODBC Driver 18 for SQL Server' || true
-#         echo 'Uninstalled ODBC Driver and cleaned up libraries'
-#         echo 'Verifying x86_64 debian_ubuntu driver library signatures:'
-#         ldd mssql_python/libs/linux/debian_ubuntu/x86_64/lib/libmsodbcsql-18.5.so.1.1
-#       "
-#     displayName: 'Uninstall ODBC Driver before running tests in Ubuntu container'
-# 
-#   - script: |
-#       docker exec \
-#         -e DB_CONNECTION_STRING \
-#         test-container-ubuntu-azuresql bash -c "
-#         source /opt/venv/bin/activate
-#         echo 'Running tests on Ubuntu against Azure SQL Database'
-#         python -m pytest -v --junitxml=test-results-ubuntu-azuresql.xml --cov=. --cov-report=xml:coverage-ubuntu-azuresql.xml --capture=tee-sys --cache-clear
-#       "
-#     displayName: 'Run pytest on Azure SQL in Ubuntu container'
-#     env:
-#       AZURE_CONNECTION_STRING: $(AZURE_CONNECTION_STRING)
-# 
-#   - script: |
-#       docker cp test-container-ubuntu-azuresql:/workspace/test-results-ubuntu-azuresql.xml $(Build.SourcesDirectory)/
-#       docker cp test-container-ubuntu-azuresql:/workspace/coverage-ubuntu-azuresql.xml $(Build.SourcesDirectory)/
-#     displayName: 'Copy test results from Ubuntu container'
-#     condition: always()
-# 
-#   - script: |
-#       docker stop test-container-ubuntu-azuresql || true
-#       docker rm test-container-ubuntu-azuresql || true
-#     displayName: 'Clean up Ubuntu container'
-#     condition: always()
-# 
-#   - task: PublishTestResults@2
-#     condition: succeededOrFailed()
-#     inputs:
-#       testResultsFiles: '**/test-results-ubuntu-azuresql.xml'
-#       testRunTitle: 'Publish pytest results on Ubuntu AzureSQL'
 
 - job: CodeCoverageReport
   timeoutInMinutes: 90

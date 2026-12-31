@@ -24,6 +24,8 @@ import textwrap
 import time
 import threading
 
+from conftest import is_azure_sql_connection
+
 
 def _run_in_subprocess(body: str, conn_str: str) -> None:
     """Run a test body in a fresh Python process.
@@ -1077,6 +1079,8 @@ def test_idle_identity_pool_is_evicted_by_later_acquire(conn_str):
     Run in a subprocess so this test's ``pooling(idle_timeout=1)`` is the first
     (and therefore effective) call in a clean process.
     """
+    if is_azure_sql_connection(conn_str):
+        pytest.skip("Azure SQL Database: cannot connect to tempdb")
     _run_in_subprocess(
         """
         import os, re, sys, time
@@ -1239,6 +1243,8 @@ def test_checked_out_pool_is_not_evicted(conn_str):
 
     Run in a subprocess so ``pooling(idle_timeout=1)`` is the effective config.
     """
+    if is_azure_sql_connection(conn_str):
+        pytest.skip("Azure SQL Database: cannot connect to tempdb")
     _run_in_subprocess(
         """
         import os, re, sys, time

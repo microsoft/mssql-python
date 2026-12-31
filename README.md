@@ -177,11 +177,12 @@ EntraID authentication is now fully supported on MacOS and Linux but with certai
 
 The internal `_AsyncConnection` API supports Entra authentication through
 `mssql_py_core.PyAsyncConnection.connect`. Most modes use direct, **unpooled**
-connections. The pooling exceptions are explicit user-assigned managed identity and
-client-secret service principal authentication, described below. This does not change
-synchronous authentication, synchronous query execution, or synchronous connection
-pooling. The async API remains under development and is not intended for production
-use.
+connections. The pooling exceptions are managed identity, user-assigned or
+system-assigned, client-secret service principal authentication,
+`ActiveDirectoryDefault`, a caller-owned `token_provider` and a raw access token,
+described below. This does not change synchronous authentication, synchronous
+query execution, or synchronous connection pooling. The async API remains under
+development and is not intended for production use.
 
 Install the optional async Azure Identity dependencies:
 
@@ -200,28 +201,170 @@ Built-in async modes use `azure.identity.aio`:
 The async adapter normalizes `ActiveDirectoryManagedIdentity` to py-core's
 `ActiveDirectoryMSI` keyword, case-insensitively.
 
-Explicit user-assigned managed identity and client-secret service principal
-authentication can opt into the internal `_AsyncPool` only when the installed
-native `mssql-python-rs` runtime exposes that support. The committed `0.6.0`
-native pin supports managed identity pooling but predates service principal
-pooling, so pinned release validation skips the service principal path.
+Managed identity and client-secret service principal authentication can opt
+into the internal `_AsyncPool` only when the installed native `mssql-python-rs`
+runtime exposes that support. System-assigned identity also requires the native
+async pool auth contract v2. The committed `0.6.0` native pin supports
+user-assigned and system-assigned managed identity pooling but predates service
+principal pooling, so pinned release validation runs the pooled managed identity
+tests and skips the service principal path.
 
-For managed identity, supply `Authentication=ActiveDirectoryMSI`, the non-nil
-client UUID in `UID`, the trusted concrete tenant in
+For user-assigned identity, supply `Authentication=ActiveDirectoryMSI`, the
+non-nil client UUID in `UID`, the trusted concrete tenant in
 `managed_identity_tenant` or `entra_tenant`, and an explicit `_AsyncPool`.
+
+For system-assigned identity, omit `UID` and supply:
+
+- `Authentication=ActiveDirectoryMSI`
+- the trusted concrete tenant in `managed_identity_tenant` or `entra_tenant`
+- the identity's trusted, current ARM `principalId` in `managed_identity_principal_id`.
+  The pool keys sessions on it, so update it when the identity is replaced.
+- an explicit `_AsyncPool` in `pool`
+
+Pooled system-assigned identity also needs a native runtime that implements async
+pool auth contract v2. With an earlier runtime, or without
+`managed_identity_principal_id`, the connect fails before network I/O.
+
+Pooled system-assigned identity is currently scoped to Linux, the only platform
+with live qualification so far. On other platforms a pooled system-assigned
+connect fails closed with `InterfaceError` before any native call until their
+live qualification exists. Direct, unpooled system-assigned connections and
+pooled user-assigned identity are unaffected on every platform.
+
 For service principal authentication, supply
 `Authentication=ActiveDirectoryServicePrincipal`, the client UUID in `UID`,
 the client secret in `PWD`, the trusted tenant in `entra_tenant`, and the pool.
 
-The native key separates the Entra mode, tenant, normalized client ID, and a
-process-keyed client-secret fingerprint. Rotating a secret cannot reuse the
-previous physical session, and healthy hits acquire no token.
+The tenant and principal arguments apply only to pooled connections. Direct,
+unpooled managed identity and service principal connections need neither.
 
-System-assigned managed identity, certificate credentials, other Entra modes,
-`token_provider`, `Trusted_Connection=Yes` and a nonzero `ConnectRetryCount`
-remain unsupported with the async pool and fail before network I/O. Pooled
+The native key separates the Entra mode, tenant, normalized client ID or
+system-assigned principal ID, and a process-keyed client-secret fingerprint.
+Rotating a secret cannot reuse the previous physical session, and healthy hits
+acquire no token.
+
+A caller-owned async `token_provider` can also opt into the internal `_AsyncPool`
+when the installed native runtime advertises pooled token-provider support
+(`_ASYNC_POOL_TOKEN_PROVIDER_VERSION`). The committed native pin
+(`eng/versions/mssql-python-rs.version`) does not advertise it yet; on a runtime
+without it the combination is rejected with `InterfaceError` before the provider
+is called. With support:
+
+- the provider is awaited exactly once per pooled connect, on the caller's event
+  loop and contextvars, for `https://database.windows.net/.default`, before pool
+  lookup and including when an idle session is reused
+- the returned token is the pool key: the same token reuses an idle session,
+  while a rotated token opens a new session and never reuses one logged in with
+  another token
+- an integer POSIX `expires_on` is honored with the pool's refresh margin, and a
+  token already inside that margin fails; a missing or `None` `expires_on` means
+  the expiry is unknown and the driver makes no refresh promise, while any other
+  type fails the connect
+- the driver never closes the provider and idle pooled sessions keep no reference
+  to it, its event loop or its contextvars
+- provider failures raise `OperationalError` with a sanitized cause, cancellation
+  raises `asyncio.CancelledError`, and an acquisition timeout raises
+  `OperationalError` with `pool_reason="AcquireTimeout"`; a token returned after
+  cancellation or timeout is discarded, and no other identity or unpooled
+  connection is tried
+
+The pooled provider connection string follows the custom-provider rules below
+and must not be combined with `entra_tenant` or `managed_identity_tenant`.
+
+A raw access token can be supplied with `attrs_before`, mirroring the sync API:
+
+```python
+connection = await _AsyncConnection.connect(
+    connection_string,
+    attrs_before={1256: token_struct},  # SQL_COPT_SS_ACCESS_TOKEN
+    pool=pool,  # optional
+)
+```
+
+- async connections accept only key `1256` (`SQL_COPT_SS_ACCESS_TOKEN`) in
+  `attrs_before`; any other key raises `InterfaceError` instead of being ignored
+- the value follows the sync raw-token contract below (bytes or bytearray with a
+  four-byte little-endian length followed by the UTF-16LE token); a non-binary
+  value raises `InterfaceError`, a malformed structure or a payload that is not
+  valid UTF-16LE raises `OperationalError`, both before any network I/O
+- the structure is decoded once, in the async wrapper, into the plain token
+  string that mssql-py-core sends to SQL Server; the token never appears in
+  errors or logs
+- the raw token must be the only authentication source: it cannot be combined
+  with `Authentication`, `UID`, `PWD`, `Trusted_Connection=Yes`,
+  `token_provider`, `entra_tenant`, `managed_identity_tenant` or
+  `managed_identity_principal_id`
+- it works for direct connections; with `pool`, the native runtime must advertise
+  pooled raw-token support (`_ASYNC_POOL_RAW_TOKEN_VERSION`). On a runtime
+  without it the pooled combination is rejected with `InterfaceError` before
+  I/O. The exact token is the pool key and a different token never reuses
+  another token's session. Tokens with the same connection options form one
+  rotation family, as with `token_provider`: admitting a different token retires
+  the idle sessions of the earlier tokens, so the same token reuses an idle
+  session only until another token is admitted, and alternating several
+  principals' tokens on one pool opens a new login at each switch. Its expiry is
+  unknown, the driver never refreshes it, and managing its lifetime is the
+  application's responsibility
+- a pooled raw token is not recovered: a nonzero `ConnectRetryCount` is
+  rejected with `InterfaceError` before I/O
+
+`Authentication=ActiveDirectoryDefault` can opt into the internal `_AsyncPool`
+when the installed native runtime advertises pooled Default support
+(`_ASYNC_POOL_DEFAULT_VERSION`); on a runtime without it pooled Default fails
+before any I/O. Supply the trusted concrete Azure Public tenant in
+`entra_tenant` and no `UID`, `PWD`, `token_provider`, `managed_identity_tenant`
+or `managed_identity_principal_id`; a missing, empty or multi-tenant (`common`,
+`organizations`, `consumers`) tenant is rejected with `InterfaceError` before
+any credential is created or socket is opened. With support:
+
+- each pooled connect creates one driver-owned `DefaultAzureCredential` on the
+  caller's event loop and requests one token for
+  `https://database.windows.net/.default` and the configured tenant, before pool
+  lookup and including when an idle session is reused
+- `DefaultAzureCredential` can resolve to a different identity over time, so the
+  returned token is the pool key: the same token reuses an idle session, while a
+  different token opens a new session and never reuses one logged in with
+  another token
+- the credential is closed exactly once after its work settles, including on
+  failure, cancellation and timeout; `_AsyncPool.aclose()` waits for pending
+  closes within its shutdown budget, and idle pooled sessions keep no reference
+  to the credential, its event loop or its contextvars
+- the token's `expires_on` is honored with the pool's refresh margin, and a
+  token already inside that margin fails
+- credential failures raise `OperationalError` with a sanitized cause,
+  cancellation raises `asyncio.CancelledError`, and an acquisition timeout raises
+  `OperationalError` with `pool_reason="AcquireTimeout"`; a token returned after
+  cancellation or timeout is discarded, and no other identity or unpooled
+  connection is tried
+- a pooled Default connection is not recovered: a nonzero `ConnectRetryCount`
+  is rejected with `InterfaceError` before any credential is created
+
+Without `pool`, `ActiveDirectoryDefault` keeps its direct behavior and requests
+the tenant from the server's validated authority.
+
+Certificate credentials, other Entra modes and `Trusted_Connection=Yes` remain
+unsupported with the async pool and fail before network I/O. Pooled
 user-assigned managed identity also rejects a password. Direct, unpooled Entra
 connections keep the behavior described above.
+
+A native runtime exposing `_ASYNC_POOL_RECOVERY_VERSION` also recovers borrowed
+pooled SQL password connections after a broken session. For these, an omitted
+`ConnectRetryCount` means 1, as on direct async connections, so existing SQL
+password pools start recovering when the runtime is upgraded. `ConnectRetryCount`
+(0-255, default 1; `0` disables recovery) and `ConnectRetryInterval` (1-60
+seconds, default 10) behave as on direct async connections and partition pooled
+reuse; they also retry a transient failure while the pool opens a new physical
+connection, as on a direct connect. Recovery runs only before a request is sent
+and never inside an open transaction or with unread results; a request that may
+have reached the server is not replayed. As on direct connections, recovery time
+counts against the timeout of the request that triggers it. Failed, refused or
+cancelled recovery makes the connection unusable, and `close()` discards it.
+Pooled Entra connections (managed identity, service principal and
+`ActiveDirectoryDefault`), pooled `token_provider` connections and pooled raw
+tokens are not recovered: an omitted `ConnectRetryCount` means 0 and a nonzero value is
+rejected with `InterfaceError` before any credential or provider is called and
+before any I/O. Pooling runtimes without `_ASYNC_POOL_RECOVERY_VERSION` reject a
+nonzero `ConnectRetryCount`.
 
 Built-in modes currently support Azure Public Cloud only. Password, integrated,
 interactive/browser, device-code, workload-identity, and certificate-based
