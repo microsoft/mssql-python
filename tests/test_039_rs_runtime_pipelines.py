@@ -125,7 +125,7 @@ def test_windows_express_legs_keep_instances_and_endpoints_isolated():
         assert f"'MSSQL${instance}'" in install
         assert leg["sqlMajor"] == major
         instances.add(instance)
-        tests = steps[f"Run tests with coverage on SQL Server {version}"]
+        tests = steps[f"Run tests on SQL Server {version}"]
         assert "Server=$(sqlEndpoint);" in tests["env"]["DB_CONNECTION_STRING"]
 
     assert len(instances) == 2 and "MSSQLSERVER" not in instances
