@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from uuid import uuid4
 
 import pytest
-from conftest import _MaskedConnectionString
+from conftest import _MaskedConnectionString, is_azure_sql_connection
 
 from mssql_python import DatabaseError, Error, InterfaceError, OperationalError, connect
 from mssql_python.async_query import _AsyncConnection  # pyright: ignore[reportPrivateUsage]
@@ -146,6 +146,10 @@ def admin(async_connection_string):
     Server-level statements run from master; a test database may not grant
     them, and a temporary login has no user there.
     """
+    if is_azure_sql_connection(async_connection_string):
+        # master is a separate logical database there: its sessions cannot KILL
+        # user-database sessions, and CREATE LOGIN rejects CHECK_POLICY.
+        pytest.skip("Azure SQL Database: master cannot KILL user-database sessions")
     connection = connect(_with_options(async_connection_string, Database="master"), autocommit=True)
     try:
         if not _has_server_permission(connection, "ALTER ANY CONNECTION"):

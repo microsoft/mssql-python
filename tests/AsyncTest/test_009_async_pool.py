@@ -4,7 +4,6 @@ import gc
 import itertools
 import logging
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -16,6 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 import pytest
+from conftest import is_azure_sql_connection
 
 import mssql_python.logging as driver_logging
 from mssql_python import (
@@ -2534,8 +2534,7 @@ def test_with_options_replaces_existing_synonyms():
 
 
 def _skip_on_azure_sql_database(connection_string, reason):
-    # Same detection as tests/conftest.py::is_azure_sql_connection.
-    if re.search(r"server\s*=\s*[^;]*database\.windows\.net", connection_string.lower()):
+    if is_azure_sql_connection(connection_string):
         pytest.skip(f"Azure SQL Database: {reason}")
 
 

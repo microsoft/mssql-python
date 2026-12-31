@@ -264,7 +264,12 @@ def test_connection_native_error_survives_failed_login_cleanup(conn_str):
 
 
 def test_connection_attribute_error_metadata(conn_str):
+    from conftest import is_azure_sql_connection
     from mssql_python import SQL_ATTR_CURRENT_CATALOG
+
+    if is_azure_sql_connection(conn_str):
+        # The driver rejects catalog switching with HY024; the server equivalent is Msg 40508.
+        pytest.skip("Azure SQL Database: cannot switch database on a connection")
 
     with connect(conn_str) as connection:
         with pytest.raises(ProgrammingError) as caught:

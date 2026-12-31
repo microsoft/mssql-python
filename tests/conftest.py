@@ -40,15 +40,32 @@ class _MaskedConnectionString(str):
         return repr(sanitize_connection_string(str(self)))
 
 
+_ENGINE_EDITIONS = {}
+
+
+def engine_edition(conn_str):
+    """Return SERVERPROPERTY('EngineEdition') for conn_str, cached; None if unavailable."""
+    if conn_str not in _ENGINE_EDITIONS:
+        edition = None
+        try:
+            with connect(conn_str) as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT CAST(SERVERPROPERTY('EngineEdition') AS INT)")
+                edition = cursor.fetchone()[0]
+        except Exception:  # pylint: disable=broad-exception-caught
+            edition = None
+        _ENGINE_EDITIONS[conn_str] = edition
+    return _ENGINE_EDITIONS[conn_str]
+
+
 def is_azure_sql_connection(conn_str):
-    """Helper function to detect if connection string is for Azure SQL Database"""
+    """Detect Azure SQL Database by host name or EngineEdition 5 (includes the local container)."""
     if not conn_str:
         return False
-    # Check if database.windows.net appears in the Server parameter
-    conn_str_lower = conn_str.lower()
     # Look for Server= or server= followed by database.windows.net
-    server_match = re.search(r"server\s*=\s*[^;]*database\.windows\.net", conn_str_lower)
-    return server_match is not None
+    if re.search(r"server\s*=\s*[^;]*database\.windows\.net", conn_str.lower()):
+        return True
+    return engine_edition(conn_str) == 5
 
 
 def pytest_addoption(parser):
