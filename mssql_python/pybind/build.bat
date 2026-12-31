@@ -15,7 +15,7 @@ if exist "build" (
 )
 
 REM Get Python version from active interpreter
-for /f %%v in ('python -c "import sys; print(f'{sys.version_info.major}{sys.version_info.minor}')"') do set PYTAG=%%v
+for /f %%v in ('python -c "import sys, sysconfig; print(f'{sys.version_info.major}{sys.version_info.minor}' + ('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''))"') do set PYTAG=%%v
 
 echo ===================================
 echo Building for: %ARCH% / Python %PYTAG%

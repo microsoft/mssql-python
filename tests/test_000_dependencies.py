@@ -17,6 +17,7 @@ from mssql_python.ddbc_bindings import (
     find_module_path,
     get_interpreter_architecture,
     get_module_architecture,
+    get_python_tag,
     normalize_architecture,
 )
 
@@ -376,7 +377,7 @@ class DependencyTester:
 
     def get_expected_python_extension(self):
         """Get expected Python extension module filename."""
-        python_version = f"{sys.version_info.major}{sys.version_info.minor}"
+        python_tag = get_python_tag()
 
         if self.platform_name == "windows":
             # Windows architecture mapping for wheel names
@@ -389,7 +390,7 @@ class DependencyTester:
             else:
                 wheel_arch = self.normalized_arch
 
-            extension_name = f"ddbc_bindings.cp{python_version}-{wheel_arch}.pyd"
+            extension_name = f"ddbc_bindings.{python_tag}-{wheel_arch}.pyd"
         else:
             # macOS and Linux use .so
             if self.platform_name == "darwin":
@@ -397,7 +398,7 @@ class DependencyTester:
             else:
                 wheel_arch = self.normalized_arch
 
-            extension_name = f"ddbc_bindings.cp{python_version}-{wheel_arch}.so"
+            extension_name = f"ddbc_bindings.{python_tag}-{wheel_arch}.so"
 
         return self.module_dir / extension_name
 
@@ -1013,6 +1014,29 @@ def test_fallback_never_returns_wrong_python_version(tmp_path):
         find_module_path(str(tmp_path), "cp310", "amd64", ".pyd")
 
 
+def test_python_tag_marks_free_threaded_builds(monkeypatch):
+    """Free-threaded CPython has its own ABI, so its binary carries its own tag."""
+    import sysconfig
+
+    tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    assert get_python_tag() == (f"{tag}t" if free_threaded else tag)
+
+    monkeypatch.setattr(sys, "version", "3.14.0 free-threading build (main) [GCC]")
+    assert get_python_tag() == f"{tag}t"
+    monkeypatch.setattr(sys, "version", "3.14.0 (main) [GCC]")
+    assert get_python_tag() == tag
+
+
+@pytest.mark.parametrize("built_for, running", [("cp314", "cp314t"), ("cp314t", "cp314")])
+def test_fallback_never_mixes_free_threaded_and_regular_builds(tmp_path, built_for, running):
+    """The two builds of one Python version cannot load each other's binary."""
+    (tmp_path / f"ddbc_bindings.{built_for}-amd64.pyd").write_bytes(b"")
+
+    with pytest.raises(ImportError):
+        find_module_path(str(tmp_path), running, "amd64", ".pyd")
+
+
 def test_fallback_pick_is_deterministic(tmp_path):
     """With several same version candidates the lexically first is chosen."""
     (tmp_path / "ddbc_bindings.cp310-win32.pyd").write_bytes(b"")
@@ -1084,7 +1108,7 @@ def test_expected_extension_matches_loader_on_windows_arm64_host(monkeypatch):
     monkeypatch.setattr(platform, "machine", lambda: "ARM64")
     monkeypatch.setattr(platform, "system", lambda: "Windows")
 
-    python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    python_version = get_python_tag()
     expected_name = f"ddbc_bindings.{python_version}-{get_module_architecture('windows')}.pyd"
 
     assert expected_name == f"ddbc_bindings.{python_version}-amd64.pyd"

@@ -73,7 +73,7 @@ if [[ "${1:-}" == "codecov" || "${1:-}" == "--coverage" ]]; then
 fi
 
 # Get Python version from active interpreter
-PYTAG=$(python -c "import sys; print(f'{sys.version_info.major}{sys.version_info.minor}')")
+PYTAG=$(python -c "import sys, sysconfig; print(f'{sys.version_info.major}{sys.version_info.minor}' + ('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''))")
 
 echo "==================================="
 echo "Building $BUILD_TYPE for Python $PYTAG on $OS"

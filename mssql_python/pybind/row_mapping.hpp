@@ -313,7 +313,8 @@ inline py::object observed_row(View* self) {
         reinterpret_cast<PyObject*>(self), PyTuple_GET_ITEM(self->defaults, ATTR_ROW)));
 }
 
-inline py::object row_field(View* self, PyObject* row, RowField field, Defaults attribute) {
+inline py::object row_field(View* self, PyObject* row, [[maybe_unused]] RowField field,
+                            Defaults attribute) {
 #ifndef Py_GIL_DISABLED
     if (unchanged_row(self, row) && self->row_offsets[field] >= 0) {
         PyObject* value = stored_field(self, row, field);

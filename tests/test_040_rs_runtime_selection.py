@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+import sysconfig
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,9 @@ if not (ROOT / "eng/scripts/mssql_python_rs.py").is_file() or not (ROOT / "setup
 
 from eng.scripts import install_mssql_python_rs as installer
 from eng.scripts import mssql_python_rs as runtime
+
+# A free-threaded wheel leaves the requirement out: mssql-python-rs has no such build.
+REQUIRES_RS = not sysconfig.get_config_var("Py_GIL_DISABLED")
 
 
 @pytest.fixture(autouse=True)
@@ -80,7 +84,7 @@ def test_setup_metadata_uses_same_effective_runtime(monkeypatch, override):
     assert result.returncode == 0, result.stdout + result.stderr
     requirements = json.loads(result.stdout.splitlines()[-1])
     selected = runtime.resolve_runtime()
-    assert f"mssql-python-rs=={selected.version}" in requirements
+    assert (f"mssql-python-rs=={selected.version}" in requirements) == REQUIRES_RS
 
 
 @pytest.mark.parametrize("override", [None, "0.4.0.dev20261028187000"])
@@ -96,7 +100,8 @@ def test_generated_package_metadata_matches_selection(tmp_path, monkeypatch, ove
     )
     metadata = tmp_path / "mssql_python.egg-info"
     requirements = (metadata / "requires.txt").read_text(encoding="utf-8").splitlines()
-    assert f"mssql-python-rs=={runtime.resolve_runtime().version}" in requirements
+    requirement = f"mssql-python-rs=={runtime.resolve_runtime().version}"
+    assert (requirement in requirements) == REQUIRES_RS
     sources = (metadata / "SOURCES.txt").read_text(encoding="utf-8")
     assert "eng/scripts/mssql_python_rs.py" in sources
     assert "eng/versions/mssql-python-rs.version" in sources

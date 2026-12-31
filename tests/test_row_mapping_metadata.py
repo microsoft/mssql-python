@@ -782,6 +782,7 @@ assert list(mapping) == ["a"]
 del mapping
 assert reference() is None
 
+gc.collect()  # merges the reference counts that free-threaded CPython defers
 type_refs = sys.getrefcount(RowMapping)
 for cycle in (False, True):
     for _ in range(500):

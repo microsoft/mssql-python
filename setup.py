@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import sysconfig
 from pathlib import Path
 
 from setuptools import setup, find_packages
@@ -180,7 +181,14 @@ setup(
         # mssql_python_odbc.__version__ (single source of truth) so it can never
         # drift from the published mssql-python-odbc package.
         f"mssql-python-odbc=={_read_odbc_version()}",
-        f"mssql-python-rs=={_read_mssql_python_rs_version()}",
+        # mssql-python-rs ships only abi3 wheels, which free-threaded CPython cannot
+        # install. Without it bulk copy, async and the Rust ODBC provider raise
+        # ImportError when used; everything else works.
+        *(
+            []
+            if sysconfig.get_config_var("Py_GIL_DISABLED")
+            else [f"mssql-python-rs=={_read_mssql_python_rs_version()}"]
+        ),
     ],
     extras_require={
         "pyarrow": ["pyarrow>=14.0.0"],
