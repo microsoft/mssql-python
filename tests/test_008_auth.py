@@ -3367,6 +3367,240 @@ class TestConnectionPoolKey:
             connect("Server=test;Database=testdb;Authentication=ActiveDirectoryDefault")
 
 
+class TestIntegratedPoolKey:
+    """Trusted_Connection logins authenticate as the caller's OS identity, which
+    the connection string does not name, so the pool key carries a hash of it."""
+
+    INTEGRATED = "Server=testserver;Database=testdb;Trusted_Connection=yes"
+
+    def _connect(self, mock_ddbc_conn, identity, conn_str=INTEGRATED):
+        mock_ddbc_conn.return_value = MagicMock()
+        from mssql_python import connect
+
+        with patch(
+            "mssql_python.connection.integrated_identity_key", return_value=identity
+        ) as lookup:
+            conn = connect(conn_str)
+        args, _ = mock_ddbc_conn.call_args
+        conn.close()
+        return conn, args, lookup
+
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_identities_get_separate_pool_keys(self, mock_ddbc_conn):
+        alice, alice_args, _ = self._connect(mock_ddbc_conn, "a" * 64)
+        alice_again, _, _ = self._connect(mock_ddbc_conn, "a" * 64)
+        bob, bob_args, _ = self._connect(mock_ddbc_conn, "b" * 64)
+
+        assert alice._pool_key == alice.connection_str + "\x00int:" + "a" * 64
+        assert alice_again._pool_key == alice._pool_key
+        assert bob._pool_key != alice._pool_key
+        assert alice_args[1] is True and bob_args[1] is True
+        assert alice_args[3] == alice._pool_key and bob_args[3] == bob._pool_key
+
+    @pytest.mark.parametrize("value", ["yes", "True", " YES "])
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_trusted_connection_spellings_are_keyed(self, mock_ddbc_conn, value):
+        conn, _, lookup = self._connect(
+            mock_ddbc_conn,
+            "a" * 64,
+            f"Server=testserver;Database=testdb;Trusted_Connection={value}",
+        )
+        lookup.assert_called_once_with()
+        assert "\x00int:" in conn._pool_key
+
+    @pytest.mark.parametrize(
+        "conn_str",
+        [
+            "Server=testserver;Database=testdb;Authentication=ActiveDirectoryIntegrated",
+            "Server=testserver;Database=testdb;Authentication=activedirectoryintegrated",
+        ],
+    )
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_active_directory_integrated_is_keyed(self, mock_ddbc_conn, conn_str):
+        alice, alice_args, lookup = self._connect(mock_ddbc_conn, "a" * 64, conn_str)
+        bob, _, _ = self._connect(mock_ddbc_conn, "b" * 64, conn_str)
+        unknown, unknown_args, _ = self._connect(mock_ddbc_conn, None, conn_str)
+
+        lookup.assert_called_once_with()
+        assert alice._pool_key == alice.connection_str + "\x00int:" + "a" * 64
+        assert bob._pool_key != alice._pool_key
+        assert alice_args[1] is True
+        assert unknown_args[1] is False and unknown._pool_key == ""
+
+    @pytest.mark.parametrize("error, falls_back", [(1008, True), (5, False), (6, False)])
+    def test_windows_thread_token_falls_back_only_without_impersonation(self, error, falls_back):
+        # Only ERROR_NO_TOKEN (1008) proves the thread is not impersonating; any
+        # other OpenThreadToken failure must not key on the process identity.
+        from mssql_python import _integrated_identity
+
+        advapi32, kernel32 = MagicMock(), MagicMock()
+        advapi32.OpenThreadToken.return_value = 0
+        advapi32.OpenProcessToken.return_value = 0
+        dlls = {"advapi32": advapi32, "kernel32": kernel32}
+        with (
+            patch("ctypes.WinDLL", side_effect=lambda name, **_: dlls[name], create=True),
+            patch("ctypes.get_last_error", return_value=error, create=True),
+        ):
+            assert _integrated_identity._windows_identity() is None
+        assert advapi32.OpenProcessToken.called is falls_back
+
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_unreadable_identity_connects_without_pooling(self, mock_ddbc_conn):
+        conn, args, _ = self._connect(mock_ddbc_conn, None)
+
+        assert args[1] is False
+        assert conn._pool_key == ""
+
+    @patch("mssql_python.connection.ddbc_bindings.Connection")
+    def test_non_integrated_logins_do_not_read_the_identity(self, mock_ddbc_conn):
+        for conn_str in (
+            "Server=localhost;Database=testdb;UID=sa;PWD=secret",  # DevSkim: ignore DS162092 - mocked loopback fixture
+            "Server=testserver;Database=testdb;Trusted_Connection=no",
+        ):
+            conn, args, lookup = self._connect(mock_ddbc_conn, "a" * 64, conn_str)
+            lookup.assert_not_called()
+            assert conn._pool_key == ""
+            assert args[1] is True
+
+    def test_identity_key_is_a_hash_of_the_os_identity(self):
+        from mssql_python import _integrated_identity
+
+        raw = "krb:alice@EXAMPLE.COM\x00FILE:/tmp/krb5cc_1000"
+        reader = "_windows_identity" if sys.platform == "win32" else "_kerberos_identity"
+        with patch.object(_integrated_identity, reader, return_value=raw):
+            key = _integrated_identity.integrated_identity_key()
+        assert len(key) == 64 and int(key, 16) >= 0
+        assert "alice" not in key and "krb5cc" not in key
+
+    @pytest.mark.parametrize("outcome", [None, "", RuntimeError("no cache")])
+    def test_identity_lookup_failures_return_none(self, outcome):
+        from mssql_python import _integrated_identity
+
+        reader = "_windows_identity" if sys.platform == "win32" else "_kerberos_identity"
+        kwargs = (
+            {"side_effect": outcome}
+            if isinstance(outcome, Exception)
+            else {"return_value": outcome}
+        )
+        with patch.object(_integrated_identity, reader, **kwargs):
+            assert _integrated_identity.integrated_identity_key() is None
+
+    def test_identity_lookup_runs_on_this_platform(self):
+        from mssql_python._integrated_identity import integrated_identity_key
+
+        key = integrated_identity_key()
+        assert key is None or (len(key) == 64 and int(key, 16) >= 0)
+
+    @staticmethod
+    def _fake_krb5(principal=b"alice@EXAMPLE.COM", cache=b"FILE:/tmp/krb5cc_1000", switch=0):
+        lib = MagicMock()
+
+        def store(value):
+            def call(*args):
+                args[-1]._obj.value = value
+                return 0
+
+            return call
+
+        lib.krb5_init_context.side_effect = store(1)
+        lib.krb5_cc_default.side_effect = store(2)
+        lib.krb5_cc_get_type.return_value = cache.split(b":", 1)[0]
+        lib.krb5_cc_support_switch.return_value = switch
+        lib.krb5_cc_get_full_name.side_effect = store(cache)
+        lib.krb5_cc_get_principal.side_effect = store(3)
+        lib.krb5_unparse_name.side_effect = store(principal)
+        return lib
+
+    def _kerberos(self, lib):
+        from mssql_python import _integrated_identity
+
+        with patch.object(_integrated_identity, "_load_krb5", return_value=lib):
+            return _integrated_identity._kerberos_identity()
+
+    def test_kerberos_identity_names_principal_and_cache(self):
+        lib = self._fake_krb5()
+        assert self._kerberos(lib) == "krb:alice@EXAMPLE.COM\x00FILE:/tmp/krb5cc_1000"
+        assert self._kerberos(self._fake_krb5(principal=b"bob@EXAMPLE.COM")) != self._kerberos(
+            self._fake_krb5()
+        )
+        assert self._kerberos(self._fake_krb5(cache=b"FILE:/tmp/other")) != self._kerberos(
+            self._fake_krb5()
+        )
+        for release in (
+            "krb5_free_string",
+            "krb5_free_unparsed_name",
+            "krb5_free_principal",
+            "krb5_cc_close",
+            "krb5_free_context",
+        ):
+            assert getattr(lib, release).call_count == 1, release
+
+    @pytest.mark.parametrize("cache", [b"DIR::/run/user/1000/krb5cc/tkt1", b"KCM:1000"])
+    def test_kerberos_collection_caches_are_refused(self, cache):
+        # GSSAPI can pick another cache in a collection for the target service.
+        lib = self._fake_krb5(cache=cache, switch=1)
+        assert self._kerberos(lib) is None
+        lib.krb5_cc_get_principal.assert_not_called()
+        assert lib.krb5_cc_close.call_count == 1 and lib.krb5_free_context.call_count == 1
+
+    def test_kerberos_library_is_loaded_once(self):
+        from mssql_python import _integrated_identity
+
+        _integrated_identity._load_krb5.cache_clear()
+        try:
+            with (
+                patch("ctypes.util.find_library", return_value=None) as find,
+                patch("ctypes.CDLL", side_effect=OSError),
+            ):
+                assert _integrated_identity._load_krb5() is None
+                assert _integrated_identity._load_krb5() is None
+            assert find.call_count == 1
+        finally:
+            _integrated_identity._load_krb5.cache_clear()
+
+    @staticmethod
+    def _windows(sid="S-1-5-21-1-2-3-1001", logon=0x1234, thread_token=True):
+        from mssql_python import _integrated_identity
+
+        advapi32, kernel32 = MagicMock(), MagicMock()
+        advapi32.OpenThreadToken.return_value = int(thread_token)
+        advapi32.OpenProcessToken.return_value = 1
+
+        def token_information(token, info_class, buffer, size, returned):
+            if buffer is None:
+                returned._obj.value = 64
+                return 0
+            if info_class == 10:
+                buffer[8:16] = logon.to_bytes(8, "little")
+            return 1
+
+        def sid_text(sid_pointer, text):
+            text._obj.value = sid
+            return 1
+
+        advapi32.GetTokenInformation.side_effect = token_information
+        advapi32.ConvertSidToStringSidW.side_effect = sid_text
+        dlls = {"advapi32": advapi32, "kernel32": kernel32}
+        with (
+            patch("ctypes.WinDLL", side_effect=lambda name, **_: dlls[name], create=True),
+            patch("ctypes.get_last_error", return_value=1008, create=True),
+        ):
+            identity = _integrated_identity._windows_identity()
+        return identity, advapi32, kernel32
+
+    def test_windows_identity_names_sid_and_logon_session(self):
+        identity, advapi32, kernel32 = self._windows()
+        assert identity == "win:S-1-5-21-1-2-3-1001\x001234"
+        assert self._windows(sid="S-1-5-21-1-2-3-1002")[0] != identity
+        assert self._windows(logon=0x5678)[0] != identity
+        advapi32.OpenProcessToken.assert_not_called()
+        assert kernel32.LocalFree.call_count == 1 and kernel32.CloseHandle.call_count == 1
+
+        process_identity, process_advapi32, _ = self._windows(thread_token=False)
+        assert process_identity == identity
+        process_advapi32.OpenProcessToken.assert_called_once()
+
+
 class TestTokenFactoryLazyAcquisition:
     """Part C: when the pool key is known *without* a token (MSI, whose
     identity is the client id), token acquisition is deferred to a callback the
